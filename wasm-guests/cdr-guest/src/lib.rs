@@ -1,0 +1,308 @@
+//! PHANTOMROOM Content Disarm and Reconstruction guest.
+//!
+//! Compiled for `wasm32-unknown-unknown` without WASI. The module has no
+//! filesystem, network, clock or environment imports. The host writes the
+//! input into a guest-owned `Vec`, calls [`phantom_process`], and reads the
+//! sanitised output from another guest-owned `Vec`.
+//!
+//! Output envelope:
+//!
+//! ```text
+//! "CDR1" | kind (u8: 0=text, 1=rgba8) | width u32 LE | height u32 LE | payload
+//! ```
+#![forbid(unsafe_code)]
+
+use std::sync::{Mutex, MutexGuard};
+
+use zeroize::Zeroize;
+
+const KIND_TEXT: u32 = 0;
+const KIND_PNG: u32 = 1;
+const KIND_JPEG: u32 = 2;
+const KIND_WEBP: u32 = 3;
+
+const MAX_INPUT: usize = 8 * 1024 * 1024;
+const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+const HEADER_LEN: usize = 13;
+const MAGIC: &[u8; 4] = b"CDR1";
+
+static INPUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static OUTPUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn ptr_u32(ptr: *const u8) -> u32 {
+    u32::try_from(ptr as usize).unwrap_or(0)
+}
+
+phantom_abi::export!(phantom_abi_version() -> u32 { 1 });
+
+phantom_abi::export!(phantom_input_alloc(len: u32) -> u32 {
+    let len = len as usize;
+    if len == 0 || len > MAX_INPUT {
+        return 0;
+    }
+    let buffer = vec![0u8; len];
+    let ptr = ptr_u32(buffer.as_ptr());
+    *lock(&INPUT) = Some(buffer);
+    ptr
+});
+
+phantom_abi::export!(phantom_process(kind: u32) -> u32 {
+    let mut input = lock(&INPUT).take().unwrap_or_default();
+    let result = process(&input, kind);
+    input.zeroize();
+
+    match result {
+        Some(output) if output.len() <= MAX_OUTPUT => {
+            let len = u32::try_from(output.len()).unwrap_or(u32::MAX);
+            *lock(&OUTPUT) = Some(output);
+            len
+        }
+        _ => {
+            *lock(&OUTPUT) = None;
+            u32::MAX
+        }
+    }
+});
+
+phantom_abi::export!(phantom_output_ptr() -> u32 {
+    lock(&OUTPUT)
+        .as_ref()
+        .map_or(0, |buffer| ptr_u32(buffer.as_ptr()))
+});
+
+phantom_abi::export!(phantom_output_len() -> u32 {
+    lock(&OUTPUT)
+        .as_ref()
+        .map_or(0, |buffer| u32::try_from(buffer.len()).unwrap_or(u32::MAX))
+});
+
+phantom_abi::export!(phantom_output_clear() {
+    if let Some(mut output) = lock(&OUTPUT).take() {
+        output.zeroize();
+    }
+});
+
+phantom_abi::export!(phantom_input_clear() {
+    if let Some(mut input) = lock(&INPUT).take() {
+        input.zeroize();
+    }
+});
+
+fn process(input: &[u8], kind: u32) -> Option<Vec<u8>> {
+    match kind {
+        KIND_TEXT => sanitize_text(input),
+        KIND_PNG => sanitize_png(input),
+        KIND_JPEG => sanitize_jpeg(input),
+        KIND_WEBP => sanitize_webp(input),
+        _ => None,
+    }
+}
+
+fn text_output(text: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + text.len());
+    out.extend_from_slice(MAGIC);
+    out.push(0);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&text);
+    out
+}
+
+fn image_output(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + rgba.len());
+    out.extend_from_slice(MAGIC);
+    out.push(1);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&rgba);
+    out
+}
+
+fn sanitize_text(input: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(input).ok()?;
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+
+    while let Some(character) = chars.next() {
+        if character == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if ('\x40'..='\x7e').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+
+        if is_bidi_control(character)
+            || (character.is_control()
+                && character != '\n'
+                && character != '\r'
+                && character != '\t')
+        {
+            continue;
+        }
+        out.push(character);
+    }
+
+    Some(text_output(out.into_bytes()))
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_png(input: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(input));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if !valid_dimensions(width, height) {
+        return None;
+    }
+    let size = reader.output_buffer_size()?;
+    let mut buffer = vec![0u8; size];
+    let frame = reader.next_frame(&mut buffer).ok()?;
+    let bytes = &buffer[..frame.buffer_size()];
+    let rgba = to_rgba(frame.color_type, bytes, width, height)?;
+    Some(image_output(width, height, rgba))
+}
+
+fn to_rgba(color_type: png::ColorType, bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
+
+    match color_type {
+        png::ColorType::Rgba => {
+            let expected = pixels.checked_mul(4)?;
+            if bytes.len() < expected {
+                return None;
+            }
+            out.extend_from_slice(&bytes[..expected]);
+        }
+        png::ColorType::Rgb => {
+            let expected = pixels.checked_mul(3)?;
+            if bytes.len() < expected {
+                return None;
+            }
+            for chunk in bytes[..expected].chunks_exact(3) {
+                out.extend_from_slice(chunk);
+                out.push(255);
+            }
+        }
+        png::ColorType::Grayscale => {
+            if bytes.len() < pixels {
+                return None;
+            }
+            for &gray in &bytes[..pixels] {
+                out.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let expected = pixels.checked_mul(2)?;
+            if bytes.len() < expected {
+                return None;
+            }
+            for chunk in bytes[..expected].chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    Some(out)
+}
+
+fn sanitize_jpeg(input: &[u8]) -> Option<Vec<u8>> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGBA)
+        .set_max_width(MAX_IMAGE_DIMENSION as usize)
+        .set_max_height(MAX_IMAGE_DIMENSION as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(input), options);
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    if !valid_dimensions(width, height) {
+        return None;
+    }
+    let expected = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if pixels.len() < expected {
+        return None;
+    }
+    Some(image_output(width, height, pixels[..expected].to_vec()))
+}
+
+fn sanitize_webp(input: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(input)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if !valid_dimensions(width, height) {
+        return None;
+    }
+    let has_alpha = decoder.has_alpha();
+    let size = decoder.output_buffer_size()?;
+    let mut buffer = vec![0u8; size];
+    decoder.read_image(&mut buffer).ok()?;
+
+    let rgba = if has_alpha {
+        buffer
+    } else {
+        let pixels = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?;
+        let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
+        for chunk in buffer.chunks_exact(3) {
+            out.extend_from_slice(chunk);
+            out.push(255);
+        }
+        out
+    };
+    Some(image_output(width, height, rgba))
+}
+
+fn valid_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION
+}

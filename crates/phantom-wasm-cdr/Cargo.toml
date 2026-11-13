@@ -1,0 +1,26 @@
+[package]
+name = "phantom-wasm-cdr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-JIT wasmi host sandbox for Content Disarm and Reconstruction"
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+phantom-mem.workspace = true
+wasmi.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+crc32fast = "1"

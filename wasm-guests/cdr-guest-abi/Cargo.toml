@@ -1,0 +1,13 @@
+[package]
+name = "phantom-abi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+description = "Audited no_std macro shim for stable wasm ABI exports"
+
+[lib]
+path = "src/lib.rs"
+
+# Standalone: this crate is a build-time macro helper for the CDR guest.
+[workspace]
