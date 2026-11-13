@@ -1,0 +1,27 @@
+[package]
+name = "phantom-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PAKE, PoW, Shamir 2-of-3, ML-KEM-768 and continuous PQ double ratchet"
+
+[lints]
+workspace = true
+
+[dependencies]
+spake2.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+ml-kem.workspace = true
+chacha20poly1305.workspace = true
+blake3.workspace = true
+sharks.workspace = true
+rand.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
