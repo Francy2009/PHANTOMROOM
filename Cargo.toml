@@ -42,19 +42,26 @@ tokio = { version = "1.54", features = [
     "io-util",
 ] }
 futures = "0.3"
+async-trait = "0.1"
 thiserror = "2"
 
 # ---- Tor / Arti ----------------------------------------------------------------
 arti-client = { version = "0.48", default-features = false, features = [
     "onion-service-client",
     "onion-service-service",
+    "onion-service-cli-extra",
     "experimental-api",
+    "ephemeral-keystore",
     "tokio",
     "rustls",
 ] }
 tor-rtcompat = { version = "0.48", features = ["tokio", "rustls"] }
 tor-hsservice = "0.48"
 tor-hscrypto = "0.48"
+tor-hsclient = "0.48"
+tor-keymgr = "0.48"
+tor-llcrypto = "0.48"
+tor-config = "0.48"
 
 # ---- Cryptography --------------------------------------------------------------
 spake2 = "0.4"
@@ -109,6 +116,7 @@ serde = { version = "1.0", default-features = false, features = [
 phantom-mem = { path = "crates/phantom-mem" }
 phantom-crypto = { path = "crates/phantom-crypto" }
 phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr" }
+phantom-mailboxd = { path = "relay/phantom-mailboxd" }
 phantom-net = { path = "crates/phantom-net" }
 phantom-tripwire = { path = "crates/phantom-tripwire" }
 

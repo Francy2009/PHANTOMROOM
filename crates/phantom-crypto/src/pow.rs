@@ -6,6 +6,8 @@
 //! minute prevents replay across rooms and limits the usefulness of precomputed
 //! work.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 /// Default difficulty in leading zero bits (18–20 is the design range).
 pub const DEFAULT_DIFFICULTY_BITS: u32 = 20;
 
@@ -17,6 +19,24 @@ pub const MAX_DIFFICULTY_BITS: u32 = 32;
 
 /// Domain separation prefix for the PoW hash.
 pub const POW_DOMAIN: &[u8] = b"phantomroom-pow-v1";
+
+/// Proof-of-work solution bound to a Unix minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowProof {
+    /// Minute the proof was mined for.
+    pub minute: u64,
+    /// Satisfying nonce.
+    pub nonce: u64,
+}
+
+/// Returns the current Unix minute.
+#[must_use]
+pub fn current_unix_minute() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() / 60)
+        .unwrap_or_default()
+}
 
 /// Finds a nonce satisfying `difficulty_bits` for the given tag and minute.
 pub fn solve(slot_tag: &[u8; 32], unix_minute: u64, difficulty_bits: u32) -> Result<u64, PowError> {

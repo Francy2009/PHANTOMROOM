@@ -1,10 +1,24 @@
-//! Ephemeral in-RAM Arti transport.
+//! Ephemeral in-RAM Arti transport and deterministic in-memory mock.
 //!
-//! The real provider builds an `arti-client` configuration whose state and
-//! cache directories are RAM-backed / ephemeral and injects
-//! `KS_tor_client_auth` into the onion-service client key material. The mock
-//! provider gives the test-suite a deterministic, offline, millisecond-scale
-//! transport with the same trait surface.
+//! The real provider boots Arti with an ephemeral keystore and RAM-backed
+//! state/cache directories, then speaks the blind-mailbox wire protocol over
+//! onion streams. The mock provider gives the test-suite a deterministic,
+//! offline, millisecond-scale transport with injectable faults.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures::io::{AsyncReadExt, AsyncWriteExt};
+use phantom_crypto::pow::PowProof;
+use phantom_mailboxd::{
+    Mailbox, RelayError, WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_INVALID_POW,
+    STATUS_NOT_FOUND, STATUS_OK, STATUS_TOO_LARGE,
+};
+
+use crate::NetError;
 
 /// Default timeout for a single rendezvous request.
 pub const RENDEZVOUS_TIMEOUT_SECS: u64 = 45;
@@ -17,3 +31,328 @@ pub const QUORUM_THRESHOLD: usize = 2;
 
 /// Maximum mailbox payload accepted by the transport (2 KiB).
 pub const MAX_MAILBOX_PAYLOAD: usize = 2048;
+
+/// Blind mailbox endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MailboxEndpoint {
+    /// Onion address, including `.onion` for the real provider.
+    pub onion: String,
+    /// TCP port.
+    pub port: u16,
+}
+
+impl MailboxEndpoint {
+    /// Creates an endpoint.
+    #[must_use]
+    pub fn new(onion: impl Into<String>, port: u16) -> Self {
+        Self {
+            onion: onion.into(),
+            port,
+        }
+    }
+}
+
+/// Transport abstraction used by the rendezvous quorum.
+#[async_trait]
+pub trait TransportProvider: Send + Sync {
+    /// Writes a slot.
+    async fn put(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+        payload: Vec<u8>,
+        proof: PowProof,
+    ) -> Result<(), NetError>;
+
+    /// Reads a slot, returning `None` when it is missing.
+    async fn get(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, NetError>;
+
+    /// Removes a slot.
+    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError>;
+}
+
+/// Injectable mock faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockFault {
+    /// Honest endpoint.
+    None,
+    /// Every request fails as unreachable.
+    Offline,
+    /// Every other read returns a garbage payload.
+    GarbageHalf,
+    /// Writes store a one-bit-corrupted payload.
+    CorruptPayload,
+}
+
+struct MockEndpoint {
+    mailbox: Arc<Mailbox>,
+    fault: MockFault,
+    gets: AtomicUsize,
+}
+
+/// Deterministic in-memory transport with fault injection.
+#[derive(Default)]
+pub struct MockMemoryTorProvider {
+    endpoints: Mutex<HashMap<MailboxEndpoint, MockEndpoint>>,
+}
+
+impl MockMemoryTorProvider {
+    /// Creates an empty mock transport.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a mailbox endpoint.
+    pub fn register(&self, endpoint: MailboxEndpoint, mailbox: Arc<Mailbox>) {
+        self.endpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                endpoint,
+                MockEndpoint {
+                    mailbox,
+                    fault: MockFault::None,
+                    gets: AtomicUsize::new(0),
+                },
+            );
+    }
+
+    /// Sets the fault for an endpoint.
+    pub fn set_fault(&self, endpoint: &MailboxEndpoint, fault: MockFault) {
+        if let Some(entry) = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(endpoint)
+        {
+            entry.fault = fault;
+        }
+    }
+}
+
+#[async_trait]
+impl TransportProvider for MockMemoryTorProvider {
+    async fn put(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+        payload: Vec<u8>,
+        proof: PowProof,
+    ) -> Result<(), NetError> {
+        let mut endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = endpoints.get_mut(endpoint).ok_or(NetError::Unreachable)?;
+        if entry.fault == MockFault::Offline {
+            return Err(NetError::Unreachable);
+        }
+        let payload = if entry.fault == MockFault::CorruptPayload && !payload.is_empty() {
+            let mut corrupted = payload;
+            corrupted[0] ^= 0x01;
+            corrupted
+        } else {
+            payload
+        };
+        entry
+            .mailbox
+            .put(
+                tag,
+                payload,
+                proof,
+                phantom_crypto::pow::current_unix_minute(),
+            )
+            .map_err(map_relay)
+    }
+
+    async fn get(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, NetError> {
+        let mut endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = endpoints.get_mut(endpoint).ok_or(NetError::Unreachable)?;
+        match entry.fault {
+            MockFault::Offline => Err(NetError::Unreachable),
+            MockFault::GarbageHalf if entry.gets.fetch_add(1, Ordering::Relaxed) % 2 == 0 => {
+                Ok(Some(vec![0xA5; 64]))
+            }
+            _ => match entry.mailbox.get(&tag) {
+                Ok(payload) => Ok(Some(payload)),
+                Err(RelayError::NotFound) => Ok(None),
+                Err(error) => Err(map_relay(error)),
+            },
+        }
+    }
+
+    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError> {
+        let mut endpoints = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = endpoints.get_mut(endpoint).ok_or(NetError::Unreachable)?;
+        if entry.fault == MockFault::Offline {
+            return Err(NetError::Unreachable);
+        }
+        match entry.mailbox.remove(&tag) {
+            Ok(()) | Err(RelayError::NotFound) => Ok(()),
+            Err(error) => Err(map_relay(error)),
+        }
+    }
+}
+
+fn map_relay(error: RelayError) -> NetError {
+    match error {
+        RelayError::InvalidPow => NetError::MailboxRejected("invalid proof-of-work"),
+        RelayError::PayloadTooLarge => NetError::MailboxPayloadTooLarge,
+        RelayError::NotFound => NetError::MailboxRejected("not found"),
+        RelayError::CapacityExhausted => NetError::MailboxRejected("capacity exhausted"),
+        RelayError::Malformed => NetError::MalformedFrame,
+    }
+}
+
+/// Real Arti transport with an ephemeral keystore and RAM-backed state.
+pub struct ArtiTorProvider {
+    client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+}
+
+impl ArtiTorProvider {
+    /// Boots Arti with `/dev/shm` state/cache and an in-memory keystore.
+    pub async fn new() -> Result<Self, NetError> {
+        let base = PathBuf::from("/dev/shm/phantomroom-arti");
+        let state = base.join("state");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&state).map_err(|_| NetError::TransportInit("state directory"))?;
+        std::fs::create_dir_all(&cache).map_err(|_| NetError::TransportInit("cache directory"))?;
+
+        let mut builder =
+            arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
+        builder
+            .storage()
+            .keystore()
+            .enabled(tor_config::BoolOrAuto::Explicit(true))
+            .primary()
+            .kind(tor_config::ExplicitOrAuto::Explicit(
+                tor_keymgr::config::ArtiKeystoreKind::Ephemeral,
+            ));
+        let config = builder
+            .build()
+            .map_err(|_| NetError::TransportInit("arti configuration"))?;
+        let client = arti_client::TorClient::create_bootstrapped(config)
+            .await
+            .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
+        Ok(Self { client })
+    }
+
+    /// Installs a deterministic `KS_tor_client_auth` key for an onion service.
+    pub fn install_client_auth(
+        &self,
+        endpoint: &MailboxEndpoint,
+        secret: &[u8; 32],
+    ) -> Result<(), NetError> {
+        let hs_id: tor_hscrypto::pk::HsId = endpoint
+            .onion
+            .parse()
+            .map_err(|_| NetError::TransportInit("invalid onion id"))?;
+        let secret: tor_llcrypto::pk::curve25519::StaticSecret = (*secret).into();
+        let secret: tor_hscrypto::pk::HsClientDescEncSecretKey = secret.into();
+        let keypair = tor_hscrypto::pk::HsClientDescEncKeypair::from_secret_key(secret);
+        let specifier = tor_hsclient::HsClientDescEncKeypairSpecifier::new(hs_id);
+        self.client
+            .keymgr()
+            .map_err(|_| NetError::TransportInit("keymgr unavailable"))?
+            .insert(
+                keypair,
+                &specifier,
+                tor_keymgr::KeystoreSelector::Primary,
+                true,
+            )
+            .map_err(|_| NetError::TransportInit("client auth insertion"))?;
+        Ok(())
+    }
+
+    async fn request(
+        &self,
+        endpoint: &MailboxEndpoint,
+        request: &WireRequest,
+    ) -> Result<WireResponse, NetError> {
+        let mut stream = self
+            .client
+            .connect((endpoint.onion.as_str(), endpoint.port))
+            .await
+            .map_err(|_| NetError::Unreachable)?;
+        stream
+            .write_all(&request.encode())
+            .await
+            .map_err(|_| NetError::Unreachable)?;
+        stream.flush().await.map_err(|_| NetError::Unreachable)?;
+
+        let mut header = [0u8; RESPONSE_HEADER_LEN];
+        stream
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| NetError::MalformedFrame)?;
+        let length = WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
+        let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
+        full.extend_from_slice(&header);
+        if length > 0 {
+            let mut payload = vec![0u8; length];
+            stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(|_| NetError::MalformedFrame)?;
+            full.extend_from_slice(&payload);
+        }
+        WireResponse::decode(&full).ok_or(NetError::MalformedFrame)
+    }
+}
+
+#[async_trait]
+impl TransportProvider for ArtiTorProvider {
+    async fn put(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+        payload: Vec<u8>,
+        proof: PowProof,
+    ) -> Result<(), NetError> {
+        let response = self
+            .request(endpoint, &WireRequest::put(tag, payload, proof))
+            .await?;
+        match response.status {
+            STATUS_OK => Ok(()),
+            STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
+            STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
+            _ => Err(NetError::MalformedFrame),
+        }
+    }
+
+    async fn get(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, NetError> {
+        let response = self.request(endpoint, &WireRequest::get(tag)).await?;
+        match response.status {
+            STATUS_OK => Ok(Some(response.payload)),
+            STATUS_NOT_FOUND => Ok(None),
+            _ => Err(NetError::MalformedFrame),
+        }
+    }
+
+    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError> {
+        let response = self.request(endpoint, &WireRequest::remove(tag)).await?;
+        match response.status {
+            STATUS_OK | STATUS_NOT_FOUND => Ok(()),
+            _ => Err(NetError::MalformedFrame),
+        }
+    }
+}

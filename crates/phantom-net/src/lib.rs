@@ -22,6 +22,11 @@ pub use cell::{
     Cell, CellType, CELL_CIPHERTEXT_LEN, CELL_DATA_LEN, CELL_HEADER_LEN, CELL_NONCE_LEN,
     CELL_TAG_LEN, CELL_WIRE_LEN,
 };
+pub use quorum_rv::{QuorumConfig, QuorumRendezvous, RendezvousResult};
+pub use tor_engine::{
+    ArtiTorProvider, MailboxEndpoint, MockFault, MockMemoryTorProvider, TransportProvider,
+    MAX_MAILBOX_PAYLOAD, QUORUM_SIZE, QUORUM_THRESHOLD, RENDEZVOUS_TIMEOUT_SECS,
+};
 
 /// Network-layer failures shared by the transport, rendezvous, tunnel and decoy.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +41,10 @@ pub enum NetError {
     MailboxPayloadTooLarge,
     #[error("malformed transport frame")]
     MalformedFrame,
+    #[error("mailbox rejected request: {0}")]
+    MailboxRejected(&'static str),
+    #[error("proof-of-work failed")]
+    PowFailed,
     #[error("cell payload of {0} bytes exceeds capacity")]
     CellPayloadTooLarge(usize),
     #[error("invalid cell length: expected {expected}, got {got}")]

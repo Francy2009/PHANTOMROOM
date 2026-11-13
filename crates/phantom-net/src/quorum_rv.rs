@@ -4,3 +4,217 @@
 //! replies, publish/fetch the three Shamir shares and reconstruct the
 //! `.onion` descriptor plus Tor client-auth credentials. A single dead or
 //! Byzantine mailbox must not prevent the rendezvous.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use phantom_crypto::handshake::{
+    derive_tor_client_auth, pake_finish, pake_start_a, pake_start_b, TorClientAuth,
+};
+use phantom_crypto::pow::{self, PowProof, DEFAULT_DIFFICULTY_BITS};
+use phantom_crypto::shamir::{self, ShamirError};
+use phantom_crypto::RoomCode;
+use zeroize::Zeroizing;
+
+use crate::tor_engine::{MailboxEndpoint, TransportProvider, QUORUM_SIZE, QUORUM_THRESHOLD};
+use crate::NetError;
+
+const HOST_ID: &[u8] = b"phantomroom-host";
+const JOINER_ID: &[u8] = b"phantomroom-joiner";
+
+/// Quorum retry policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuorumConfig {
+    /// PoW difficulty in leading zero bits.
+    pub difficulty_bits: u32,
+    /// Number of retry rounds.
+    pub retries: usize,
+    /// Delay between retry rounds.
+    pub retry_delay: Duration,
+}
+
+impl Default for QuorumConfig {
+    fn default() -> Self {
+        Self {
+            difficulty_bits: DEFAULT_DIFFICULTY_BITS,
+            retries: 8,
+            retry_delay: Duration::from_millis(10),
+        }
+    }
+}
+
+/// Successful rendezvous output.
+pub struct RendezvousResult {
+    /// Reconstructed `.onion` descriptor.
+    pub descriptor: Zeroizing<String>,
+    /// Deterministic Tor v3 client-auth keypair.
+    pub client_auth: TorClientAuth,
+}
+
+/// Quorum rendezvous client.
+pub struct QuorumRendezvous {
+    endpoints: [MailboxEndpoint; QUORUM_SIZE],
+    transport: Arc<dyn TransportProvider>,
+    slot_tag: [u8; 32],
+    pake_secret: Zeroizing<[u8; 32]>,
+    config: QuorumConfig,
+}
+
+impl QuorumRendezvous {
+    /// Creates a rendezvous client for a room code.
+    #[must_use]
+    pub fn new(
+        endpoints: [MailboxEndpoint; QUORUM_SIZE],
+        transport: Arc<dyn TransportProvider>,
+        code: &RoomCode,
+        config: QuorumConfig,
+    ) -> Self {
+        Self {
+            endpoints,
+            transport,
+            slot_tag: code.slot_tag(),
+            pake_secret: code.pake_secret(),
+            config,
+        }
+    }
+
+    /// Host side: publishes the descriptor shares and returns the local result.
+    pub async fn host(&self, descriptor: &str) -> Result<RendezvousResult, NetError> {
+        let (state, message_a) = pake_start_a(&self.pake_secret, HOST_ID, JOINER_ID);
+        self.put_broadcast(message_tag(&self.slot_tag, b"a"), message_a)
+            .await?;
+        let message_b = self.get_quorum(message_tag(&self.slot_tag, b"b")).await?;
+        let k_pake = pake_finish(state, &message_b).map_err(|_| NetError::PakeFailed)?;
+
+        let shares = shamir::split(descriptor.as_bytes(), &k_pake)
+            .map_err(|_| NetError::ReconstructionFailed)?;
+        let mut published = 0usize;
+        for (index, share) in shares.into_iter().enumerate() {
+            let tag = share_tag(&self.slot_tag, index);
+            if self
+                .put_to(&self.endpoints[index], tag, share)
+                .await
+                .is_ok()
+            {
+                published += 1;
+            }
+        }
+        if published < QUORUM_THRESHOLD {
+            return Err(NetError::QuorumNotReached(published));
+        }
+
+        Ok(RendezvousResult {
+            descriptor: Zeroizing::new(descriptor.to_owned()),
+            client_auth: derive_tor_client_auth(&k_pake),
+        })
+    }
+
+    /// Joiner side: reconstructs the descriptor from at least two shares.
+    pub async fn joiner(&self) -> Result<RendezvousResult, NetError> {
+        let (state, message_b) = pake_start_b(&self.pake_secret, HOST_ID, JOINER_ID);
+        self.put_broadcast(message_tag(&self.slot_tag, b"b"), message_b)
+            .await?;
+        let message_a = self.get_quorum(message_tag(&self.slot_tag, b"a")).await?;
+        let k_pake = pake_finish(state, &message_a).map_err(|_| NetError::PakeFailed)?;
+
+        let mut last_error = NetError::ReconstructionFailed;
+        for _ in 0..self.config.retries {
+            let mut shares = Vec::with_capacity(QUORUM_SIZE);
+            for index in 0..QUORUM_SIZE {
+                let tag = share_tag(&self.slot_tag, index);
+                if let Ok(Some(share)) = self.transport.get(&self.endpoints[index], tag).await {
+                    shares.push(share);
+                }
+            }
+            match shamir::recover_descriptor(&shares, &k_pake) {
+                Ok(descriptor) => {
+                    return Ok(RendezvousResult {
+                        descriptor,
+                        client_auth: derive_tor_client_auth(&k_pake),
+                    });
+                }
+                Err(error) => last_error = map_shamir(error),
+            }
+            tokio::time::sleep(self.config.retry_delay).await;
+        }
+        Err(last_error)
+    }
+
+    async fn put_broadcast(&self, tag: [u8; 32], payload: Vec<u8>) -> Result<(), NetError> {
+        let futures = self
+            .endpoints
+            .iter()
+            .map(|endpoint| self.put_to(endpoint, tag, payload.clone()));
+        let results = futures::future::join_all(futures).await;
+        let successes = results.iter().filter(|result| result.is_ok()).count();
+        if successes >= QUORUM_THRESHOLD {
+            Ok(())
+        } else {
+            Err(NetError::QuorumNotReached(successes))
+        }
+    }
+
+    async fn get_quorum(&self, tag: [u8; 32]) -> Result<Vec<u8>, NetError> {
+        let mut best = 0usize;
+        for _ in 0..self.config.retries {
+            let futures = self
+                .endpoints
+                .iter()
+                .map(|endpoint| self.transport.get(endpoint, tag));
+            let results = futures::future::join_all(futures).await;
+            let payloads: Vec<Vec<u8>> = results
+                .into_iter()
+                .filter_map(|result| result.ok().flatten())
+                .collect();
+            for payload in &payloads {
+                let count = payloads.iter().filter(|other| *other == payload).count();
+                best = best.max(count);
+                if count >= QUORUM_THRESHOLD {
+                    return Ok(payload.clone());
+                }
+            }
+            tokio::time::sleep(self.config.retry_delay).await;
+        }
+        Err(NetError::QuorumNotReached(best))
+    }
+
+    async fn put_to(
+        &self,
+        endpoint: &MailboxEndpoint,
+        tag: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<(), NetError> {
+        let minute = pow::current_unix_minute();
+        let difficulty = self.config.difficulty_bits;
+        let nonce = tokio::task::spawn_blocking(move || pow::solve(&tag, minute, difficulty))
+            .await
+            .map_err(|_| NetError::Timeout)?
+            .map_err(|_| NetError::PowFailed)?;
+        self.transport
+            .put(endpoint, tag, payload, PowProof { minute, nonce })
+            .await
+    }
+}
+
+fn message_tag(slot_tag: &[u8; 32], role: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"phantomroom-rendezvous-message-v1");
+    hasher.update(role);
+    hasher.update(slot_tag);
+    *hasher.finalize().as_bytes()
+}
+
+fn share_tag(slot_tag: &[u8; 32], index: usize) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"phantomroom-rendezvous-share-v1");
+    hasher.update(&(index as u64).to_le_bytes());
+    hasher.update(slot_tag);
+    *hasher.finalize().as_bytes()
+}
+
+fn map_shamir(error: ShamirError) -> NetError {
+    match error {
+        ShamirError::InvalidDescriptor => NetError::InvalidDescriptor,
+        _ => NetError::ReconstructionFailed,
+    }
+}

@@ -3675,12 +3675,9 @@ dependencies = [
 name = "phantom-mailboxd"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "phantom-crypto",
- "subtle",
  "thiserror 2.0.21",
  "tokio",
- "zeroize",
 ]
 
 [[package]]
@@ -3702,9 +3699,11 @@ name = "phantom-net"
 version = "0.1.0"
 dependencies = [
  "arti-client",
+ "async-trait",
  "blake3",
  "futures",
  "phantom-crypto",
+ "phantom-mailboxd",
  "phantom-mem",
  "phantom-wasm-cdr",
  "postcard",
@@ -3712,8 +3711,12 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "tor-config",
+ "tor-hsclient",
  "tor-hscrypto",
  "tor-hsservice",
+ "tor-keymgr",
+ "tor-llcrypto",
  "tor-rtcompat",
  "zeroize",
 ]

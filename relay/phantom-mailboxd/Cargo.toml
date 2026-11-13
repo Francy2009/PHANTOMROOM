@@ -14,9 +14,6 @@ workspace = true
 [dependencies]
 phantom-crypto.workspace = true
 tokio.workspace = true
-blake3.workspace = true
-subtle.workspace = true
-zeroize.workspace = true
 thiserror.workspace = true
 
 [[bin]]

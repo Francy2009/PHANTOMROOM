@@ -28,6 +28,6 @@ pub use handshake::{
     HandshakeError, HandshakeInit, HandshakeResp, HandshakeSecrets, PakeState, SasCode,
     TorClientAuth,
 };
-pub use pow::PowError;
+pub use pow::{PowError, PowProof};
 pub use pq_ratchet::{DecryptOutcome, PqDoubleRatchet, RatchetCell, RatchetError};
 pub use shamir::ShamirError;
