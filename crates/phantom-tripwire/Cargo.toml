@@ -1,0 +1,19 @@
+[package]
+name = "phantom-tripwire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "USB dead-man's switch and ephemeral clipboard scrubber"
+
+[lints]
+workspace = true
+
+[dependencies]
+nusb.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
