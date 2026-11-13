@@ -1,0 +1,29 @@
+[package]
+name = "phantom-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Ephemeral Arti Tor transport, quorum rendezvous, isochronous 4096-byte tunnel"
+
+[lints]
+workspace = true
+
+[dependencies]
+phantom-mem.workspace = true
+phantom-crypto.workspace = true
+phantom-wasm-cdr.workspace = true
+tokio.workspace = true
+futures.workspace = true
+arti-client.workspace = true
+tor-rtcompat.workspace = true
+tor-hsservice.workspace = true
+tor-hscrypto.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+postcard.workspace = true
+serde.workspace = true
+thiserror.workspace = true
