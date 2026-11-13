@@ -1,0 +1,126 @@
+# PHANTOMROOM (APEX v3.0) — hardened, zero-disk, zero-GPU, zero-JIT workspace.
+#
+# Security invariant: `unsafe_code` is forbidden workspace-wide. The single
+# exception is `phantom-mem`, which opts out in its own Cargo.toml because it is
+# the only crate allowed to issue OS syscalls (memfd_secret, mlock, mprotect,
+# prctl, Landlock, Seccomp-BPF).
+[workspace]
+resolver = "2"
+members = [
+    "crates/phantom-mem",
+    "crates/phantom-crypto",
+    "crates/phantom-wasm-cdr",
+    "crates/phantom-net",
+    "crates/phantom-tripwire",
+    "crates/phantom-app",
+    "relay/phantom-mailboxd",
+]
+# The CDR guest is a freestanding `no_std` wasm32 module with its own workspace.
+exclude = ["wasm-guests/cdr-guest"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-or-later"
+authors = ["PHANTOMROOM Contributors"]
+repository = "https://github.com/phantomroom/phantomroom"
+description = "Zero-disk, zero-GPU, zero-JIT ephemeral communication bunker"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+# ---- Async runtime / utilities -------------------------------------------------
+tokio = { version = "1.54", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+] }
+futures = "0.3"
+thiserror = "2"
+
+# ---- Tor / Arti ----------------------------------------------------------------
+arti-client = { version = "0.48", default-features = false, features = [
+    "onion-service-client",
+    "onion-service-service",
+    "experimental-api",
+    "tokio",
+    "rustls",
+] }
+tor-rtcompat = { version = "0.48", features = ["tokio", "rustls"] }
+tor-hsservice = "0.48"
+tor-hscrypto = "0.48"
+
+# ---- Cryptography --------------------------------------------------------------
+spake2 = "0.4"
+x25519-dalek = { version = "3.0", features = ["zeroize", "static_secrets", "getrandom"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
+ml-kem = { version = "0.3", features = ["zeroize", "getrandom"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+blake3 = { version = "1.8", features = ["zeroize"] }
+sharks = { version = "0.5", features = ["zeroize_memory"] }
+rand = { version = "0.10", features = ["std", "std_rng", "sys_rng"] }
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["derive"] }
+
+# ---- Wasm sandbox --------------------------------------------------------------
+wasmi = { version = "2.0", default-features = false, features = [
+    "std",
+    "deterministic",
+    "validate",
+] }
+
+# ---- Hardware / OS -------------------------------------------------------------
+nusb = { version = "0.2", default-features = false }
+libc = "0.2"
+landlock = "0.4"
+seccompiler = "0.5"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+# ---- GUI (CPU-only tiny-skia renderer, never wgpu/webview) ----------------------
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "tokio",
+    "advanced",
+] }
+
+# ---- Serialization -------------------------------------------------------------
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", default-features = false, features = [
+    "derive",
+    "alloc",
+] }
+
+# ---- Internal crates -----------------------------------------------------------
+phantom-mem = { path = "crates/phantom-mem" }
+phantom-crypto = { path = "crates/phantom-crypto" }
+phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr" }
+phantom-net = { path = "crates/phantom-net" }
+phantom-tripwire = { path = "crates/phantom-tripwire" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = true
+debug = false
+incremental = false
+
+[profile.dev]
+overflow-checks = true
