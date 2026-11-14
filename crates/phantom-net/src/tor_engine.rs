@@ -6,6 +6,7 @@
 //! offline, millisecond-scale transport with injectable faults.
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -226,6 +227,7 @@ pub struct ArtiTorProvider {
 
 impl ArtiTorProvider {
     /// Boots Arti with `/dev/shm` state/cache and an in-memory keystore.
+    #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
         let base = PathBuf::from("/dev/shm/phantomroom-arti");
         let state = base.join("state");
@@ -250,6 +252,15 @@ impl ArtiTorProvider {
             .await
             .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
         Ok(Self { client })
+    }
+
+    /// Non-Linux hosts have no guaranteed RAM-backed filesystem, so the real
+    /// provider fails closed instead of writing Arti state to disk.
+    #[cfg(not(target_os = "linux"))]
+    pub async fn new() -> Result<Self, NetError> {
+        Err(NetError::TransportInit(
+            "Arti RAM-backed state requires Linux /dev/shm",
+        ))
     }
 
     /// Installs a deterministic `KS_tor_client_auth` key for an onion service.

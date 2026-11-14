@@ -165,6 +165,27 @@ repository as a substitute for OS-level hardening.
 
 ---
 
+## Current GUI demo scope
+
+The `iced` binary is a **local demonstration shell** of the secure workflow:
+
+- room-code generation/parsing, scrambled keypad, blocking SAS gate;
+- local chat transcript (RAM only);
+- drag-and-drop file → CDR (`wasmi`) → `RamVault` → focus-locked preview;
+- panic wipe (`PANIC WIPE` / `Ctrl+Shift+Backspace`);
+- metronome-gear selection and USB-tripwire toggle state.
+
+The GUI does **not yet** establish a live peer session: `tunnel_sender` is not
+connected to a `QuorumRendezvous` / `IsochronousTunnel`, chat is local, the USB
+guard loop is not spawned by the UI, and Arti bootstrap is used only as a
+readiness probe. Those transport, crypto, file-transfer and decoy components
+are implemented and tested at library level (see `phantom-net` tests).
+
+On non-Linux hosts the real Arti provider fails closed because there is no
+guaranteed RAM-backed `/dev/shm`; the GUI still runs in local demo mode.
+
+---
+
 ## Reproducible releases
 
 `.github/workflows/reproducible-release.yml` runs formatting, Clippy, the full
