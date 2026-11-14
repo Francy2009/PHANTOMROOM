@@ -21,6 +21,7 @@ iced.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
+rand.workspace = true
 
 # iced's CPU-only renderer still needs a windowing backend on Linux. These
 # features select winit's X11/Wayland surfaces and the matching softbuffer

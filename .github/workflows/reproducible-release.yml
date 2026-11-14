@@ -1,0 +1,93 @@
+name: reproducible-release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy,rustfmt
+
+      - name: Install windowing build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build CDR guest
+        run: |
+          cargo build \
+            --manifest-path wasm-guests/cdr-guest/Cargo.toml \
+            --target wasm32-unknown-unknown --release
+
+      - name: Audit forbidden GPU/WebView/JIT dependencies
+        run: |
+          if grep -nE '^name = "(wgpu|wry|tauri|webkit2gtk|cranelift|wasmtime)"' \
+            Cargo.lock wasm-guests/cdr-guest/Cargo.lock; then
+            echo "forbidden dependency detected"
+            exit 1
+          fi
+
+      - name: Audit unsafe confinement
+        run: |
+          if grep -RInE '\bunsafe[[:space:]]*(\{|fn|impl|trait)' \
+            --include='*.rs' crates relay wasm-guests \
+            | grep -v '^crates/phantom-mem/'; then
+            echo "unsafe outside phantom-mem"
+            exit 1
+          fi
+
+      - name: Audit zero-disk application code
+        run: |
+          if grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir' \
+            --include='*.rs' crates relay wasm-guests \
+            | grep -v '^crates/phantom-mem/'; then
+            echo "disk-write API in application crate"
+            exit 1
+          fi
+
+      - name: Release build
+        run: cargo build --workspace --release
+
+      - name: Install Cosign
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign release binary
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          cosign sign-blob --yes \
+            --bundle target/release/phantomroom.sigstore.json \
+            target/release/phantomroom
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: phantomroom-${{ github.sha }}
+          if-no-files-found: ignore
+          path: |
+            target/release/phantomroom
+            target/release/phantomroom.sigstore.json

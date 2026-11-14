@@ -21,7 +21,9 @@ pub mod kernel_cage;
 pub mod ram_vault;
 pub mod secret_alloc;
 
-pub use hardening::{apply_early_hardening, KernelError, KernelResult};
+pub use hardening::{
+    apply_early_hardening, set_window_display_affinity, KernelError, KernelResult,
+};
 pub use kernel_cage::{engage_zero_disk_cage, CageReport};
 pub use ram_vault::{
     RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
