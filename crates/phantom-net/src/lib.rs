@@ -14,6 +14,7 @@
 
 pub mod cell;
 pub mod decoy_loop;
+pub mod file_transfer;
 pub mod isochronous;
 pub mod quorum_rv;
 pub mod tor_engine;
@@ -21,6 +22,13 @@ pub mod tor_engine;
 pub use cell::{
     Cell, CellType, CELL_CIPHERTEXT_LEN, CELL_DATA_LEN, CELL_HEADER_LEN, CELL_NONCE_LEN,
     CELL_TAG_LEN, CELL_WIRE_LEN,
+};
+pub use decoy_loop::{DecoyPeerActor, DecoyTasks, DECOY_DOCUMENT_COUNT};
+pub use file_transfer::{FileTransfer, ReceivedFile, MAX_FILE_BYTES};
+pub use isochronous::{
+    IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelReceiver, TunnelRole,
+    TunnelSender, TunnelTasks, BALANCED_BYTES_PER_SEC, BURST_BYTES_PER_SEC, FILE_CHUNK_BYTES,
+    STEALTH_BYTES_PER_SEC,
 };
 pub use quorum_rv::{QuorumConfig, QuorumRendezvous, RendezvousResult};
 pub use tor_engine::{
@@ -45,6 +53,12 @@ pub enum NetError {
     MailboxRejected(&'static str),
     #[error("proof-of-work failed")]
     PowFailed,
+    #[error("ratchet failure")]
+    RatchetFailed,
+    #[error("CDR rejected file")]
+    CdrRejected,
+    #[error("vault operation failed")]
+    VaultFailed,
     #[error("cell payload of {0} bytes exceeds capacity")]
     CellPayloadTooLarge(usize),
     #[error("invalid cell length: expected {expected}, got {got}")]

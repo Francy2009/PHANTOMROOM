@@ -111,16 +111,7 @@ impl RamVault {
             return Err(VaultError::AlreadyExists(id));
         }
 
-        let blob_len = NONCE_LEN
-            .checked_add(plaintext.len())
-            .and_then(|value| value.checked_add(TAG_LEN))
-            .ok_or(VaultError::Crypto)?;
-        let cost = plaintext
-            .len()
-            .checked_add(blob_len)
-            .and_then(|value| value.checked_add(WRAPPED_DEK_LEN))
-            .and_then(|value| value.checked_add(ENTRY_METADATA_COST))
-            .ok_or(VaultError::Crypto)?;
+        let cost = self.cost_for(plaintext.len()).ok_or(VaultError::Crypto)?;
         let new_used = self
             .used
             .checked_add(cost)
@@ -199,6 +190,16 @@ impl RamVault {
         Ok(view)
     }
 
+    /// Returns `true` when a blob of `plaintext_len` bytes fits the quota.
+    #[must_use]
+    pub fn can_fit(&self, plaintext_len: usize) -> bool {
+        self.cost_for(plaintext_len).is_some_and(|cost| {
+            self.used
+                .checked_add(cost)
+                .is_some_and(|total| total <= self.quota)
+        })
+    }
+
     /// Deletes a blob and immediately zeroizes its ciphertext and wrapped DEK.
     pub fn delete(&mut self, id: u64) -> VaultResult<()> {
         let entry = self.entries.remove(&id).ok_or(VaultError::NotFound(id))?;
@@ -213,6 +214,16 @@ impl RamVault {
         self.master_key.zeroize();
         self.used = 0;
         self.sealed = true;
+    }
+
+    fn cost_for(&self, plaintext_len: usize) -> Option<usize> {
+        let blob_len = NONCE_LEN
+            .checked_add(plaintext_len)
+            .and_then(|value| value.checked_add(TAG_LEN))?;
+        plaintext_len
+            .checked_add(blob_len)
+            .and_then(|value| value.checked_add(WRAPPED_DEK_LEN))
+            .and_then(|value| value.checked_add(ENTRY_METADATA_COST))
     }
 
     /// Configured quota in bytes.

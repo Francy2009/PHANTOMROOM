@@ -33,3 +33,7 @@ rand.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+crc32fast = "1"

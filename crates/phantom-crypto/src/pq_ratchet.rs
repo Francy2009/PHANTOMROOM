@@ -49,6 +49,16 @@ pub const CELL_CHAT_MSG: u8 = 0x02;
 pub const CELL_RATCHET_KEM_INIT: u8 = 0x03;
 /// Cell type: X25519 pk + ML-KEM-768 ct (1120 bytes).
 pub const CELL_RATCHET_KEM_RESP: u8 = 0x04;
+/// Cell type: sanitised file metadata + total BLAKE3 hash.
+pub const CELL_FILE_OFFER: u8 = 0x10;
+/// Cell type: file transfer accepted.
+pub const CELL_FILE_ACCEPT: u8 = 0x11;
+/// Cell type: file transfer rejected.
+pub const CELL_FILE_REJECT: u8 = 0x12;
+/// Cell type: up to 4049 bytes of file payload.
+pub const CELL_FILE_CHUNK: u8 = 0x13;
+/// Cell type: file transfer complete.
+pub const CELL_FILE_COMPLETE: u8 = 0x14;
 /// Cell type: panic wipe.
 pub const CELL_PANIC_WIPE: u8 = 0xFF;
 

@@ -57,6 +57,18 @@ impl CdrKind {
         }
     }
 
+    /// Decodes a guest ABI discriminator.
+    #[must_use]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Text),
+            1 => Some(Self::Png),
+            2 => Some(Self::Jpeg),
+            3 => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
     /// Human-readable label used by the UI.
     #[must_use]
     pub const fn label(self) -> &'static str {
