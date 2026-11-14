@@ -19,6 +19,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let header = row![
         text(format!("Tier: {}", state.memory_tier().as_str())),
         text(format!("CBR: {}", gear_label(state.gear()))),
+        text(format!("Session: {}", state.session_status())),
         button("Stealth").on_press(Message::SetGear(MetronomeGear::Stealth)),
         button("Balanced").on_press(Message::SetGear(MetronomeGear::Balanced)),
         button("Burst").on_press(Message::SetGear(MetronomeGear::Burst)),

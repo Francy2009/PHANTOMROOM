@@ -11,6 +11,7 @@
 //!    transcript, which the humans compare out of band.
 
 use ml_kem::{DecapsulationKey, MlKem768};
+use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
@@ -115,7 +116,7 @@ pub fn derive_tor_client_auth(k_pake: &[u8; 32]) -> TorClientAuth {
 }
 
 /// First handshake message (initiator -> responder).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeInit {
     /// Ephemeral X25519 public key.
     pub x25519_public: [u8; X25519_PUBLIC_KEY_LEN],
@@ -126,7 +127,7 @@ pub struct HandshakeInit {
 }
 
 /// Second handshake message (responder -> initiator).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeResp {
     /// Ephemeral X25519 public key.
     pub x25519_public: [u8; X25519_PUBLIC_KEY_LEN],

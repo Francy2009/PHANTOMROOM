@@ -93,6 +93,7 @@ impl Default for TunnelConfig {
 pub struct TunnelConnection {
     outbound: mpsc::Sender<RatchetCell>,
     inbound: mpsc::Receiver<RatchetCell>,
+    gear: mpsc::Sender<MetronomeGear>,
 }
 
 impl TunnelConnection {
@@ -102,6 +103,7 @@ impl TunnelConnection {
         (
             TunnelSender {
                 outbound: self.outbound,
+                gear: self.gear,
             },
             TunnelReceiver {
                 inbound: self.inbound,
@@ -124,12 +126,18 @@ impl TunnelConnection {
 #[derive(Clone)]
 pub struct TunnelSender {
     outbound: mpsc::Sender<RatchetCell>,
+    gear: mpsc::Sender<MetronomeGear>,
 }
 
 impl TunnelSender {
     /// Queues a cell.
     pub async fn send(&self, cell: RatchetCell) -> Result<(), NetError> {
         self.outbound.send(cell).await.map_err(|_| NetError::Closed)
+    }
+
+    /// Changes the metronome gear at runtime.
+    pub async fn set_gear(&self, gear: MetronomeGear) -> Result<(), NetError> {
+        self.gear.send(gear).await.map_err(|_| NetError::Closed)
     }
 }
 
@@ -182,12 +190,14 @@ impl IsochronousTunnel {
         let (outbound_tx, outbound_rx) = mpsc::channel(256);
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
         let (control_tx, control_rx) = mpsc::channel(256);
+        let (gear_tx, gear_rx) = mpsc::channel(8);
 
         let send_task = tokio::spawn(send_loop(
             writer,
             Arc::clone(&ratchet),
             outbound_rx,
             control_rx,
+            gear_rx,
             config.gear,
             config.frame_observer.clone(),
         ));
@@ -203,6 +213,7 @@ impl IsochronousTunnel {
             TunnelConnection {
                 outbound: outbound_tx,
                 inbound: inbound_rx,
+                gear: gear_tx,
             },
             TunnelTasks {
                 send: send_task,
@@ -245,6 +256,7 @@ async fn send_loop<W>(
     ratchet: Arc<Mutex<PqDoubleRatchet>>,
     mut outbound: mpsc::Receiver<RatchetCell>,
     mut control: mpsc::Receiver<Vec<u8>>,
+    mut gear_rx: mpsc::Receiver<MetronomeGear>,
     gear: MetronomeGear,
     observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
 ) where
@@ -257,6 +269,7 @@ async fn send_loop<W>(
     let mut sequence = 0u64;
     let mut outbound_open = true;
     let mut control_open = true;
+    let mut gear_open = true;
 
     loop {
         tokio::select! {
@@ -286,6 +299,14 @@ async fn send_loop<W>(
                 match result {
                     Some(wire) => control_wire.push_back(wire),
                     None => control_open = false,
+                }
+            }
+            result = gear_rx.recv(), if gear_open => {
+                match result {
+                    Some(new_gear) => {
+                        interval.reset_after(Duration::from_micros(new_gear.cell_interval_micros()));
+                    }
+                    None => gear_open = false,
                 }
             }
         }

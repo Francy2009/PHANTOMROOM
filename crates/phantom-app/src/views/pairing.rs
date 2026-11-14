@@ -1,6 +1,6 @@
 //! Pairing view: scrambled keypad and five-word room code entry.
 
-use iced::widget::{button, row, text, text_input, Column, Row};
+use iced::widget::{button, column, row, text, text_input, Column, Row};
 use iced::Element;
 
 use crate::app::Message;
@@ -78,6 +78,24 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             state.word_picker().selected().join("-")
         )));
     }
+
+    let local_session = column![
+        text("Local TCP session").size(18),
+        row![
+            text_input("127.0.0.1:9000", state.listen_addr()).on_input(Message::ListenAddrChanged),
+            button("Start local host").on_press(Message::StartLocalHost),
+        ]
+        .spacing(8),
+        row![
+            text_input("127.0.0.1:9000", state.connect_addr())
+                .on_input(Message::ConnectAddrChanged),
+            button("Connect local peer").on_press(Message::StartLocalJoiner),
+        ]
+        .spacing(8),
+        text(state.session_status()),
+    ]
+    .spacing(8);
+    content = content.push(local_session);
 
     content.into()
 }

@@ -4,13 +4,14 @@
 //! `FILE_CHUNK` stream -> BLAKE3 verification -> CDR sanitisation ->
 //! encrypted storage in `RamVault` -> `FILE_COMPLETE` acknowledgement.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use phantom_crypto::pq_ratchet::{
     RatchetCell, CELL_FILE_ACCEPT, CELL_FILE_CHUNK, CELL_FILE_COMPLETE, CELL_FILE_OFFER,
-    CELL_FILE_REJECT,
+    CELL_FILE_REJECT, CELL_PANIC_WIPE,
 };
-use phantom_mem::{RamVault, VaultError};
+use phantom_mem::{RamVault, SecretVec, VaultError};
 use phantom_wasm_cdr::{CdrEngine, CdrKind};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -34,7 +35,7 @@ struct FileOffer {
 /// Received and sanitised file metadata.
 #[derive(Debug)]
 pub struct ReceivedFile {
-    /// Vault identifier.
+    /// Vault identifier (assigned by the caller when the file is stored).
     pub id: u64,
     /// Sanitised base name.
     pub name: String,
@@ -84,6 +85,22 @@ impl FileTransfer {
         kind: CdrKind,
         bytes: &[u8],
     ) -> Result<[u8; 32], NetError> {
+        let mut deferred = VecDeque::new();
+        Self::send_with(sender, receiver, name, kind, bytes, &mut deferred).await
+    }
+
+    /// Sends a file, forwarding non-file cells to `deferred`.
+    ///
+    /// The caller must drain `deferred` after this function returns; this keeps
+    /// chat and panic cells from being lost while a file is in flight.
+    pub async fn send_with(
+        sender: &TunnelSender,
+        receiver: &mut TunnelReceiver,
+        name: &str,
+        kind: CdrKind,
+        bytes: &[u8],
+        deferred: &mut VecDeque<RatchetCell>,
+    ) -> Result<[u8; 32], NetError> {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(NetError::MalformedFrame);
         }
@@ -102,7 +119,13 @@ impl FileTransfer {
             match cell.cell_type {
                 CELL_FILE_ACCEPT => break,
                 CELL_FILE_REJECT => return Err(NetError::QuotaExhausted),
-                _ => continue,
+                _ => {
+                    let panic = cell.cell_type == CELL_PANIC_WIPE;
+                    deferred.push_back(cell);
+                    if panic {
+                        return Err(NetError::Closed);
+                    }
+                }
             }
         }
 
@@ -113,8 +136,13 @@ impl FileTransfer {
 
         loop {
             let cell = receiver.recv().await?;
-            if cell.cell_type == CELL_FILE_COMPLETE {
-                break;
+            match cell.cell_type {
+                CELL_FILE_COMPLETE => break,
+                CELL_PANIC_WIPE => {
+                    deferred.push_back(cell);
+                    return Err(NetError::Closed);
+                }
+                _ => deferred.push_back(cell),
             }
         }
         Ok(hash)
@@ -127,25 +155,60 @@ impl FileTransfer {
         vault: &Mutex<RamVault>,
         id: u64,
     ) -> Result<ReceivedFile, NetError> {
-        let offer = loop {
-            let cell = receiver.recv().await?;
-            if cell.cell_type == CELL_FILE_OFFER {
-                break postcard::from_bytes::<FileOffer>(&cell.payload)
-                    .map_err(|_| NetError::MalformedFrame)?;
+        let mut deferred = VecDeque::new();
+        let (meta, payload) = Self::receive_with(
+            sender,
+            receiver,
+            None,
+            |size| {
+                vault
+                    .lock()
+                    .map(|vault| vault.can_fit(size))
+                    .unwrap_or(false)
+            },
+            &mut deferred,
+        )
+        .await?;
+        {
+            let mut vault = vault.lock().map_err(|_| NetError::VaultFailed)?;
+            vault
+                .insert(id, payload.as_slice())
+                .map_err(|error| match error {
+                    VaultError::QuotaExceeded { .. } => NetError::QuotaExhausted,
+                    _ => NetError::VaultFailed,
+                })?;
+        }
+        Ok(ReceivedFile { id, ..meta })
+    }
+
+    /// Receives a file and returns its sanitised payload instead of storing it.
+    ///
+    /// `first` may carry a `FILE_OFFER` cell already read by the caller.
+    /// Non-file cells are pushed to `deferred` for later dispatch.
+    pub async fn receive_with<F>(
+        sender: &TunnelSender,
+        receiver: &mut TunnelReceiver,
+        first: Option<RatchetCell>,
+        can_fit: F,
+        deferred: &mut VecDeque<RatchetCell>,
+    ) -> Result<(ReceivedFile, SecretVec), NetError>
+    where
+        F: FnOnce(usize) -> bool,
+    {
+        let offer = match first {
+            Some(cell) if cell.cell_type == CELL_FILE_OFFER => {
+                postcard::from_bytes::<FileOffer>(&cell.payload)
+                    .map_err(|_| NetError::MalformedFrame)?
             }
+            Some(cell) => {
+                deferred.push_back(cell);
+                read_offer(receiver, deferred).await?
+            }
+            None => read_offer(receiver, deferred).await?,
         };
         let kind = CdrKind::from_code(offer.kind).ok_or(NetError::CdrRejected)?;
         let size = usize::try_from(offer.size).map_err(|_| NetError::MalformedFrame)?;
-        if size > MAX_FILE_BYTES {
-            send_cell(sender, CELL_FILE_REJECT, Vec::new()).await?;
-            return Err(NetError::MalformedFrame);
-        }
-
-        let fits = {
-            let vault = vault.lock().map_err(|_| NetError::VaultFailed)?;
-            vault.can_fit(size)
-        };
-        if !fits {
+        if size > MAX_FILE_BYTES || !can_fit(size) {
             send_cell(sender, CELL_FILE_REJECT, Vec::new()).await?;
             return Err(NetError::QuotaExhausted);
         }
@@ -154,7 +217,13 @@ impl FileTransfer {
         let mut data = Vec::with_capacity(size);
         loop {
             let cell = receiver.recv().await?;
+            if cell.cell_type == CELL_PANIC_WIPE {
+                deferred.push_back(cell);
+                data.zeroize();
+                return Err(NetError::Closed);
+            }
             if cell.stream_id != STREAM_ID {
+                deferred.push_back(cell);
                 continue;
             }
             match cell.cell_type {
@@ -171,7 +240,7 @@ impl FileTransfer {
                     data.zeroize();
                     return Err(NetError::QuotaExhausted);
                 }
-                _ => continue,
+                _ => deferred.push_back(cell),
             }
         }
 
@@ -191,25 +260,32 @@ impl FileTransfer {
         };
         data.zeroize();
 
-        {
-            let mut vault = vault.lock().map_err(|_| NetError::VaultFailed)?;
-            vault
-                .insert(id, output.payload.as_slice())
-                .map_err(|error| match error {
-                    VaultError::QuotaExceeded { .. } => NetError::QuotaExhausted,
-                    _ => NetError::VaultFailed,
-                })?;
-        }
-
         send_cell(sender, CELL_FILE_COMPLETE, Vec::new()).await?;
-        Ok(ReceivedFile {
-            id,
-            name: sanitize_name(&offer.name),
-            kind,
-            width: output.width,
-            height: output.height,
-            hash: offer.hash,
-        })
+        Ok((
+            ReceivedFile {
+                id: 0,
+                name: sanitize_name(&offer.name),
+                kind,
+                width: output.width,
+                height: output.height,
+                hash: offer.hash,
+            },
+            output.payload,
+        ))
+    }
+}
+
+async fn read_offer(
+    receiver: &mut TunnelReceiver,
+    deferred: &mut VecDeque<RatchetCell>,
+) -> Result<FileOffer, NetError> {
+    loop {
+        let cell = receiver.recv().await?;
+        if cell.cell_type == CELL_FILE_OFFER {
+            return postcard::from_bytes::<FileOffer>(&cell.payload)
+                .map_err(|_| NetError::MalformedFrame);
+        }
+        deferred.push_back(cell);
     }
 }
 

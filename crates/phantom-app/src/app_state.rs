@@ -379,6 +379,10 @@ pub struct AppState {
     heartbeat: u64,
     tripwire_armed: bool,
     panic_triggered: bool,
+    listen_addr: String,
+    connect_addr: String,
+    session_status: String,
+    session_active: bool,
 }
 
 impl AppState {
@@ -409,6 +413,10 @@ impl AppState {
             heartbeat: 0,
             tripwire_armed: false,
             panic_triggered: false,
+            listen_addr: "127.0.0.1:9000".to_owned(),
+            connect_addr: "127.0.0.1:9000".to_owned(),
+            session_status: "no session".to_owned(),
+            session_active: false,
         })
     }
 
@@ -517,8 +525,6 @@ impl AppState {
                 self.word_picker = ScrambledWordPicker::from_code(&code);
                 self.room_code = Some(code);
                 self.pairing_error = None;
-                self.sas = Some(demo_sas());
-                self.screen = Screen::SasVerify;
             }
             Err(error) => self.pairing_error = Some(error.to_string()),
         }
@@ -530,6 +536,14 @@ impl AppState {
             self.sas = Some(demo_sas());
             self.screen = Screen::SasVerify;
         }
+    }
+
+    /// Installs the SAS produced by the real handshake and opens the gate.
+    pub fn set_sas(&mut self, sas: SasCode) {
+        self.sas = Some(sas);
+        self.local_sas_confirmed = false;
+        self.peer_sas_confirmed = false;
+        self.screen = Screen::SasVerify;
     }
 
     /// Pairing error, if any.
@@ -715,6 +729,50 @@ impl AppState {
     /// Arms or disarms the USB tripwire.
     pub fn set_tripwire_armed(&mut self, armed: bool) {
         self.tripwire_armed = armed;
+    }
+
+    /// Local listen address.
+    #[must_use]
+    pub fn listen_addr(&self) -> &str {
+        &self.listen_addr
+    }
+
+    /// Updates the local listen address.
+    pub fn set_listen_addr(&mut self, value: String) {
+        self.listen_addr = value;
+    }
+
+    /// Local connect address.
+    #[must_use]
+    pub fn connect_addr(&self) -> &str {
+        &self.connect_addr
+    }
+
+    /// Updates the local connect address.
+    pub fn set_connect_addr(&mut self, value: String) {
+        self.connect_addr = value;
+    }
+
+    /// Human-readable session status.
+    #[must_use]
+    pub fn session_status(&self) -> &str {
+        &self.session_status
+    }
+
+    /// Updates the session status.
+    pub fn set_session_status(&mut self, value: impl Into<String>) {
+        self.session_status = value.into();
+    }
+
+    /// Whether a real peer session is active.
+    #[must_use]
+    pub const fn session_active(&self) -> bool {
+        self.session_active
+    }
+
+    /// Marks a real peer session as active or closed.
+    pub fn set_session_active(&mut self, active: bool) {
+        self.session_active = active;
     }
 
     /// Returns `true` after a panic wipe.

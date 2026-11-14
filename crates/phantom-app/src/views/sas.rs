@@ -17,16 +17,19 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let Some(sas) = state.sas() else {
         return text("SAS not ready").into();
     };
-    column![
+    let mut content = column![
         text("Verify this code with the peer").size(22),
         text(sas.emoji().join("  ")).size(SAS_EMOJI_FONT_SIZE),
         text(sas.digits_string()).size(SAS_DIGITS_FONT_SIZE),
         text(format!("Local confirmed: {}", state.local_sas_confirmed())),
         text(format!("Peer confirmed: {}", state.peer_sas_confirmed())),
+        text(state.session_status()),
         button("Confirm on this device").on_press(Message::ConfirmSas),
-        button("Peer confirmed (demo)").on_press(Message::PeerConfirmSas),
     ]
     .spacing(16)
-    .padding(24)
-    .into()
+    .padding(24);
+    if !state.session_active() {
+        content = content.push(button("Peer confirmed (demo)").on_press(Message::PeerConfirmSas));
+    }
+    content.into()
 }

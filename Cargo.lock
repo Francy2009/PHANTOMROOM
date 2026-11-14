@@ -3647,6 +3647,7 @@ dependencies = [
  "phantom-net",
  "phantom-tripwire",
  "phantom-wasm-cdr",
+ "postcard",
  "rand 0.10.3",
  "thiserror 2.0.21",
  "tokio",
