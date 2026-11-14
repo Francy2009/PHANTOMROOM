@@ -204,6 +204,33 @@ cosign verify-blob \
 
 ---
 
+## Legal notice
+
+This is **security research software**, provided “as is”, without warranty of
+any kind. You are responsible for how you use it.
+
+- **Legality depends on your jurisdiction.** Cryptographic software is subject
+  to import/export controls, sanctions and local regulations in many
+  countries. Check the law where you live and where you intend to use it
+  before downloading, building, distributing or operating it.
+- **Not a tool for illegal activity.** The project is designed for lawful
+  privacy, research and testing. Do not use it to harass, defraud, access
+  systems without authorization, or violate any applicable law.
+- **No operator, no collection.** This repository does not operate relays,
+  mailboxes or onion services for you; if you run them, you are the operator
+  and are responsible for their compliance.
+- **High-risk users** (journalists, activists, researchers, etc.) should
+  consult a qualified lawyer and use a hardened operating system (Tails,
+  Qubes OS, Whonix) in addition to this software.
+- **No legal advice.** The maintainers are not lawyers. Nothing in this
+  repository or its documentation constitutes legal advice.
+
 ## License
 
-AGPL-3.0-or-later.
+This project is licensed under the **GNU Affero General Public License,
+version 3 or later** (`AGPL-3.0-or-later`). The full text is in
+[`LICENSE`](LICENSE).
+
+Because the AGPL is a network-copyleft license, if you run a modified version
+as a network service, you must offer the corresponding source code to the
+users of that service.
