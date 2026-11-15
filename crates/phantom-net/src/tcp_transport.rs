@@ -35,32 +35,37 @@ impl TcpTransportProvider {
         endpoint: &MailboxEndpoint,
         request: &WireRequest,
     ) -> Result<WireResponse, NetError> {
-        let mut stream = TcpStream::connect((endpoint.onion.as_str(), endpoint.port))
-            .await
-            .map_err(|_| NetError::Unreachable)?;
-        stream
-            .write_all(&request.encode())
-            .await
-            .map_err(|_| NetError::Unreachable)?;
-        stream.flush().await.map_err(|_| NetError::Unreachable)?;
-
-        let mut header = [0u8; RESPONSE_HEADER_LEN];
-        stream
-            .read_exact(&mut header)
-            .await
-            .map_err(|_| NetError::MalformedFrame)?;
-        let length = WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
-        let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
-        full.extend_from_slice(&header);
-        if length > 0 {
-            let mut payload = vec![0u8; length];
+        let deadline = std::time::Duration::from_secs(crate::tor_engine::RENDEZVOUS_TIMEOUT_SECS);
+        tokio::time::timeout(deadline, async {
+            let mut stream = TcpStream::connect((endpoint.onion.as_str(), endpoint.port))
+                .await
+                .map_err(|_| NetError::Unreachable)?;
             stream
-                .read_exact(&mut payload)
+                .write_all(&request.encode())
+                .await
+                .map_err(|_| NetError::Unreachable)?;
+            stream.flush().await.map_err(|_| NetError::Unreachable)?;
+
+            let mut header = [0u8; RESPONSE_HEADER_LEN];
+            stream
+                .read_exact(&mut header)
                 .await
                 .map_err(|_| NetError::MalformedFrame)?;
-            full.extend_from_slice(&payload);
-        }
-        WireResponse::decode(&full).ok_or(NetError::MalformedFrame)
+            let length = WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
+            let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
+            full.extend_from_slice(&header);
+            if length > 0 {
+                let mut payload = vec![0u8; length];
+                stream
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(|_| NetError::MalformedFrame)?;
+                full.extend_from_slice(&payload);
+            }
+            WireResponse::decode(&full).ok_or(NetError::MalformedFrame)
+        })
+        .await
+        .map_err(|_| NetError::Timeout)?
     }
 }
 

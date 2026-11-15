@@ -155,17 +155,20 @@ impl QuorumRendezvous {
     }
 
     async fn get_quorum(&self, tag: [u8; 32]) -> Result<Vec<u8>, NetError> {
+        let deadline = Duration::from_secs(crate::tor_engine::RENDEZVOUS_TIMEOUT_SECS);
         let mut best = 0usize;
         for _ in 0..self.config.retries {
-            let futures = self
-                .endpoints
-                .iter()
-                .map(|endpoint| self.transport.get(endpoint, tag));
+            // Per-request deadlines keep `join_all` bounded even if one mailbox
+            // silently blackholes the connection.
+            let futures = self.endpoints.iter().map(|endpoint| async move {
+                tokio::time::timeout(deadline, self.transport.get(endpoint, tag))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+            });
             let results = futures::future::join_all(futures).await;
-            let payloads: Vec<Vec<u8>> = results
-                .into_iter()
-                .filter_map(|result| result.ok().flatten())
-                .collect();
+            let payloads: Vec<Vec<u8>> = results.into_iter().flatten().collect();
             for payload in &payloads {
                 let count = payloads.iter().filter(|other| *other == payload).count();
                 best = best.max(count);
@@ -186,10 +189,15 @@ impl QuorumRendezvous {
     ) -> Result<(), NetError> {
         let minute = pow::current_unix_minute();
         let difficulty = self.config.difficulty_bits;
-        let nonce = tokio::task::spawn_blocking(move || pow::solve(&tag, minute, difficulty))
-            .await
-            .map_err(|_| NetError::Timeout)?
-            .map_err(|_| NetError::PowFailed)?;
+        let deadline = Duration::from_secs(crate::tor_engine::RENDEZVOUS_TIMEOUT_SECS);
+        let nonce = tokio::time::timeout(
+            deadline,
+            tokio::task::spawn_blocking(move || pow::solve(&tag, minute, difficulty)),
+        )
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|_| NetError::PowFailed)?;
         self.transport
             .put(endpoint, tag, payload, PowProof { minute, nonce })
             .await

@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use phantom_crypto::pq_ratchet::{
     RatchetCell, CELL_FILE_ACCEPT, CELL_FILE_CHUNK, CELL_FILE_COMPLETE, CELL_FILE_OFFER,
@@ -22,7 +23,42 @@ use crate::NetError;
 /// Maximum accepted file size (matches the CDR input budget).
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum number of non-file cells buffered while a transfer is in flight.
+///
+/// Bounding this queue prevents a peer from exhausting memory by flooding
+/// chat/control cells instead of completing the file.
+pub const MAX_DEFERRED_CELLS: usize = 64;
+
+/// Timeout for the accept/reject round-trip.
+pub const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Timeout for the next file chunk or the completion acknowledgement.
+pub const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Timeout for the initial offer while a file is expected.
+pub const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(30);
+
 const STREAM_ID: u32 = 1;
+
+/// Buffers a non-file cell for later dispatch, enforcing a hard bound.
+fn defer(deferred: &mut VecDeque<RatchetCell>, cell: RatchetCell) -> Result<(), NetError> {
+    if deferred.len() >= MAX_DEFERRED_CELLS {
+        return Err(NetError::Backpressure);
+    }
+    deferred.push_back(cell);
+    Ok(())
+}
+
+/// Receives one cell with a deadline so a stalled peer cannot freeze the
+/// dispatcher forever.
+async fn recv_with_timeout(
+    receiver: &mut TunnelReceiver,
+    timeout: Duration,
+) -> Result<RatchetCell, NetError> {
+    tokio::time::timeout(timeout, receiver.recv())
+        .await
+        .map_err(|_| NetError::Timeout)?
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct FileOffer {
@@ -115,13 +151,13 @@ impl FileTransfer {
         send_cell(sender, CELL_FILE_OFFER, payload).await?;
 
         loop {
-            let cell = receiver.recv().await?;
+            let cell = recv_with_timeout(receiver, FILE_ACCEPT_TIMEOUT).await?;
             match cell.cell_type {
                 CELL_FILE_ACCEPT => break,
                 CELL_FILE_REJECT => return Err(NetError::QuotaExhausted),
                 _ => {
                     let panic = cell.cell_type == CELL_PANIC_WIPE;
-                    deferred.push_back(cell);
+                    defer(deferred, cell)?;
                     if panic {
                         return Err(NetError::Closed);
                     }
@@ -135,14 +171,14 @@ impl FileTransfer {
         send_cell(sender, CELL_FILE_COMPLETE, Vec::new()).await?;
 
         loop {
-            let cell = receiver.recv().await?;
+            let cell = recv_with_timeout(receiver, FILE_CHUNK_TIMEOUT).await?;
             match cell.cell_type {
                 CELL_FILE_COMPLETE => break,
                 CELL_PANIC_WIPE => {
-                    deferred.push_back(cell);
+                    defer(deferred, cell)?;
                     return Err(NetError::Closed);
                 }
-                _ => deferred.push_back(cell),
+                _ => defer(deferred, cell)?,
             }
         }
         Ok(hash)
@@ -201,7 +237,7 @@ impl FileTransfer {
                     .map_err(|_| NetError::MalformedFrame)?
             }
             Some(cell) => {
-                deferred.push_back(cell);
+                defer(deferred, cell)?;
                 read_offer(receiver, deferred).await?
             }
             None => read_offer(receiver, deferred).await?,
@@ -216,14 +252,14 @@ impl FileTransfer {
 
         let mut data = Vec::with_capacity(size);
         loop {
-            let cell = receiver.recv().await?;
+            let cell = recv_with_timeout(receiver, FILE_CHUNK_TIMEOUT).await?;
             if cell.cell_type == CELL_PANIC_WIPE {
-                deferred.push_back(cell);
+                defer(deferred, cell)?;
                 data.zeroize();
                 return Err(NetError::Closed);
             }
             if cell.stream_id != STREAM_ID {
-                deferred.push_back(cell);
+                defer(deferred, cell)?;
                 continue;
             }
             match cell.cell_type {
@@ -240,7 +276,7 @@ impl FileTransfer {
                     data.zeroize();
                     return Err(NetError::QuotaExhausted);
                 }
-                _ => deferred.push_back(cell),
+                _ => defer(deferred, cell)?,
             }
         }
 
@@ -280,12 +316,12 @@ async fn read_offer(
     deferred: &mut VecDeque<RatchetCell>,
 ) -> Result<FileOffer, NetError> {
     loop {
-        let cell = receiver.recv().await?;
+        let cell = recv_with_timeout(receiver, FILE_OFFER_TIMEOUT).await?;
         if cell.cell_type == CELL_FILE_OFFER {
             return postcard::from_bytes::<FileOffer>(&cell.payload)
                 .map_err(|_| NetError::MalformedFrame);
         }
-        deferred.push_back(cell);
+        defer(deferred, cell)?;
     }
 }
 
@@ -309,5 +345,26 @@ fn sanitize_name(name: &str) -> String {
         "file".to_owned()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use phantom_crypto::pq_ratchet::CELL_CHAT_MSG;
+
+    use super::*;
+
+    #[test]
+    fn deferred_queue_is_bounded() {
+        let mut deferred = VecDeque::new();
+        for _ in 0..MAX_DEFERRED_CELLS {
+            let cell = RatchetCell::new(CELL_CHAT_MSG, 0, Vec::new()).expect("cell");
+            defer(&mut deferred, cell).expect("within bound");
+        }
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, Vec::new()).expect("cell");
+        assert!(matches!(
+            defer(&mut deferred, cell),
+            Err(NetError::Backpressure)
+        ));
     }
 }
