@@ -275,8 +275,12 @@ impl PhantomApp {
                 Task::none()
             }
             Message::PeerConfirmSas => {
-                if !self.state.session_active() {
-                    self.state.update(AppEvent::PeerSasConfirmed);
+                // Demo-only shortcut: never available in release builds.
+                #[cfg(debug_assertions)]
+                {
+                    if !self.state.session_active() {
+                        self.state.update(AppEvent::PeerSasConfirmed);
+                    }
                 }
                 Task::none()
             }

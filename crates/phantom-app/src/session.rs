@@ -17,7 +17,8 @@ use phantom_crypto::handshake::{
     SasCode,
 };
 use phantom_crypto::pq_ratchet::{
-    RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_PANIC_WIPE, CELL_SAS_CONFIRM,
+    RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_FILE_REJECT, CELL_PANIC_WIPE,
+    CELL_SAS_CONFIRM,
 };
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
@@ -669,6 +670,22 @@ where
     Ok(payload)
 }
 
+/// Protocol-level SAS gate.
+///
+/// Peer chat and files are withheld until *both* sides have confirmed the
+/// human-verified SAS. Panic cells are always honoured.
+#[derive(Default)]
+struct SasGate {
+    local: bool,
+    peer: bool,
+}
+
+impl SasGate {
+    fn open(&self) -> bool {
+        self.local && self.peer
+    }
+}
+
 async fn dispatcher(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
@@ -676,11 +693,12 @@ async fn dispatcher(
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError> {
     let mut deferred = VecDeque::new();
+    let mut gate = SasGate::default();
     loop {
         tokio::select! {
             incoming = receiver.recv() => {
                 match incoming {
-                    Ok(cell) => handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred).await,
+                    Ok(cell) => handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred, &mut gate).await,
                     Err(_) => {
                         let _ = event_tx.send(SessionEvent::Closed("tunnel closed".to_owned())).await;
                         break;
@@ -689,13 +707,13 @@ async fn dispatcher(
             }
             command = commands.recv() => {
                 match command {
-                    Some(command) => handle_command(command, &sender, &mut receiver, event_tx, &mut deferred).await,
+                    Some(command) => handle_command(command, &sender, &mut receiver, event_tx, &mut deferred, &mut gate).await,
                     None => break,
                 }
             }
         }
         while let Some(cell) = deferred.pop_front() {
-            handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred).await;
+            handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred, &mut gate).await;
         }
     }
     Ok(())
@@ -707,19 +725,31 @@ async fn handle_incoming(
     receiver: &mut TunnelReceiver,
     event_tx: &mpsc::Sender<SessionEvent>,
     deferred: &mut VecDeque<RatchetCell>,
+    gate: &mut SasGate,
 ) {
     match cell.cell_type {
         CELL_CHAT_MSG => {
+            if !gate.open() {
+                return;
+            }
             let text = String::from_utf8_lossy(&cell.payload).into_owned();
             let _ = event_tx.send(SessionEvent::Chat(text)).await;
         }
         CELL_SAS_CONFIRM => {
+            gate.peer = true;
             let _ = event_tx.send(SessionEvent::PeerSasConfirmed).await;
         }
         CELL_PANIC_WIPE => {
             let _ = event_tx.send(SessionEvent::PeerPanic).await;
         }
         CELL_FILE_OFFER => {
+            if !gate.open() {
+                // Never run CDR or touch the vault before the SAS gate opens.
+                if let Ok(cell) = RatchetCell::new(CELL_FILE_REJECT, 1, Vec::new()) {
+                    let _ = sender.send(cell).await;
+                }
+                return;
+            }
             match FileTransfer::receive_with(
                 sender,
                 receiver,
@@ -760,9 +790,18 @@ async fn handle_command(
     receiver: &mut TunnelReceiver,
     event_tx: &mpsc::Sender<SessionEvent>,
     deferred: &mut VecDeque<RatchetCell>,
+    gate: &mut SasGate,
 ) {
     match command {
         SessionCommand::SendChat(text) => {
+            if !gate.open() {
+                let _ = event_tx
+                    .send(SessionEvent::Notice(
+                        "SAS not confirmed; chat withheld".to_owned(),
+                    ))
+                    .await;
+                return;
+            }
             if let Ok(cell) = RatchetCell::new(CELL_CHAT_MSG, 0, text.into_bytes()) {
                 if sender.send(cell).await.is_err() {
                     let _ = event_tx
@@ -776,6 +815,14 @@ async fn handle_command(
             kind,
             payload,
         } => {
+            if !gate.open() {
+                let _ = event_tx
+                    .send(SessionEvent::Notice(
+                        "SAS not confirmed; file withheld".to_owned(),
+                    ))
+                    .await;
+                return;
+            }
             match FileTransfer::send_with(
                 sender,
                 receiver,
@@ -799,6 +846,7 @@ async fn handle_command(
             let _ = sender.set_gear(gear).await;
         }
         SessionCommand::ConfirmSas => {
+            gate.local = true;
             if let Ok(cell) = RatchetCell::new(CELL_SAS_CONFIRM, 0, Vec::new()) {
                 let _ = sender.send(cell).await;
             }

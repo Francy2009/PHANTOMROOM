@@ -33,6 +33,16 @@ async fn wait_for_sas(rx: &mut mpsc::Receiver<SessionEvent>) -> SasCode {
     }
 }
 
+async fn wait_for_peer_sas(rx: &mut mpsc::Receiver<SessionEvent>) {
+    loop {
+        match next_event(rx).await {
+            SessionEvent::PeerSasConfirmed => return,
+            SessionEvent::Closed(reason) => panic!("session closed: {reason}"),
+            _ => {}
+        }
+    }
+}
+
 async fn wait_for_chat(rx: &mut mpsc::Receiver<SessionEvent>) -> String {
     loop {
         match next_event(rx).await {
@@ -89,6 +99,12 @@ async fn local_session_handshake_chat_file_and_panic() {
     let host_sas = wait_for_sas(&mut host_rx).await;
     let joiner_sas = wait_for_sas(&mut joiner_rx).await;
     assert!(host_sas.ct_eq(&joiner_sas), "SAS must match on both peers");
+
+    // Peer data is gated until both humans confirm the SAS.
+    host.confirm_sas().expect("host confirm sas");
+    joiner.confirm_sas().expect("joiner confirm sas");
+    wait_for_peer_sas(&mut host_rx).await;
+    wait_for_peer_sas(&mut joiner_rx).await;
 
     host.send_chat("hello from host").expect("send host chat");
     assert_eq!(wait_for_chat(&mut joiner_rx).await, "hello from host");

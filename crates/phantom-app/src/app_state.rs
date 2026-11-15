@@ -538,9 +538,23 @@ impl AppState {
 
     /// Opens the blocking SAS gate for the current room code.
     pub fn begin_sas_gate(&mut self) {
-        if self.room_code.is_some() {
+        if self.room_code.is_none() {
+            return;
+        }
+        if self.sas.is_some() {
+            self.screen = Screen::SasVerify;
+            return;
+        }
+        // A fixed demo SAS is only acceptable in debug builds. In release a
+        // room without a real handshake has no SAS and cannot open the gate.
+        #[cfg(debug_assertions)]
+        {
             self.sas = Some(demo_sas());
             self.screen = Screen::SasVerify;
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            self.pairing_error = Some("no active session: SAS is not available".to_owned());
         }
     }
 
@@ -601,7 +615,7 @@ impl AppState {
     }
 
     fn maybe_enter_bunker(&mut self) {
-        if self.local_sas_confirmed && self.peer_sas_confirmed {
+        if self.local_sas_confirmed && self.peer_sas_confirmed && self.sas.is_some() {
             self.screen = Screen::BunkerWorkspace;
         }
     }
@@ -849,6 +863,7 @@ impl AppState {
     }
 }
 
+#[cfg(debug_assertions)]
 fn demo_sas() -> SasCode {
     SasCode {
         emoji_indices: [0, 1, 2, 3, 4, 5],

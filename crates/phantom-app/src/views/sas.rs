@@ -17,7 +17,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let Some(sas) = state.sas() else {
         return text("SAS not ready").into();
     };
-    let mut content = column![
+    let content = column![
         text("Verify this code with the peer").size(22),
         text(sas.emoji().join("  ")).size(SAS_EMOJI_FONT_SIZE),
         text(sas.digits_string()).size(SAS_DIGITS_FONT_SIZE),
@@ -28,8 +28,25 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     ]
     .spacing(16)
     .padding(24);
-    if !state.session_active() {
-        content = content.push(button("Peer confirmed (demo)").on_press(Message::PeerConfirmSas));
+    with_demo_button(content.into(), state)
+}
+
+/// Debug-only shortcut that simulates the peer SAS confirmation.
+#[cfg(debug_assertions)]
+fn with_demo_button<'a>(content: Element<'a, Message>, state: &AppState) -> Element<'a, Message> {
+    if state.session_active() {
+        content
+    } else {
+        column![
+            content,
+            button("Peer confirmed (demo)").on_press(Message::PeerConfirmSas)
+        ]
+        .into()
     }
-    content.into()
+}
+
+/// Release builds never expose the demo shortcut.
+#[cfg(not(debug_assertions))]
+fn with_demo_button<'a>(content: Element<'a, Message>, _state: &AppState) -> Element<'a, Message> {
+    content
 }
