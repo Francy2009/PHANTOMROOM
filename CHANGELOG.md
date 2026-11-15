@@ -2,6 +2,21 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.0.1] — 2026-11-15
+
+### Fixed
+
+- Install the rustls `CryptoProvider` before Arti bootstrap. Without this the
+  GUI panicked on first network use (`Could not automatically determine the
+  process-level CryptoProvider`).
+
+### Added
+
+- Portable **AppImage** (`PhantomRoom-3.0.1-x86_64.AppImage`) bundling the GUI,
+  `phantom-mailboxd`, X11/Wayland and font libraries, plus a desktop entry and
+  icon. Run `./PhantomRoom-3.0.1-x86_64.AppImage --mailboxd` to start the relay
+  from the same bundle.
+
 ## [3.0.0] — 2026-11-15
 
 ### Added

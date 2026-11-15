@@ -29,6 +29,7 @@ tor-keymgr.workspace = true
 tor-llcrypto.workspace = true
 tor-config.workspace = true
 tor-cell.workspace = true
+rustls.workspace = true
 safelog = "0.10"
 blake3.workspace = true
 zeroize.workspace = true

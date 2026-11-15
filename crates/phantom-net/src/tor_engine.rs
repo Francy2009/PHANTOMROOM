@@ -271,10 +271,19 @@ pub struct ArtiTorProvider {
     client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
 }
 
+fn install_rustls_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 impl ArtiTorProvider {
     /// Boots Arti with `/dev/shm` state/cache and an in-memory keystore.
     #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
+        install_rustls_provider();
         let base = PathBuf::from("/dev/shm/phantomroom-arti");
         let state = base.join("state");
         let cache = base.join("cache");
@@ -304,6 +313,7 @@ impl ArtiTorProvider {
     /// provider fails closed instead of writing Arti state to disk.
     #[cfg(not(target_os = "linux"))]
     pub async fn new() -> Result<Self, NetError> {
+        install_rustls_provider();
         Err(NetError::TransportInit(
             "Arti RAM-backed state requires Linux /dev/shm",
         ))

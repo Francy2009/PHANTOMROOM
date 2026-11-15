@@ -19,7 +19,7 @@ members = [
 exclude = ["wasm-guests/cdr-guest"]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
@@ -64,6 +64,7 @@ tor-keymgr = "0.48"
 tor-llcrypto = "0.48"
 tor-config = "0.48"
 tor-cell = "0.48"
+rustls = { version = "0.23", features = ["ring"] }
 
 # ---- Cryptography --------------------------------------------------------------
 spake2 = "0.4"
