@@ -97,5 +97,29 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .spacing(8);
     content = content.push(local_session);
 
+    let mut tor_session = column![
+        text("Tor session").size(18),
+        text_input(
+            "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003",
+            state.mailboxes_input()
+        )
+        .on_input(Message::MailboxesInputChanged),
+        button("Start Tor host").on_press(Message::StartTorHost),
+    ]
+    .spacing(8);
+    if !state.tor_join_string().is_empty() {
+        tor_session = tor_session.push(text("Host join string (share out-of-band):"));
+        tor_session = tor_session.push(text(state.tor_join_string().to_owned()).size(14));
+    }
+    tor_session = tor_session.push(
+        text_input(
+            "PHANTOM1|room-code|host:port|host:port|host:port",
+            state.tor_join_input(),
+        )
+        .on_input(Message::TorJoinInputChanged),
+    );
+    tor_session = tor_session.push(button("Join Tor session").on_press(Message::StartTorJoin));
+    content = content.push(tor_session);
+
     content.into()
 }

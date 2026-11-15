@@ -7,7 +7,8 @@ communication. It is designed for a hostile endpoint: no history on disk, no
 GPU/WebView pixel leakage, no JIT, strict CDR for received files, and a kernel
 cage that removes file-write and process-creation primitives after boot.
 
-> **Status:** Steps 0–7 implemented. Tests and Clippy are green.
+> **Status:** Steps 0–7 plus real peer sessions (Phase A: local TCP, Phase B:
+> Tor onion service + quorum rendezvous). Tests and Clippy are green.
 > This is a security research artifact, not a replacement for a hardened OS.
 
 ---
@@ -103,10 +104,12 @@ phantom-crypto    11 unit + 3 integration   SPAKE2, Shamir, ML-KEM handshake, SA
                                             1000-cell PQ ratchet with re-keying
 phantom-wasm-cdr   3 integration   PNG EXIF removal, ANSI/bidi text, CDR bomb <200ms
 phantom-mailboxd   3 unit          PoW, TTL/LRU, wire protocol
-phantom-net        2 + 3 integration   quorum chaos, CBR 4096B invariance,
-                                        file CDR+vault, decoy session
+phantom-net        2 + 3 + 1 integration   quorum chaos, CBR 4096B invariance,
+                                          file CDR+vault, decoy session, TCP transport
 phantom-tripwire   5 unit          nusb graceful, USB diff <5ms, clipboard scrub
-phantom-app        3 unit          focus-lock wipe, scrambled keypad, panic wipe
+phantom-app        3 unit + 4 integration  focus-lock, keypad, panic, real TCP
+                                          session (handshake/chat/file/panic),
+                                          Tor join-string parsing
 ```
 
 ---
@@ -154,8 +157,9 @@ phantom-app        3 unit          focus-lock wipe, scrambled keypad, panic wipe
 - The CDR guest uses the Rust `std` shim for pure-Rust decoders, but has **zero
   Wasm imports** and no WASI access. The `wasmi` engine/module is immutable and
   shared; the sandbox state (`Store` + `Instance` + memory) is fresh per file.
-- Live Tor integration is compiled but not exercised in CI; tests use the
-  deterministic in-memory transport.
+- Live Tor integration is not exercised by CI; the CI gate uses local TCP and
+  the deterministic in-memory transport. The ignored `tor_onion_service_roundtrip`
+  test validates the onion service manually on Linux with network access.
 - `/dev/shm` is RAM-backed but is still a filesystem namespace; on systems
   without `/dev/shm` the Arti provider fails closed.
 
@@ -165,26 +169,58 @@ repository as a substitute for OS-level hardening.
 
 ---
 
-## Current GUI demo scope
+## Running a real session
 
-The `iced` binary is a **local demonstration shell** of the secure workflow:
+### Phase A — local TCP (no Tor)
 
-- room-code generation/parsing, scrambled keypad, blocking SAS gate;
-- local chat transcript (RAM only);
-- drag-and-drop file → CDR (`wasmi`) → `RamVault` → focus-locked preview;
-- panic wipe (`PANIC WIPE` / `Ctrl+Shift+Backspace`);
-- metronome-gear selection and USB-tripwire toggle state.
+Open two terminals / two app instances:
 
-The GUI does **not yet** establish a live peer session: `tunnel_sender` is not
-connected to a `QuorumRendezvous` / `IsochronousTunnel`, chat is local, the USB
-guard loop is not spawned by the UI, and Arti bootstrap is used only as a
-readiness probe. Those transport, crypto, file-transfer and decoy components
-are implemented and tested at library level (see `phantom-net` tests).
+```bash
+# Host: generates a room code and listens
+cargo run --release -p phantom-app -- --listen 127.0.0.1:9000
 
-On non-Linux hosts the real Arti provider fails closed because there is no
-guaranteed RAM-backed `/dev/shm`; the GUI still runs in local demo mode.
+# Joiner: paste the code shown by the host
+cargo run --release -p phantom-app -- --connect 127.0.0.1:9000 --code "1234-word-word-word-word-word"
+```
 
----
+You can also start the host/joiner from the **Local TCP session** section of the
+pairing screen. Both peers perform the real X25519 + ML-KEM-768 handshake, show
+the same six-emoji/six-digit SAS, and enter the workspace only after both
+confirm. Chat, file transfer (CDR + BLAKE3 + `RamVault`), gear changes, USB
+tripwire and `PANIC_WIPE` all travel over the isochronous 4096-byte tunnel.
+
+### Phase B — real Tor tunnel
+
+The tunnel is a real Arti onion service; the quorum rendezvous can use three
+local `phantom-mailboxd` instances (or `.onion` mailboxes, routed through Arti).
+
+```bash
+# Three RAM-only blind mailboxes
+PHANTOM_MAILBOX_LISTEN=127.0.0.1:7001 target/release/phantom-mailboxd &
+PHANTOM_MAILBOX_LISTEN=127.0.0.1:7002 target/release/phantom-mailboxd &
+PHANTOM_MAILBOX_LISTEN=127.0.0.1:7003 target/release/phantom-mailboxd &
+
+# Host: launches the tunnel onion service, publishes it via the quorum,
+# and displays a join string in the pairing screen.
+target/release/phantomroom --tor-host \
+  --mailbox 127.0.0.1:7001 \
+  --mailbox 127.0.0.1:7002 \
+  --mailbox 127.0.0.1:7003
+
+# Joiner: paste the host join string (PHANTOM1|...)
+target/release/phantomroom --tor-join --join 'PHANTOM1|...'
+```
+
+The join string contains the room code and the three mailbox endpoints. The
+host must stay online while the joiner reconstructs the descriptor from at
+least two mailbox shares and connects to the onion service. The handshake,
+SAS, chat, files and panic cells are identical to Phase A.
+
+**Platform note:** the real Arti provider needs Linux `/dev/shm` for its
+RAM-backed state/cache. On Windows and macOS it fails closed instead of
+writing Tor state to disk; the GUI still runs in local Phase A mode. Live Tor
+is not exercised by CI; `cargo test -p phantom-net --test step9 -- --ignored`
+runs the onion-service round-trip manually on a Linux host with network access.
 
 ## Reproducible releases
 

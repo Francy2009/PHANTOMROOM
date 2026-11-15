@@ -383,6 +383,9 @@ pub struct AppState {
     connect_addr: String,
     session_status: String,
     session_active: bool,
+    mailboxes_input: String,
+    tor_join_input: String,
+    tor_join_string: String,
 }
 
 impl AppState {
@@ -417,6 +420,9 @@ impl AppState {
             connect_addr: "127.0.0.1:9000".to_owned(),
             session_status: "no session".to_owned(),
             session_active: false,
+            mailboxes_input: "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003".to_owned(),
+            tor_join_input: String::new(),
+            tor_join_string: String::new(),
         })
     }
 
@@ -773,6 +779,47 @@ impl AppState {
     /// Marks a real peer session as active or closed.
     pub fn set_session_active(&mut self, active: bool) {
         self.session_active = active;
+    }
+
+    /// Comma-separated mailbox endpoints for the Tor host.
+    #[must_use]
+    pub fn mailboxes_input(&self) -> &str {
+        &self.mailboxes_input
+    }
+
+    /// Updates the mailbox endpoints input.
+    pub fn set_mailboxes_input(&mut self, value: String) {
+        self.mailboxes_input = value;
+    }
+
+    /// Tor join string entered by the joiner.
+    #[must_use]
+    pub fn tor_join_input(&self) -> &str {
+        &self.tor_join_input
+    }
+
+    /// Updates the Tor join string input.
+    pub fn set_tor_join_input(&mut self, value: String) {
+        self.tor_join_input = value;
+    }
+
+    /// Join string produced by a Tor host.
+    #[must_use]
+    pub fn tor_join_string(&self) -> &str {
+        &self.tor_join_string
+    }
+
+    /// Updates the host join string.
+    pub fn set_tor_join_string(&mut self, value: String) {
+        self.tor_join_string = value;
+    }
+
+    /// Installs a room code received from a Tor host.
+    pub fn set_room_code(&mut self, code: RoomCode) {
+        self.word_picker = ScrambledWordPicker::from_code(&code);
+        self.room_code = Some(code);
+        self.code_input = code.as_string();
+        self.pairing_error = None;
     }
 
     /// Returns `true` after a panic wipe.

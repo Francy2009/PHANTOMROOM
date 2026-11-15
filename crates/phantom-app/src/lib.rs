@@ -14,7 +14,9 @@ pub use app_state::{
     AppEvent, AppState, BootReport, ChatLine, ChatParty, FileEntry, KeypadError, PairingRole,
     PreviewBuffer, ScrambledKeypad, ScrambledWordPicker, Screen, MAX_CHAT_LINES,
 };
-pub use session::{SessionCommand, SessionError, SessionEvent, SessionHandle};
+pub use session::{
+    SessionCommand, SessionError, SessionEvent, SessionHandle, TorJoinError, TorJoinInfo,
+};
 
 /// Product name shown in the window title.
 pub const APP_NAME: &str = "PHANTOMROOM";

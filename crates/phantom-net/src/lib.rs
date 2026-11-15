@@ -17,6 +17,7 @@ pub mod decoy_loop;
 pub mod file_transfer;
 pub mod isochronous;
 pub mod quorum_rv;
+pub mod tcp_transport;
 pub mod tor_engine;
 
 pub use cell::{
@@ -31,9 +32,10 @@ pub use isochronous::{
     STEALTH_BYTES_PER_SEC,
 };
 pub use quorum_rv::{QuorumConfig, QuorumRendezvous, RendezvousResult};
+pub use tcp_transport::{RoutingTransportProvider, TcpTransportProvider};
 pub use tor_engine::{
-    ArtiTorProvider, MailboxEndpoint, MockFault, MockMemoryTorProvider, TransportProvider,
-    MAX_MAILBOX_PAYLOAD, QUORUM_SIZE, QUORUM_THRESHOLD, RENDEZVOUS_TIMEOUT_SECS,
+    ArtiTorProvider, MailboxEndpoint, MockFault, MockMemoryTorProvider, OnionService,
+    TransportProvider, MAX_MAILBOX_PAYLOAD, QUORUM_SIZE, QUORUM_THRESHOLD, RENDEZVOUS_TIMEOUT_SECS,
 };
 
 /// Network-layer failures shared by the transport, rendezvous, tunnel and decoy.

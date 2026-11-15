@@ -32,6 +32,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 # ---- Async runtime / utilities -------------------------------------------------
+tokio-util = { version = "0.7", features = ["compat"] }
 tokio = { version = "1.54", features = [
     "rt",
     "rt-multi-thread",
@@ -62,6 +63,7 @@ tor-hsclient = "0.48"
 tor-keymgr = "0.48"
 tor-llcrypto = "0.48"
 tor-config = "0.48"
+tor-cell = "0.48"
 
 # ---- Cryptography --------------------------------------------------------------
 spake2 = "0.4"

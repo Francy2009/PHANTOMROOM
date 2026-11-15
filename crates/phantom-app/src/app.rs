@@ -1,18 +1,20 @@
 //! `iced` application glue.
 
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme};
 use phantom_mem::{engage_zero_disk_cage, SecretVec};
-use phantom_net::{ArtiTorProvider, MetronomeGear};
+use phantom_net::{ArtiTorProvider, MailboxEndpoint, MetronomeGear};
+use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::{CdrEngine, CdrKind};
 use zeroize::Zeroize;
 
 use crate::app_state::{AppEvent, AppState, BootReport, ChatParty, PairingRole, Screen};
-use crate::session::{SessionEvent, SessionHandle};
+use crate::session::{SessionEvent, SessionHandle, TorJoinInfo};
 use crate::views;
 
 /// File loaded and sanitised by the blocking CDR worker.
@@ -90,6 +92,14 @@ pub enum Message {
     StartLocalHost,
     /// Connect to a local TCP host.
     StartLocalJoiner,
+    /// Tor mailbox endpoints changed.
+    MailboxesInputChanged(String),
+    /// Tor join string changed.
+    TorJoinInputChanged(String),
+    /// Start a Tor host.
+    StartTorHost,
+    /// Join a Tor host.
+    StartTorJoin,
 }
 
 /// CLI startup mode.
@@ -97,6 +107,8 @@ pub enum Message {
 enum CliMode {
     Host,
     Joiner,
+    TorHost,
+    TorJoiner,
 }
 
 /// Minimal CLI options.
@@ -106,6 +118,8 @@ struct CliOptions {
     code: Option<String>,
     listen: Option<String>,
     connect: Option<String>,
+    mailboxes: Vec<String>,
+    join: Option<String>,
 }
 
 impl CliOptions {
@@ -123,6 +137,14 @@ impl CliOptions {
                     options.connect = args.next();
                 }
                 "--code" => options.code = args.next(),
+                "--tor-host" => options.mode = Some(CliMode::TorHost),
+                "--tor-join" => options.mode = Some(CliMode::TorJoiner),
+                "--mailbox" => {
+                    if let Some(endpoint) = args.next() {
+                        options.mailboxes.push(endpoint);
+                    }
+                }
+                "--join" => options.join = args.next(),
                 _ => {}
             }
         }
@@ -136,6 +158,8 @@ pub struct PhantomApp {
     session: Option<SessionHandle>,
     session_rx: Option<tokio::sync::mpsc::Receiver<SessionEvent>>,
     pending_start: Option<CliMode>,
+    tripwire_task: Option<tokio::task::JoinHandle<()>>,
+    tripwire_rx: Option<tokio::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 impl PhantomApp {
@@ -153,6 +177,12 @@ impl PhantomApp {
             state.set_code_input(code.clone());
             state.parse_code();
         }
+        if !options.mailboxes.is_empty() {
+            state.set_mailboxes_input(options.mailboxes.join(","));
+        }
+        if let Some(join) = &options.join {
+            state.set_tor_join_input(join.clone());
+        }
         if options.mode == Some(CliMode::Host) && state.room_code().is_none() {
             state.generate_code();
         }
@@ -162,6 +192,8 @@ impl PhantomApp {
                 session: None,
                 session_rx: None,
                 pending_start: options.mode,
+                tripwire_task: None,
+                tripwire_rx: None,
             },
             Task::perform(bootstrap(), Message::BootCompleted),
         )
@@ -273,7 +305,11 @@ impl PhantomApp {
                 Task::none()
             }
             Message::TripwireToggled(armed) => {
-                self.state.set_tripwire_armed(armed);
+                if armed {
+                    self.arm_tripwire();
+                } else {
+                    self.disarm_tripwire();
+                }
                 Task::none()
             }
             Message::OpenPreview(id) => {
@@ -288,7 +324,7 @@ impl PhantomApp {
             Message::Tick => {
                 self.state.update(AppEvent::Tick);
                 self.drain_session();
-                Task::none()
+                self.drain_tripwire()
             }
             Message::FileDropped(path) => Task::perform(load_file(path), Message::FileLoaded),
             Message::FileLoaded(result) => {
@@ -347,6 +383,22 @@ impl PhantomApp {
             }
             Message::StartLocalJoiner => {
                 self.start_joiner();
+                Task::none()
+            }
+            Message::MailboxesInputChanged(value) => {
+                self.state.set_mailboxes_input(value);
+                Task::none()
+            }
+            Message::TorJoinInputChanged(value) => {
+                self.state.set_tor_join_input(value);
+                Task::none()
+            }
+            Message::StartTorHost => {
+                self.start_tor_host();
+                Task::none()
+            }
+            Message::StartTorJoin => {
+                self.start_tor_join();
                 Task::none()
             }
         }
@@ -408,6 +460,8 @@ impl PhantomApp {
         match mode {
             CliMode::Host => self.start_host(),
             CliMode::Joiner => self.start_joiner(),
+            CliMode::TorHost => self.start_tor_host(),
+            CliMode::TorJoiner => self.start_tor_join(),
         }
     }
 
@@ -448,6 +502,40 @@ impl PhantomApp {
         self.session_rx = Some(event_rx);
         self.state.set_session_active(true);
         self.state.set_session_status("connecting...");
+    }
+
+    fn start_tor_host(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        let Some(mailboxes) = parse_mailboxes(self.state.mailboxes_input()) else {
+            self.state
+                .set_session_status("need exactly three mailbox endpoints");
+            return;
+        };
+        let gear = self.state.gear();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        self.session = Some(SessionHandle::tor_host(mailboxes, gear, event_tx));
+        self.session_rx = Some(event_rx);
+        self.state.set_session_active(true);
+        self.state.set_session_status("Tor host starting...");
+    }
+
+    fn start_tor_join(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        let Ok(join) = TorJoinInfo::from_str(self.state.tor_join_input()) else {
+            self.state.set_session_status("invalid Tor join string");
+            return;
+        };
+        self.state.set_room_code(join.code);
+        let gear = self.state.gear();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        self.session = Some(SessionHandle::tor_join(join, gear, event_tx));
+        self.session_rx = Some(event_rx);
+        self.state.set_session_active(true);
+        self.state.set_session_status("Tor joiner starting...");
     }
 
     fn drain_session(&mut self) {
@@ -520,6 +608,17 @@ impl PhantomApp {
                         .add_chat(ChatParty::System, "file rejected: vault quota"),
                 }
             }
+            SessionEvent::TorHostReady {
+                code,
+                mailboxes,
+                onion: _,
+            } => {
+                self.state.set_room_code(code);
+                let join = TorJoinInfo::new(code, mailboxes);
+                self.state.set_tor_join_string(join.to_string());
+                self.state
+                    .set_session_status("Tor host ready; share the join string");
+            }
             SessionEvent::PeerPanic => {
                 self.state.panic();
                 std::process::abort();
@@ -537,6 +636,66 @@ impl PhantomApp {
         }
     }
 
+    fn arm_tripwire(&mut self) {
+        self.disarm_tripwire();
+        let trigger = Arc::new(PanicTrigger::new());
+        match UsbGuard::from_source(&NusbDeviceSource, trigger) {
+            Ok(guard) => {
+                let (event_tx, event_rx) = tokio::sync::mpsc::channel(4);
+                let handle = tokio::spawn(async move {
+                    let result = guard
+                        .run(Arc::new(NusbDeviceSource), USB_POLL_INTERVAL)
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = event_tx.send(result).await;
+                });
+                self.tripwire_task = Some(handle);
+                self.tripwire_rx = Some(event_rx);
+                self.state.set_tripwire_armed(true);
+                self.state.set_session_status("USB tripwire armed");
+            }
+            Err(error) => {
+                self.state.set_tripwire_armed(false);
+                self.state.add_chat(
+                    ChatParty::System,
+                    format!("USB tripwire unavailable: {error}"),
+                );
+            }
+        }
+    }
+
+    fn disarm_tripwire(&mut self) {
+        if let Some(task) = self.tripwire_task.take() {
+            task.abort();
+        }
+        self.tripwire_rx = None;
+        self.state.set_tripwire_armed(false);
+    }
+
+    fn drain_tripwire(&mut self) -> Task<Message> {
+        let Some(mut events) = self.tripwire_rx.take() else {
+            return Task::none();
+        };
+        match events.try_recv() {
+            Ok(Ok(())) => {
+                self.state.set_tripwire_armed(false);
+                self.state.add_chat(ChatParty::System, "USB tripwire fired");
+                self.panic()
+            }
+            Ok(Err(error)) => {
+                self.state.set_tripwire_armed(false);
+                self.state
+                    .add_chat(ChatParty::System, format!("USB tripwire error: {error}"));
+                Task::none()
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                self.tripwire_rx = Some(events);
+                Task::none()
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Task::none(),
+        }
+    }
+
     fn panic(&mut self) -> Task<Message> {
         self.state.update(AppEvent::PanicRequested);
         if let Some(session) = &self.session {
@@ -550,6 +709,28 @@ impl PhantomApp {
             |_| Message::Tick,
         )
     }
+}
+
+fn parse_mailboxes(input: &str) -> Option<[MailboxEndpoint; 3]> {
+    let parts: Vec<&str> = input
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let parse = |part: &str| -> Option<MailboxEndpoint> {
+        let (onion, port) = part.rsplit_once(':')?;
+        if onion.is_empty() {
+            return None;
+        }
+        Some(MailboxEndpoint {
+            onion: onion.to_owned(),
+            port: port.parse().ok()?,
+        })
+    };
+    Some([parse(parts[0])?, parse(parts[1])?, parse(parts[2])?])
 }
 
 async fn bootstrap() -> BootReport {

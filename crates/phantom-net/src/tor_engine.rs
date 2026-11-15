@@ -10,14 +10,23 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
+use futures::stream::BoxStream;
+use futures::StreamExt;
 use phantom_crypto::pow::PowProof;
 use phantom_mailboxd::{
     Mailbox, RelayError, WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_INVALID_POW,
     STATUS_NOT_FOUND, STATUS_OK, STATUS_TOO_LARGE,
 };
+use safelog::DisplayRedacted;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tor_cell::relaycell::msg::Connected;
+use tor_hsservice::config::OnionServiceConfigBuilder;
+use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
 
 use crate::NetError;
 
@@ -220,6 +229,43 @@ fn map_relay(error: RelayError) -> NetError {
     }
 }
 
+/// Hosted Arti onion service used for the peer tunnel.
+pub struct OnionService {
+    running: Arc<RunningOnionService>,
+    requests: BoxStream<'static, StreamRequest>,
+}
+
+impl OnionService {
+    /// Onion address, if the identity key is already available.
+    #[must_use]
+    pub fn onion_address(&self) -> Option<String> {
+        self.running
+            .onion_address()
+            .map(|id| id.display_unredacted().to_string())
+    }
+
+    /// Waits until the onion address is available.
+    pub async fn wait_for_address(&mut self) -> Result<String, NetError> {
+        for _ in 0..100 {
+            if let Some(address) = self.onion_address() {
+                return Ok(address);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(NetError::TransportInit("onion address unavailable"))
+    }
+
+    /// Accepts the next onion stream request.
+    pub async fn accept(&mut self) -> Option<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
+        while let Some(request) = self.requests.next().await {
+            if let Ok(stream) = request.accept(Connected::new_empty()).await {
+                return Some(stream.compat());
+            }
+        }
+        None
+    }
+}
+
 /// Real Arti transport with an ephemeral keystore and RAM-backed state.
 pub struct ArtiTorProvider {
     client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
@@ -261,6 +307,38 @@ impl ArtiTorProvider {
         Err(NetError::TransportInit(
             "Arti RAM-backed state requires Linux /dev/shm",
         ))
+    }
+
+    /// Launches an onion service for the peer tunnel.
+    pub async fn launch_onion_service(&self, nickname: &str) -> Result<OnionService, NetError> {
+        let nickname = HsNickname::new(nickname.to_owned())
+            .map_err(|_| NetError::TransportInit("invalid onion nickname"))?;
+        let config = OnionServiceConfigBuilder::default()
+            .nickname(nickname)
+            .build()
+            .map_err(|_| NetError::TransportInit("onion service config"))?;
+        let Some((running, requests)) = self
+            .client
+            .launch_onion_service(config)
+            .map_err(|_| NetError::TransportInit("launch onion service"))?
+        else {
+            return Err(NetError::TransportInit("onion service disabled"));
+        };
+        let requests = Box::pin(handle_rend_requests(requests));
+        Ok(OnionService { running, requests })
+    }
+
+    /// Opens a stream to an onion service.
+    pub async fn connect_stream(
+        &self,
+        onion: &str,
+        port: u16,
+    ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
+        self.client
+            .connect((onion, port))
+            .await
+            .map(|stream| stream.compat())
+            .map_err(|_| NetError::Unreachable)
     }
 
     /// Installs a deterministic `KS_tor_client_auth` key for an onion service.
