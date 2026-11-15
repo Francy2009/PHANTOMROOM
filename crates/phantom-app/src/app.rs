@@ -27,8 +27,11 @@ pub struct LoadedFile {
     pub width: u32,
     /// Image height.
     pub height: u32,
-    /// Sanitised payload.
+    /// Sanitised payload (used for the local preview and vault storage).
     pub payload: Arc<SecretVec>,
+    /// Original file bytes, sent to the peer so *its* CDR performs the
+    /// sanitisation. Kept in a zeroizing secret buffer.
+    pub original: Arc<SecretVec>,
 }
 
 /// UI messages.
@@ -349,7 +352,7 @@ impl PhantomApp {
                                     if let Err(error) = session.send_file(
                                         file.name.clone(),
                                         file.kind,
-                                        file.payload.clone(),
+                                        file.original.clone(),
                                     ) {
                                         self.state.add_chat(
                                             ChatParty::System,
@@ -802,6 +805,7 @@ async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
             .unwrap_or_else(|| "file".to_owned());
         let mut bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
         let kind = CdrKind::detect(&bytes);
+        let original = SecretVec::from_slice(&bytes).map_err(|error| error.to_string())?;
         let output = CdrEngine::sanitize(&bytes, kind).map_err(|error| error.to_string())?;
         bytes.zeroize();
         Ok(Arc::new(LoadedFile {
@@ -810,6 +814,7 @@ async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
             width: output.width,
             height: output.height,
             payload: Arc::new(output.payload),
+            original: Arc::new(original),
         }))
     })
     .await
