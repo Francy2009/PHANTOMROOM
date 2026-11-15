@@ -39,6 +39,13 @@ pub const MAX_HANDSHAKE_FRAME: usize = 8 * 1024;
 /// Maximum time allowed for the cryptographic handshake.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum file offers accepted (and therefore CDR runs) in one session.
+///
+/// Each offer can cost a 32 MiB thread, a 64 MiB wasm instance and up to 500M
+/// fuel, even if the vault later rejects the result. Bounding the count caps
+/// the amplification a malicious peer can obtain.
+pub const MAX_FILES_PER_SESSION: u32 = 32;
+
 /// Maximum rejected connections before the Tor host gives up.
 pub const MAX_REJECTED_CONNECTIONS: u32 = 8;
 
@@ -678,6 +685,7 @@ where
 struct SasGate {
     local: bool,
     peer: bool,
+    files_accepted: u32,
 }
 
 impl SasGate {
@@ -758,6 +766,20 @@ async fn handle_incoming(
                 }
                 return;
             }
+            if gate.files_accepted >= MAX_FILES_PER_SESSION {
+                if let Ok(cell) = RatchetCell::new(CELL_FILE_REJECT, 1, Vec::new()) {
+                    let _ = sender.send(cell).await;
+                }
+                let _ = event_tx
+                    .send(SessionEvent::Notice(
+                        "file budget exhausted for this session".to_owned(),
+                    ))
+                    .await;
+                return;
+            }
+            // Charge the offer before running CDR so malformed/bomb files
+            // cannot bypass the budget.
+            gate.files_accepted = gate.files_accepted.saturating_add(1);
             match FileTransfer::receive_with(
                 sender,
                 receiver,
