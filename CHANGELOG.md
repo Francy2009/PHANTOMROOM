@@ -2,6 +2,55 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.0.2] — 2026-11-15
+
+Hardening release: 16 fixes across the kernel cage, Tor rendezvous, tunnel and
+GUI. No protocol or CLI changes; join bundles and existing rooms keep working.
+
+### Security
+
+- Kernel cage is now process-wide and **fail-closed**: Landlock/Seccomp are
+  engaged at the start of `main()` so every worker thread inherits them, partial
+  enforcement is fatal, and peer sessions refuse to start unless fully confined.
+  The Seccomp denylist now covers namespaces, mount, bpf, io_uring, keyring,
+  `perf_event_open` and process-creating `clone()`.
+- Tor rendezvous now uses **restricted-discovery** onion services with a
+  client-auth key derived from the room code; the joiner installs the matching
+  key before connecting. The host accept loop is bounded with a 30s handshake
+  timeout.
+- Join strings only accept loopback hosts or valid Tor v3 onion addresses;
+  arbitrary hostnames no longer route through cleartext TCP or trigger DNS.
+- Arti state moved to a per-PID `/dev/shm/phantomroom-arti-<pid>` with `0700`
+  permissions, so local users cannot read it or disturb a concurrent instance.
+- Key derivation and application state are zeroized: `RoomCode`/`SasCode`
+  `Debug` is redacted, code/chat/join inputs, file names and the keypad buffer
+  are wiped on exit and on panic, and the vault is sealed.
+- Peer chat text is sanitised (ANSI/OSC escapes, bidi controls, non-printable
+  control characters) and capped at 4096 characters before rendering.
+- Peer data is gated behind a protocol-level SAS gate: chat is withheld, file
+  offers are rejected and local sends are blocked until both sides confirm.
+- File offers are capped at 32 per session to bound CDR amplification, and
+  oversized drops are rejected on metadata before being read.
+
+### Fixed
+
+- `PANIC_WIPE` is transmitted immediately, bypassing the metronome, and the
+  abort is delayed 500 ms so the cell reaches the peer.
+- Images now transfer correctly: the sender transmits the original bytes rather
+  than its sanitised RGBA output tagged as PNG/JPEG/WebP.
+- A single replayed, corrupted or unauthenticated cell no longer tears down the
+  tunnel; invalid cells are dropped with a bound of 64 consecutive failures.
+- `phantom-mailboxd` caps concurrent connections at 1024 and applies 15s I/O
+  deadlines plus a 5-minute maximum connection lifetime.
+
+### Hardening
+
+- Metronome send heap capped at 256 cells with a dedicated capacity-1 urgent
+  lane; the deferred file-transfer queue is capped at 64 entries and transfer
+  operations now have accept/chunk/offer timeouts.
+- `RENDEZVOUS_TIMEOUT_SECS` is enforced on mailbox requests, onion connect, PoW
+  generation and each quorum GET.
+
 ## [3.0.1] — 2026-11-15
 
 ### Fixed

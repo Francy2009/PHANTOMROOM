@@ -3683,7 +3683,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phantom-app"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "iced",
  "phantom-crypto",
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-crypto"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-mailboxd"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "phantom-crypto",
  "thiserror 2.0.21",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-mem"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "chacha20poly1305",
  "landlock",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-net"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -3775,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-tripwire"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "blake3",
  "nusb",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-wasm-cdr"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "blake3",
  "crc32fast",
