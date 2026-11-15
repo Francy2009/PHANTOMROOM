@@ -65,6 +65,26 @@ impl MailboxEndpoint {
     }
 }
 
+/// Returns `true` for an explicit loopback host or a syntactically valid Tor
+/// v3 onion address.
+///
+/// Join strings are attacker-influenced input. Rejecting arbitrary hostnames
+/// prevents a malicious bundle from routing the joiner through cleartext TCP
+/// and leaking its IP via DNS resolution.
+#[must_use]
+pub fn is_valid_mailbox_host(host: &str) -> bool {
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    let Some(prefix) = host.strip_suffix(".onion") else {
+        return false;
+    };
+    prefix.len() == 56
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
+}
+
 /// Transport abstraction used by the rendezvous quorum.
 #[async_trait]
 pub trait TransportProvider: Send + Sync {

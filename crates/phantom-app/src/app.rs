@@ -8,7 +8,7 @@ use std::time::Duration;
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme};
 use phantom_mem::{engage_zero_disk_cage, SecretVec};
-use phantom_net::{ArtiTorProvider, MailboxEndpoint, MetronomeGear};
+use phantom_net::{is_valid_mailbox_host, ArtiTorProvider, MailboxEndpoint, MetronomeGear};
 use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
 use zeroize::Zeroize;
@@ -765,7 +765,7 @@ fn parse_mailboxes(input: &str) -> Option<[MailboxEndpoint; 3]> {
     }
     let parse = |part: &str| -> Option<MailboxEndpoint> {
         let (onion, port) = part.rsplit_once(':')?;
-        if onion.is_empty() {
+        if !is_valid_mailbox_host(onion) {
             return None;
         }
         Some(MailboxEndpoint {

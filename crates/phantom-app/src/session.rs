@@ -23,9 +23,9 @@ use phantom_crypto::pq_ratchet::{
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
 use phantom_net::{
-    ArtiTorProvider, FileTransfer, IsochronousTunnel, MailboxEndpoint, MetronomeGear, NetError,
-    QuorumConfig, QuorumRendezvous, RoutingTransportProvider, TransportProvider, TunnelConfig,
-    TunnelReceiver, TunnelRole, TunnelSender, MAX_FILE_BYTES,
+    is_valid_mailbox_host, ArtiTorProvider, FileTransfer, IsochronousTunnel, MailboxEndpoint,
+    MetronomeGear, NetError, QuorumConfig, QuorumRendezvous, RoutingTransportProvider,
+    TransportProvider, TunnelConfig, TunnelReceiver, TunnelRole, TunnelSender, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -164,7 +164,7 @@ fn endpoint_string(endpoint: &MailboxEndpoint) -> String {
 
 fn parse_endpoint(input: &str) -> Result<MailboxEndpoint, TorJoinError> {
     let (onion, port) = input.rsplit_once(':').ok_or(TorJoinError::Mailbox)?;
-    if onion.is_empty() {
+    if !is_valid_mailbox_host(onion) {
         return Err(TorJoinError::Mailbox);
     }
     let port = port.parse::<u16>().map_err(|_| TorJoinError::Mailbox)?;
