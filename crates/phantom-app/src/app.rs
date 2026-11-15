@@ -10,7 +10,7 @@ use iced::{Element, Length, Subscription, Task, Theme};
 use phantom_mem::{engage_zero_disk_cage, SecretVec};
 use phantom_net::{ArtiTorProvider, MailboxEndpoint, MetronomeGear};
 use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
-use phantom_wasm_cdr::{CdrEngine, CdrKind};
+use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
 use zeroize::Zeroize;
 
 use crate::app_state::{AppEvent, AppState, BootReport, ChatParty, PairingRole, Screen};
@@ -787,6 +787,15 @@ async fn bootstrap() -> BootReport {
 
 async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
     tokio::task::spawn_blocking(move || {
+        // Check the size from metadata *before* reading, so dropping a huge
+        // file cannot exhaust memory ahead of the CDR limit.
+        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.len() > MAX_INPUT_BYTES as u64 {
+            return Err(format!(
+                "file is larger than the {} MiB CDR limit",
+                MAX_INPUT_BYTES / (1024 * 1024)
+            ));
+        }
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
