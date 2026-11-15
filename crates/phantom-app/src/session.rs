@@ -9,10 +9,12 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use phantom_crypto::handshake::{
-    handshake_initiator_finish, handshake_initiator_start, handshake_responder_respond,
-    HandshakeError, HandshakeInit, HandshakeResp, HandshakeSecrets, SasCode,
+    derive_tor_client_auth, handshake_initiator_finish, handshake_initiator_start,
+    handshake_responder_respond, HandshakeError, HandshakeInit, HandshakeResp, HandshakeSecrets,
+    SasCode,
 };
 use phantom_crypto::pq_ratchet::{
     RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_PANIC_WIPE, CELL_SAS_CONFIRM,
@@ -32,6 +34,12 @@ use tokio::task::JoinHandle;
 
 /// Maximum accepted handshake frame (init is ~1.3 KiB).
 pub const MAX_HANDSHAKE_FRAME: usize = 8 * 1024;
+
+/// Maximum time allowed for the cryptographic handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum rejected connections before the Tor host gives up.
+pub const MAX_REJECTED_CONNECTIONS: u32 = 8;
 
 /// Session-side events delivered to the UI.
 #[derive(Clone)]
@@ -198,6 +206,9 @@ pub enum SessionError {
     /// Handshake failed.
     #[error("session handshake failed: {0}")]
     Handshake(#[from] HandshakeError),
+    /// Handshake did not complete within [`HANDSHAKE_TIMEOUT`].
+    #[error("session handshake timed out")]
+    HandshakeTimeout,
     /// Tunnel failed.
     #[error("session network failed: {0}")]
     Net(#[from] NetError),
@@ -398,12 +409,18 @@ async fn tor_host_task(
     mailboxes: [MailboxEndpoint; 3],
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    command_rx: mpsc::Receiver<SessionCommand>,
+    mut command_rx: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError> {
     let provider = Arc::new(ArtiTorProvider::new().await?);
-    let mut service = provider.launch_onion_service(&onion_nickname()).await?;
-    let onion = service.wait_for_address().await?;
+    // The room code is generated *before* launching the service so the tunnel
+    // can run in Tor restricted-discovery mode: only peers that know the code
+    // can derive the client-auth key and discover the onion service.
     let code = RoomCode::generate();
+    let tunnel_auth = derive_tor_client_auth(&code.pake_secret());
+    let mut service = provider
+        .launch_onion_service(&onion_nickname(), Some(&tunnel_auth))
+        .await?;
+    let onion = service.wait_for_address().await?;
     let transport: Arc<dyn TransportProvider> =
         Arc::new(RoutingTransportProvider::new(Arc::clone(&provider)));
     let rendezvous =
@@ -416,23 +433,51 @@ async fn tor_host_task(
             onion: onion.clone(),
         })
         .await;
-    let stream = service.accept().await.ok_or(SessionError::Closed)?;
-    run_session(
-        stream,
-        code,
-        gear,
-        TunnelRole::Initiator,
-        event_tx,
-        command_rx,
-    )
-    .await
+
+    // Accept loop: a connection that fails the authenticated handshake must
+    // not kill the host. Bounded so a flood cannot keep the host busy forever.
+    let mut rejected = 0u32;
+    loop {
+        let Some(stream) = service.accept().await else {
+            return Err(SessionError::Closed);
+        };
+        match run_session(
+            stream,
+            code,
+            gear,
+            TunnelRole::Initiator,
+            &event_tx,
+            &mut command_rx,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(
+                error @ (SessionError::Handshake(_)
+                | SessionError::HandshakeTimeout
+                | SessionError::Codec
+                | SessionError::Io(_)),
+            ) => {
+                rejected = rejected.saturating_add(1);
+                let _ = event_tx
+                    .send(SessionEvent::Notice(format!(
+                        "rejected unauthenticated connection: {error}"
+                    )))
+                    .await;
+                if rejected >= MAX_REJECTED_CONNECTIONS {
+                    return Err(SessionError::Closed);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn tor_join_task(
     join: TorJoinInfo,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    command_rx: mpsc::Receiver<SessionCommand>,
+    mut command_rx: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError> {
     let provider = Arc::new(ArtiTorProvider::new().await?);
     let transport: Arc<dyn TransportProvider> =
@@ -444,6 +489,11 @@ async fn tor_join_task(
         QuorumConfig::default(),
     );
     let result = rendezvous.joiner().await?;
+    // Install the deterministic client-auth key so the restricted-discovery
+    // tunnel onion service accepts us, then connect.
+    let tunnel_auth = derive_tor_client_auth(&join.code.pake_secret());
+    let endpoint = MailboxEndpoint::new(result.descriptor.as_str(), 80);
+    provider.install_client_auth(&endpoint, &tunnel_auth.secret)?;
     let stream = provider
         .connect_stream(result.descriptor.as_str(), 80)
         .await?;
@@ -452,8 +502,8 @@ async fn tor_join_task(
         join.code,
         gear,
         TunnelRole::Responder,
-        event_tx,
-        command_rx,
+        &event_tx,
+        &mut command_rx,
     )
     .await
 }
@@ -481,7 +531,7 @@ async fn host_on_task(
     code: RoomCode,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    command_rx: mpsc::Receiver<SessionCommand>,
+    mut command_rx: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError> {
     let local = listener.local_addr()?;
     let _ = event_tx.send(SessionEvent::Listening(local)).await;
@@ -492,8 +542,8 @@ async fn host_on_task(
         code,
         gear,
         TunnelRole::Initiator,
-        event_tx,
-        command_rx,
+        &event_tx,
+        &mut command_rx,
     )
     .await
 }
@@ -503,7 +553,7 @@ async fn join_task<A>(
     code: RoomCode,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    command_rx: mpsc::Receiver<SessionCommand>,
+    mut command_rx: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError>
 where
     A: ToSocketAddrs,
@@ -516,8 +566,8 @@ where
         code,
         gear,
         TunnelRole::Responder,
-        event_tx,
-        command_rx,
+        &event_tx,
+        &mut command_rx,
     )
     .await
 }
@@ -527,16 +577,22 @@ async fn run_session<S>(
     code: RoomCode,
     gear: MetronomeGear,
     role: TunnelRole,
-    event_tx: mpsc::Sender<SessionEvent>,
-    command_rx: mpsc::Receiver<SessionCommand>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    command_rx: &mut mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let secrets = match role {
-        TunnelRole::Initiator => handshake_initiator(&mut stream, &code).await?,
-        TunnelRole::Responder => handshake_responder(&mut stream, &code).await?,
-    };
+    // Bound the handshake so a silent or malicious peer cannot hold the
+    // session slot open indefinitely.
+    let secrets = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        match role {
+            TunnelRole::Initiator => handshake_initiator(&mut stream, &code).await,
+            TunnelRole::Responder => handshake_responder(&mut stream, &code).await,
+        }
+    })
+    .await
+    .map_err(|_| SessionError::HandshakeTimeout)??;
     let sas = secrets.sas;
     let root_key = *secrets.root_key;
     let (connection, tunnel_tasks) = IsochronousTunnel::spawn(
@@ -616,15 +672,15 @@ where
 async fn dispatcher(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
-    event_tx: mpsc::Sender<SessionEvent>,
-    mut commands: mpsc::Receiver<SessionCommand>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError> {
     let mut deferred = VecDeque::new();
     loop {
         tokio::select! {
             incoming = receiver.recv() => {
                 match incoming {
-                    Ok(cell) => handle_incoming(cell, &sender, &mut receiver, &event_tx, &mut deferred).await,
+                    Ok(cell) => handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred).await,
                     Err(_) => {
                         let _ = event_tx.send(SessionEvent::Closed("tunnel closed".to_owned())).await;
                         break;
@@ -633,13 +689,13 @@ async fn dispatcher(
             }
             command = commands.recv() => {
                 match command {
-                    Some(command) => handle_command(command, &sender, &mut receiver, &event_tx, &mut deferred).await,
+                    Some(command) => handle_command(command, &sender, &mut receiver, event_tx, &mut deferred).await,
                     None => break,
                 }
             }
         }
         while let Some(cell) = deferred.pop_front() {
-            handle_incoming(cell, &sender, &mut receiver, &event_tx, &mut deferred).await;
+            handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred).await;
         }
     }
     Ok(())

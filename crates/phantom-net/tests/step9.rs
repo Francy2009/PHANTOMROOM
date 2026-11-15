@@ -107,7 +107,7 @@ async fn tor_onion_service_roundtrip() {
         .await
         .expect("arti bootstrap");
     let mut service = provider
-        .launch_onion_service("phantom-test")
+        .launch_onion_service("phantom-test", None)
         .await
         .expect("launch onion service");
     let address = service.wait_for_address().await.expect("onion address");

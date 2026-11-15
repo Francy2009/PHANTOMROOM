@@ -53,6 +53,7 @@ arti-client = { version = "0.48", default-features = false, features = [
     "onion-service-cli-extra",
     "experimental-api",
     "ephemeral-keystore",
+    "restricted-discovery",
     "tokio",
     "rustls",
 ] }

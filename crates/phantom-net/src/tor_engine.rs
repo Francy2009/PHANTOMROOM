@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use phantom_crypto::handshake::TorClientAuth;
 use phantom_crypto::pow::PowProof;
 use phantom_mailboxd::{
     Mailbox, RelayError, WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_INVALID_POW,
@@ -25,7 +26,9 @@ use safelog::DisplayRedacted;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tor_cell::relaycell::msg::Connected;
+use tor_hscrypto::pk::HsClientDescEncKey;
 use tor_hsservice::config::OnionServiceConfigBuilder;
+use tor_hsservice::config::restricted_discovery::HsClientNickname;
 use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
 
 use crate::NetError;
@@ -320,11 +323,38 @@ impl ArtiTorProvider {
     }
 
     /// Launches an onion service for the peer tunnel.
-    pub async fn launch_onion_service(&self, nickname: &str) -> Result<OnionService, NetError> {
+    ///
+    /// When `client_auth` is supplied the service runs in Tor *restricted
+    /// discovery* mode: only clients holding the deterministic
+    /// `KS_hsc_desc_enc` key derived from the room code can even discover the
+    /// service. Unauthorized clients cannot reach the introduction points, so
+    /// they cannot occupy the single accept slot or exhaust the handshake
+    /// path.
+    pub async fn launch_onion_service(
+        &self,
+        nickname: &str,
+        client_auth: Option<&TorClientAuth>,
+    ) -> Result<OnionService, NetError> {
         let nickname = HsNickname::new(nickname.to_owned())
             .map_err(|_| NetError::TransportInit("invalid onion nickname"))?;
-        let config = OnionServiceConfigBuilder::default()
-            .nickname(nickname)
+        let mut builder = OnionServiceConfigBuilder::default();
+        builder.nickname(nickname);
+        if let Some(client_auth) = client_auth {
+            let client_nickname: HsClientNickname = "phantomroom"
+                .parse()
+                .map_err(|_| NetError::TransportInit("invalid client auth nickname"))?;
+            let secret: tor_llcrypto::pk::curve25519::StaticSecret =
+                (*client_auth.secret).into();
+            let secret: tor_hscrypto::pk::HsClientDescEncSecretKey = secret.into();
+            let keypair = tor_hscrypto::pk::HsClientDescEncKeypair::from_secret_key(secret);
+            let restricted = builder.restricted_discovery();
+            restricted.enabled(true);
+            restricted
+                .static_keys()
+                .access()
+                .push((client_nickname, HsClientDescEncKey::from(&keypair)));
+        }
+        let config = builder
             .build()
             .map_err(|_| NetError::TransportInit("onion service config"))?;
         let Some((running, requests)) = self
