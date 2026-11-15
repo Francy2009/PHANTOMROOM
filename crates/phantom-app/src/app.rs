@@ -741,9 +741,12 @@ impl PhantomApp {
         if let Some(session) = &self.session {
             let _ = session.panic();
         }
+        // The vault/UI state is already wiped synchronously above. Give the
+        // session actor enough time to transmit PANIC_WIPE to the peer before
+        // aborting (the tunnel sends it immediately, bypassing the metronome).
         Task::perform(
             async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 std::process::abort();
             },
             |_| Message::Tick,

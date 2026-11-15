@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phantom_crypto::pq_ratchet::{
-    PqDoubleRatchet, RatchetCell, CELL_CHAFF, CELL_DATA_LEN, CELL_RATCHET_KEM_INIT,
-    CELL_RATCHET_KEM_RESP, CELL_WIRE_LEN,
+    PqDoubleRatchet, RatchetCell, CELL_CHAFF, CELL_DATA_LEN, CELL_PANIC_WIPE,
+    CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP, CELL_WIRE_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
@@ -292,6 +292,27 @@ async fn send_loop<W>(
             }
             result = outbound.recv(), if outbound_open => {
                 match result {
+                    Some(cell) if cell.cell_type == CELL_PANIC_WIPE => {
+                        // Emergency wipe bypasses the metronome: transmit it as
+                        // soon as the command reaches the tunnel, regardless of
+                        // the current gear.
+                        let Ok(wires) = ratchet.lock().await.encrypt(&cell) else {
+                            break;
+                        };
+                        let mut write_failed = false;
+                        for wire in wires {
+                            if writer.write_all(&wire).await.is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                            if let Some(observer) = &observer {
+                                let _ = observer.send((Instant::now(), wire.len()));
+                            }
+                        }
+                        if write_failed {
+                            break;
+                        }
+                    }
                     Some(cell) => {
                         let priority = CellType::from_u8(cell.cell_type)
                             .map_or(0, CellType::priority);
@@ -404,7 +425,9 @@ fn is_control_cell(cell_type: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use phantom_crypto::pq_ratchet::{PqDoubleRatchet, RatchetCell, CELL_CHAT_MSG};
+    use phantom_crypto::pq_ratchet::{
+        PqDoubleRatchet, RatchetCell, CELL_CHAT_MSG, CELL_PANIC_WIPE,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -444,5 +467,45 @@ mod tests {
 
         tasks.abort();
         drain.abort();
+    }
+
+    #[tokio::test]
+    async fn panic_cell_is_delivered() {
+        let root = [9u8; 32];
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            client,
+            root,
+            TunnelRole::Initiator,
+            TunnelConfig {
+                gear: MetronomeGear::Stealth,
+                frame_observer: None,
+            },
+        );
+        let (sender, _receiver) = connection.split();
+        sender
+            .send(RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("cell"))
+            .await
+            .expect("send panic");
+
+        let (mut server_read, _server_write) = tokio::io::split(server);
+        let mut responder = PqDoubleRatchet::new_responder(root);
+        let mut buffer = [0u8; CELL_WIRE_LEN];
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                server_read
+                    .read_exact(&mut buffer)
+                    .await
+                    .expect("read frame");
+                let outcome = responder.decrypt(&buffer).expect("decrypt frame");
+                if outcome.cell.cell_type == CELL_PANIC_WIPE {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(delivered.is_ok(), "panic cell was not delivered");
+
+        tasks.abort();
     }
 }
