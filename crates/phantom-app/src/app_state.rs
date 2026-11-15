@@ -260,7 +260,7 @@ impl ScrambledKeypad {
 
     /// Clears the entered digits and reshuffles.
     pub fn clear(&mut self) {
-        self.entered.clear();
+        self.entered.zeroize();
         self.reshuffle();
     }
 
@@ -845,21 +845,50 @@ impl AppState {
     /// Emergency wipe: seals the vault, clears chat and zeroizes the preview.
     pub fn panic(&mut self) {
         self.vault.wipe();
-        self.chat.clear();
-        self.preview = None;
-        self.preview_wiped = true;
+        self.wipe_sensitive();
+        self.panic_triggered = true;
+    }
+
+    /// Zeroizes every secret-bearing field except the vault (handled by the
+    /// caller) so both panic and normal process exit leave no plaintext behind.
+    fn wipe_sensitive(&mut self) {
+        self.room_code = None;
+        self.decoy_code = None;
+        self.code_input.zeroize();
+        if let Some(error) = self.pairing_error.as_mut() {
+            error.zeroize();
+        }
+        self.pairing_error = None;
+        self.chat_input.zeroize();
+        self.session_status.zeroize();
+        self.mailboxes_input.zeroize();
+        self.tor_join_input.zeroize();
+        self.tor_join_string.zeroize();
         self.keypad.clear();
         self.word_picker.clear();
+        self.chat.clear();
+        for file in &mut self.files {
+            file.name.zeroize();
+        }
+        self.files.clear();
+        self.preview = None;
+        self.preview_wiped = true;
         self.sas = None;
         self.local_sas_confirmed = false;
         self.peer_sas_confirmed = false;
-        self.panic_triggered = true;
     }
 
     /// Vault accessor (used by the workspace view and tests).
     #[must_use]
     pub const fn vault(&self) -> &RamVault {
         &self.vault
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.vault.wipe();
+        self.wipe_sensitive();
     }
 }
 

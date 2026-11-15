@@ -30,10 +30,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     ]
     .spacing(8);
 
-    let chat_lines = state
-        .chat()
-        .iter()
-        .map(|line| text(format!("{}: {}", line.from.label(), line.text())).into());
+    // Render the author label and the zeroizing chat text separately so the
+    // secret is never copied into a plain, non-zeroized String.
+    let chat_lines = state.chat().iter().map(|line| {
+        row![text(line.from.label()), text(line.text())]
+            .spacing(4)
+            .into()
+    });
     let chat_view =
         scrollable(Column::with_children(chat_lines).spacing(4)).height(Length::Fixed(220.0));
     let chat_input = row![
@@ -62,20 +65,21 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     }
 
     let preview = if let Some(preview) = state.preview() {
-        let body_text = if preview.kind() == CdrKind::Text {
-            std::str::from_utf8(preview.data())
-                .unwrap_or("<invalid text>")
-                .to_owned()
+        // Text previews borrow directly from the zeroizing secret buffer instead
+        // of allocating a plain copy. The image branch only formats metadata.
+        let body: Element<'_, Message> = if preview.kind() == CdrKind::Text {
+            text(std::str::from_utf8(preview.data()).unwrap_or("<invalid text>")).into()
         } else {
-            format!(
+            text(format!(
                 "Image {}x{} RGBA8 · focus-locked CPU buffer",
                 preview.width(),
                 preview.height()
-            )
+            ))
+            .into()
         };
         column![
             text("Focus-locked preview").size(18),
-            text(body_text),
+            body,
             button("Close preview").on_press(Message::ClosePreview),
         ]
         .spacing(8)

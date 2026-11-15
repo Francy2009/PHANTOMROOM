@@ -156,12 +156,18 @@ pub struct HandshakeSecrets {
 }
 
 /// Six distinct emoji plus six digits derived from the handshake transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SasCode {
     /// Indices into [`SAS_EMOJI`]; guaranteed distinct.
     pub emoji_indices: [u8; SAS_EMOJI_COUNT],
     /// Decimal digits `0..=9`.
     pub digits: [u8; SAS_DIGITS],
+}
+
+impl std::fmt::Debug for SasCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SasCode").finish_non_exhaustive()
+    }
 }
 
 impl SasCode {

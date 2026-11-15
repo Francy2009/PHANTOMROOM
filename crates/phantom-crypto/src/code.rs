@@ -68,7 +68,7 @@ pub fn word_index(word: &str) -> Option<usize> {
 }
 
 /// A validated room code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RoomCode {
     slot: u16,
     words: [u16; WORDS_PER_CODE],
@@ -144,22 +144,38 @@ impl RoomCode {
     /// Public 256-bit mailbox routing tag.
     #[must_use]
     pub fn slot_tag(&self) -> [u8; 32] {
-        blake3::derive_key(KDF_CONTEXT_SLOT_TAG, self.as_string().as_bytes())
+        let canonical = Zeroizing::new(self.as_string());
+        blake3::derive_key(KDF_CONTEXT_SLOT_TAG, canonical.as_bytes())
     }
 
     /// Secret 256-bit SPAKE2 input. Zeroized on drop.
     #[must_use]
     pub fn pake_secret(&self) -> Zeroizing<[u8; 32]> {
+        let canonical = Zeroizing::new(self.as_string());
         Zeroizing::new(blake3::derive_key(
             KDF_CONTEXT_PAKE_SECRET,
-            self.as_string().as_bytes(),
+            canonical.as_bytes(),
         ))
     }
 }
 
 impl fmt::Display for RoomCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.as_string())
+        let words = self.word_strings();
+        write!(
+            f,
+            "{}-{}-{}-{}-{}-{}",
+            self.slot, words[0], words[1], words[2], words[3], words[4]
+        )
+    }
+}
+
+/// Redacted debug output: never print the code words.
+impl fmt::Debug for RoomCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoomCode")
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
     }
 }
 
