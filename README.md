@@ -261,6 +261,11 @@ any kind. You are responsible for how you use it.
 - **No legal advice.** The maintainers are not lawyers. Nothing in this
   repository or its documentation constitutes legal advice.
 
+## Changelog and security
+
+- [`CHANGELOG.md`](CHANGELOG.md) — release history and known limitations.
+- [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and scope.
+
 ## License
 
 This project is licensed under the **GNU Affero General Public License,
