@@ -307,11 +307,20 @@ impl ArtiTorProvider {
     #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
         install_rustls_provider();
-        let base = PathBuf::from("/dev/shm/phantomroom-arti");
+        // Per-process directory with 0700 permissions: concurrent instances do
+        // not share state, and other local users cannot read Arti cache files.
+        let base = PathBuf::from(format!("/dev/shm/phantomroom-arti-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
         let state = base.join("state");
         let cache = base.join("cache");
         std::fs::create_dir_all(&state).map_err(|_| NetError::TransportInit("state directory"))?;
         std::fs::create_dir_all(&cache).map_err(|_| NetError::TransportInit("cache directory"))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for directory in [&base, &state, &cache] {
+                let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+            }
+        }
 
         let mut builder =
             arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
