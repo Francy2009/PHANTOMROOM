@@ -6,6 +6,30 @@
 use phantom_app::app::{theme, PhantomApp};
 use phantom_mem::apply_early_hardening;
 
+/// Engages the kernel cage before the GUI/async runtimes spawn worker threads.
+///
+/// Landlock and Seccomp are per-thread at install time; applying them on the
+/// main thread first means every thread created afterwards inherits the
+/// confinement. `/dev/shm` stays writable because it is RAM-backed and is used
+/// by Arti state and Wayland shared memory.
+fn engage_kernel_cage() {
+    #[cfg(target_os = "linux")]
+    let result = {
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.exists() {
+            phantom_mem::engage_zero_disk_cage_with_allowlist(&[shm])
+        } else {
+            phantom_mem::engage_zero_disk_cage()
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = phantom_mem::engage_zero_disk_cage();
+
+    if let Err(error) = result {
+        eprintln!("phantomroom: kernel cage not engaged: {error}");
+    }
+}
+
 fn main() -> iced::Result {
     if std::env::args()
         .skip(1)
@@ -15,6 +39,7 @@ fn main() -> iced::Result {
         return Ok(());
     }
     let _ = apply_early_hardening();
+    engage_kernel_cage();
     iced::application(PhantomApp::boot, PhantomApp::update, PhantomApp::view)
         .title(|_: &PhantomApp| "PHANTOMROOM".to_owned())
         .theme(theme)

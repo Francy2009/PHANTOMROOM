@@ -1,14 +1,25 @@
-//! Post-initialisation kernel cage.
+//! Kernel cage: irreversible zero-disk / no-exec confinement.
 //!
-//! Once Tor and the GUI surfaces are initialised, the process irreversibly
-//! enters a zero-disk posture:
+//! The cage must be engaged **early**, before the async runtime and the GUI
+//! spawn their worker threads, so that every subsequently created thread
+//! inherits the Landlock domain and the Seccomp filter. It enforces:
 //!
-//! * Landlock denies file creation/write/truncate/symlink/mkdir on `/`;
-//! * a Seccomp-BPF denylist kills process creation, tracing, kernel loading
-//!   and cross-process memory access.
+//! * Landlock denies file creation/write/truncate/symlink/mkdir everywhere
+//!   except an explicit RAM-backed allowlist (e.g. `/dev/shm` for Arti and
+//!   Wayland shared memory);
+//! * a Seccomp-BPF denylist kills tracing, kernel loading, cross-process memory
+//!   access, namespace/mount manipulation, io_uring and non-thread `clone`.
 //!
-//! The denylist (not an allowlist) keeps already-open Wayland/X11 descriptors
-//! working while removing process-creation and tracing primitives.
+//! Both layers are **fail-closed**: a partial Landlock enforcement or a
+//! Seccomp filter that could not be installed on every thread is an error, not
+//! a warning.
+//!
+//! The filter is a denylist rather than a full allowlist because the Arti/iced
+//! runtime uses a large, version-dependent syscall surface. The denylist still
+//! keeps already-open Wayland/X11 descriptors working.
+
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 use crate::hardening::{KernelError, KernelResult};
 
@@ -24,24 +35,62 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_kexec_file_load,
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
+    // Namespace / mount manipulation.
+    libc::SYS_unshare,
+    libc::SYS_setns,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    // File-handle and kernel-program access.
+    libc::SYS_open_by_handle_at,
+    libc::SYS_bpf,
+    // Asynchronous I/O that can bypass the intended syscall surface.
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    // Kernel keyring and performance counters.
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_perf_event_open,
 ];
 
 /// Outcome of [`engage_zero_disk_cage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CageReport {
-    /// Landlock is enforcing the write-deny ruleset.
+    /// Landlock is fully enforcing the write-deny ruleset.
     pub landlock_enforced: bool,
-    /// The Seccomp-BPF filter is installed on at least the calling thread.
+    /// The Seccomp-BPF filter is installed on the calling thread.
     pub seccomp_installed: bool,
     /// The Seccomp filter was installed on every thread (TSYNC succeeded).
     pub process_wide_seccomp: bool,
 }
 
-/// Engages the irreversible zero-disk kernel cage.
+impl CageReport {
+    /// Returns `true` only when both layers are fully enforced on every thread.
+    #[must_use]
+    pub const fn fully_enforced(&self) -> bool {
+        self.landlock_enforced && self.seccomp_installed && self.process_wide_seccomp
+    }
+}
+
+/// Engages the irreversible zero-disk kernel cage without extra write paths.
 ///
 /// The function is idempotent: after the first successful call the cached
 /// report is returned.
 pub fn engage_zero_disk_cage() -> KernelResult<CageReport> {
+    engage_zero_disk_cage_with_allowlist(&[])
+}
+
+/// Engages the irreversible zero-disk kernel cage.
+///
+/// `allow_write` lists RAM-backed directories that must remain writable (for
+/// example `/dev/shm`, used by Arti state and Wayland shared memory). Every
+/// other write is denied. Both layers are fail-closed: partial enforcement is
+/// reported as an error.
+pub fn engage_zero_disk_cage_with_allowlist(
+    allow_write: &[&Path],
+) -> KernelResult<CageReport> {
     #[cfg(target_os = "linux")]
     {
         use std::sync::OnceLock;
@@ -51,7 +100,7 @@ pub fn engage_zero_disk_cage() -> KernelResult<CageReport> {
             return Ok(*report);
         }
 
-        let landlock_enforced = apply_landlock()?;
+        let landlock_enforced = apply_landlock(allow_write)?;
         let process_wide_seccomp = apply_seccomp()?;
         let report = CageReport {
             landlock_enforced,
@@ -64,6 +113,7 @@ pub fn engage_zero_disk_cage() -> KernelResult<CageReport> {
 
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = allow_write;
         Err(KernelError::Unavailable(
             "Landlock and Seccomp require Linux",
         ))
@@ -71,20 +121,37 @@ pub fn engage_zero_disk_cage() -> KernelResult<CageReport> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_landlock() -> KernelResult<bool> {
-    use landlock::{AccessFs, Ruleset, RulesetAttr, RulesetStatus, ABI};
+fn apply_landlock(allow_write: &[&Path]) -> KernelResult<bool> {
+    use landlock::{
+        AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
+    };
 
     let access = AccessFs::from_write(ABI::V4);
-    let status = Ruleset::default()
+    let mut ruleset = Ruleset::default()
         .handle_access(access)
         .map_err(|_| KernelError::Rejected("landlock handle_access"))?
         .create()
-        .map_err(|_| KernelError::Rejected("landlock create"))?
+        .map_err(|_| KernelError::Rejected("landlock create"))?;
+
+    for path in allow_write {
+        if !path.exists() {
+            continue;
+        }
+        let fd = PathFd::new(path).map_err(|_| KernelError::Rejected("landlock allow path"))?;
+        ruleset = ruleset
+            .add_rule(PathBeneath::new(fd, access))
+            .map_err(|_| KernelError::Rejected("landlock allow rule"))?;
+    }
+
+    let status = ruleset
         .restrict_self()
         .map_err(|_| KernelError::Rejected("landlock restrict_self"))?;
 
     match status.ruleset {
-        RulesetStatus::FullyEnforced | RulesetStatus::PartiallyEnforced => Ok(true),
+        RulesetStatus::FullyEnforced => Ok(true),
+        RulesetStatus::PartiallyEnforced => Err(KernelError::Rejected(
+            "landlock only partially enforced; refusing a partial cage",
+        )),
         RulesetStatus::NotEnforced => Err(KernelError::Unavailable("Landlock not enforced")),
     }
 }
@@ -94,12 +161,30 @@ fn apply_seccomp() -> KernelResult<bool> {
     use std::collections::BTreeMap;
     use std::convert::TryInto;
 
-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule, TargetArch,
+    };
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for &syscall in DENIED_SYSCALL_NUMBERS {
         rules.insert(syscall, Vec::new());
     }
+
+    // `clone` is required to create threads (`CLONE_THREAD`). Block only the
+    // process-creating variant. `clone3` takes a pointer to its argument struct,
+    // so its flags cannot be inspected with seccomp; it remains available but
+    // `execve`/`execveat` are denied, so no new program can be executed.
+    let clone_thread = u64::from(libc::CLONE_THREAD as u32);
+    let non_thread_clone = SeccompRule::new(vec![SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Qword,
+        SeccompCmpOp::MaskedEq(clone_thread),
+        0,
+    )
+    .map_err(|_| KernelError::Rejected("seccomp clone condition"))?])
+    .map_err(|_| KernelError::Rejected("seccomp clone rule"))?;
+    rules.insert(libc::SYS_clone, vec![non_thread_clone]);
 
     let target_arch: TargetArch = std::env::consts::ARCH
         .try_into()
@@ -115,11 +200,11 @@ fn apply_seccomp() -> KernelResult<bool> {
         .try_into()
         .map_err(|_| KernelError::Rejected("seccomp compile"))?;
 
-    if seccompiler::apply_filter_all_threads(&program).is_ok() {
-        return Ok(true);
-    }
-    seccompiler::apply_filter(&program).map_err(|_| KernelError::Rejected("seccomp apply"))?;
-    Ok(false)
+    // Fail-closed: a filter installed only on the calling thread would leave
+    // the async runtime threads unconfined.
+    seccompiler::apply_filter_all_threads(&program)
+        .map_err(|_| KernelError::Rejected("seccomp TSYNC failed"))?;
+    Ok(true)
 }
 
 #[cfg(test)]

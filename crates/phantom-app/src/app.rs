@@ -203,7 +203,9 @@ impl PhantomApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::BootCompleted(mut report) => {
-                report.cage_ready = engage_zero_disk_cage().is_ok();
+                report.cage_ready = engage_zero_disk_cage()
+                    .map(|cage| cage.fully_enforced())
+                    .unwrap_or(false);
                 report.anti_screenshot = self.state.boot_report().anti_screenshot;
                 self.state.set_boot_report(report);
                 self.start_pending();
@@ -465,8 +467,27 @@ impl PhantomApp {
         }
     }
 
+    /// Sessions are fail-closed on Linux: if the kernel cage is not fully
+    /// enforced, no peer session may start. Other platforms have no
+    /// Landlock/Seccomp and keep the documented local-only mode.
+    fn sessions_allowed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.state.boot_report().cage_ready
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
     fn start_host(&mut self) {
         if self.session.is_some() {
+            return;
+        }
+        if !self.sessions_allowed() {
+            self.state
+                .set_session_status("kernel cage not fully enforced: refusing to start a session");
             return;
         }
         if self.state.room_code().is_none() {
@@ -486,6 +507,11 @@ impl PhantomApp {
 
     fn start_joiner(&mut self) {
         if self.session.is_some() {
+            return;
+        }
+        if !self.sessions_allowed() {
+            self.state
+                .set_session_status("kernel cage not fully enforced: refusing to start a session");
             return;
         }
         if self.state.room_code().is_none() {
@@ -508,6 +534,11 @@ impl PhantomApp {
         if self.session.is_some() {
             return;
         }
+        if !self.sessions_allowed() {
+            self.state
+                .set_session_status("kernel cage not fully enforced: refusing to start a session");
+            return;
+        }
         let Some(mailboxes) = parse_mailboxes(self.state.mailboxes_input()) else {
             self.state
                 .set_session_status("need exactly three mailbox endpoints");
@@ -523,6 +554,11 @@ impl PhantomApp {
 
     fn start_tor_join(&mut self) {
         if self.session.is_some() {
+            return;
+        }
+        if !self.sessions_allowed() {
+            self.state
+                .set_session_status("kernel cage not fully enforced: refusing to start a session");
             return;
         }
         let Ok(join) = TorJoinInfo::from_str(self.state.tor_join_input()) else {
