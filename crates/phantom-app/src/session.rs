@@ -883,7 +883,7 @@ async fn handle_command(
         }
         SessionCommand::Panic => {
             if let Ok(cell) = RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()) {
-                let _ = sender.send(cell).await;
+                let _ = sender.send_urgent(cell).await;
             }
         }
     }

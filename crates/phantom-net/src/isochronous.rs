@@ -38,6 +38,12 @@ pub const FILE_CHUNK_BYTES: usize = CELL_DATA_LEN;
 /// a sustained flood of invalid cells is treated as an attack.
 pub const MAX_CONSECUTIVE_INVALID_CELLS: u32 = 64;
 
+/// Maximum number of cells buffered for the metronome.
+///
+/// When the heap is full the sender stops draining `outbound`, so the bounded
+/// channel applies backpressure instead of letting memory grow without bound.
+pub const MAX_PENDING_CELLS: usize = 256;
+
 /// Tunnel gears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetronomeGear {
@@ -98,6 +104,7 @@ impl Default for TunnelConfig {
 /// Application-side connection.
 pub struct TunnelConnection {
     outbound: mpsc::Sender<RatchetCell>,
+    urgent: mpsc::Sender<RatchetCell>,
     inbound: mpsc::Receiver<RatchetCell>,
     gear: mpsc::Sender<MetronomeGear>,
 }
@@ -109,6 +116,7 @@ impl TunnelConnection {
         (
             TunnelSender {
                 outbound: self.outbound,
+                urgent: self.urgent,
                 gear: self.gear,
             },
             TunnelReceiver {
@@ -132,6 +140,7 @@ impl TunnelConnection {
 #[derive(Clone)]
 pub struct TunnelSender {
     outbound: mpsc::Sender<RatchetCell>,
+    urgent: mpsc::Sender<RatchetCell>,
     gear: mpsc::Sender<MetronomeGear>,
 }
 
@@ -139,6 +148,12 @@ impl TunnelSender {
     /// Queues a cell.
     pub async fn send(&self, cell: RatchetCell) -> Result<(), NetError> {
         self.outbound.send(cell).await.map_err(|_| NetError::Closed)
+    }
+
+    /// Queues a cell on the urgent lane, bypassing the metronome queue.
+    /// Used for `PANIC_WIPE` so it is never stuck behind pending data.
+    pub async fn send_urgent(&self, cell: RatchetCell) -> Result<(), NetError> {
+        self.urgent.send(cell).await.map_err(|_| NetError::Closed)
     }
 
     /// Changes the metronome gear at runtime.
@@ -194,6 +209,7 @@ impl IsochronousTunnel {
         }));
 
         let (outbound_tx, outbound_rx) = mpsc::channel(256);
+        let (urgent_tx, urgent_rx) = mpsc::channel(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
         let (control_tx, control_rx) = mpsc::channel(256);
         let (gear_tx, gear_rx) = mpsc::channel(8);
@@ -201,9 +217,12 @@ impl IsochronousTunnel {
         let send_task = tokio::spawn(send_loop(
             writer,
             Arc::clone(&ratchet),
-            outbound_rx,
-            control_rx,
-            gear_rx,
+            SendChannels {
+                outbound: outbound_rx,
+                urgent: urgent_rx,
+                control: control_rx,
+                gear: gear_rx,
+            },
             config.gear,
             config.frame_observer.clone(),
         ));
@@ -218,6 +237,7 @@ impl IsochronousTunnel {
         (
             TunnelConnection {
                 outbound: outbound_tx,
+                urgent: urgent_tx,
                 inbound: inbound_rx,
                 gear: gear_tx,
             },
@@ -257,23 +277,35 @@ impl Ord for PrioritizedCell {
     }
 }
 
+struct SendChannels {
+    outbound: mpsc::Receiver<RatchetCell>,
+    urgent: mpsc::Receiver<RatchetCell>,
+    control: mpsc::Receiver<Vec<u8>>,
+    gear: mpsc::Receiver<MetronomeGear>,
+}
+
 async fn send_loop<W>(
     mut writer: W,
     ratchet: Arc<Mutex<PqDoubleRatchet>>,
-    mut outbound: mpsc::Receiver<RatchetCell>,
-    mut control: mpsc::Receiver<Vec<u8>>,
-    mut gear_rx: mpsc::Receiver<MetronomeGear>,
+    channels: SendChannels,
     gear: MetronomeGear,
     observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
 ) where
     W: AsyncWrite + Unpin,
 {
+    let SendChannels {
+        mut outbound,
+        mut urgent,
+        mut control,
+        gear: mut gear_rx,
+    } = channels;
     let mut interval = tokio::time::interval(Duration::from_micros(gear.cell_interval_micros()));
     let mut control_wire = VecDeque::new();
     let mut wire_queue = VecDeque::new();
     let mut cells = BinaryHeap::new();
     let mut sequence = 0u64;
     let mut outbound_open = true;
+    let mut urgent_open = true;
     let mut control_open = true;
     let mut gear_open = true;
 
@@ -290,7 +322,30 @@ async fn send_loop<W>(
                     let _ = observer.send((Instant::now(), wire.len()));
                 }
             }
-            result = outbound.recv(), if outbound_open => {
+            result = urgent.recv(), if urgent_open => {
+                match result {
+                    Some(cell) => {
+                        let Ok(wires) = ratchet.lock().await.encrypt(&cell) else {
+                            break;
+                        };
+                        let mut write_failed = false;
+                        for wire in wires {
+                            if writer.write_all(&wire).await.is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                            if let Some(observer) = &observer {
+                                let _ = observer.send((Instant::now(), wire.len()));
+                            }
+                        }
+                        if write_failed {
+                            break;
+                        }
+                    }
+                    None => urgent_open = false,
+                }
+            }
+            result = outbound.recv(), if outbound_open && cells.len() < MAX_PENDING_CELLS => {
                 match result {
                     Some(cell) if cell.cell_type == CELL_PANIC_WIPE => {
                         // Emergency wipe bypasses the metronome: transmit it as
@@ -484,7 +539,7 @@ mod tests {
         );
         let (sender, _receiver) = connection.split();
         sender
-            .send(RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("cell"))
+            .send_urgent(RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("cell"))
             .await
             .expect("send panic");
 
