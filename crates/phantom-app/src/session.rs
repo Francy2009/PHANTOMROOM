@@ -740,7 +740,7 @@ async fn handle_incoming(
             if !gate.open() {
                 return;
             }
-            let text = String::from_utf8_lossy(&cell.payload).into_owned();
+            let text = sanitize_chat_text(&cell.payload);
             let _ = event_tx.send(SessionEvent::Chat(text)).await;
         }
         CELL_SAS_CONFIRM => {
@@ -864,5 +864,104 @@ async fn handle_command(
                 let _ = sender.send(cell).await;
             }
         }
+    }
+}
+
+/// Maximum number of characters retained from one peer chat cell.
+pub const MAX_CHAT_CHARS: usize = 4096;
+
+/// Strips terminal escape sequences, bidi controls and non-printable control
+/// characters from a peer chat cell before it reaches the UI.
+pub fn sanitize_chat_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len().min(MAX_CHAT_CHARS));
+    let mut emitted = 0usize;
+    let mut chars = text.chars().peekable();
+
+    while let Some(character) = chars.next() {
+        if emitted >= MAX_CHAT_CHARS {
+            break;
+        }
+        if character == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if is_bidi_control(character)
+            || (character.is_control()
+                && character != '\n'
+                && character != '\r'
+                && character != '\t')
+        {
+            continue;
+        }
+        out.push(character);
+        emitted += 1;
+    }
+    out
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_sanitizer_strips_ansi_and_bidi() {
+        let input = "hello \x1b]0;title\x07world \x1b[31mred\x1b[0m \u{202E}trojan\u{200B}";
+        let output = sanitize_chat_text(input.as_bytes());
+        assert_eq!(output, "hello world red trojan");
+        assert!(!output.contains('\x1b'));
+        assert!(!output.contains('\u{202E}'));
+        assert!(!output.contains('\u{200B}'));
+    }
+
+    #[test]
+    fn chat_sanitizer_preserves_plain_text_and_newlines() {
+        let input = "line one\nline two\ttabbed\r\n";
+        assert_eq!(sanitize_chat_text(input.as_bytes()), input);
+    }
+
+    #[test]
+    fn chat_sanitizer_caps_length() {
+        let input = "a".repeat(MAX_CHAT_CHARS + 100);
+        assert_eq!(
+            sanitize_chat_text(input.as_bytes()).chars().count(),
+            MAX_CHAT_CHARS
+        );
     }
 }
