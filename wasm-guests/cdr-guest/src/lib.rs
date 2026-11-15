@@ -136,7 +136,7 @@ fn sanitize_text(input: &[u8]) -> Option<Vec<u8>> {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    while let Some(next) = chars.next() {
+                    for next in chars.by_ref() {
                         if ('\x40'..='\x7e').contains(&next) {
                             break;
                         }
@@ -144,7 +144,10 @@ fn sanitize_text(input: &[u8]) -> Option<Vec<u8>> {
                 }
                 Some(']') => {
                     chars.next();
-                    while let Some(next) = chars.next() {
+                    loop {
+                        let Some(next) = chars.next() else {
+                            break;
+                        };
                         if next == '\x07' {
                             break;
                         }

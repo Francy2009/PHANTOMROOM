@@ -14,6 +14,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +39,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build CDR guest
         run: |
@@ -70,7 +74,7 @@ jobs:
           fi
 
       - name: Release build
-        run: cargo build --workspace --release
+        run: cargo build --release -p phantom-app
 
       - name: Install Cosign
         if: startsWith(github.ref, 'refs/tags/')
