@@ -88,9 +88,7 @@ pub fn engage_zero_disk_cage() -> KernelResult<CageReport> {
 /// example `/dev/shm`, used by Arti state and Wayland shared memory). Every
 /// other write is denied. Both layers are fail-closed: partial enforcement is
 /// reported as an error.
-pub fn engage_zero_disk_cage_with_allowlist(
-    allow_write: &[&Path],
-) -> KernelResult<CageReport> {
+pub fn engage_zero_disk_cage_with_allowlist(allow_write: &[&Path]) -> KernelResult<CageReport> {
     #[cfg(target_os = "linux")]
     {
         use std::sync::OnceLock;

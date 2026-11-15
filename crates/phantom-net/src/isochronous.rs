@@ -413,12 +413,8 @@ mod tests {
     async fn invalid_cells_are_dropped_without_closing_the_tunnel() {
         let root = [7u8; 32];
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let (connection, tasks) = IsochronousTunnel::spawn(
-            client,
-            root,
-            TunnelRole::Initiator,
-            TunnelConfig::default(),
-        );
+        let (connection, tasks) =
+            IsochronousTunnel::spawn(client, root, TunnelRole::Initiator, TunnelConfig::default());
         let (_sender, mut receiver) = connection.split();
 
         let (mut server_read, mut server_write) = tokio::io::split(server);

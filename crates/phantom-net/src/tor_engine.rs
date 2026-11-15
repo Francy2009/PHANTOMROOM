@@ -27,8 +27,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tor_cell::relaycell::msg::Connected;
 use tor_hscrypto::pk::HsClientDescEncKey;
-use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::config::restricted_discovery::HsClientNickname;
+use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
 
 use crate::NetError;
@@ -343,8 +343,7 @@ impl ArtiTorProvider {
             let client_nickname: HsClientNickname = "phantomroom"
                 .parse()
                 .map_err(|_| NetError::TransportInit("invalid client auth nickname"))?;
-            let secret: tor_llcrypto::pk::curve25519::StaticSecret =
-                (*client_auth.secret).into();
+            let secret: tor_llcrypto::pk::curve25519::StaticSecret = (*client_auth.secret).into();
             let secret: tor_hscrypto::pk::HsClientDescEncSecretKey = secret.into();
             let keypair = tor_hscrypto::pk::HsClientDescEncKeypair::from_secret_key(secret);
             let restricted = builder.restricted_discovery();
@@ -433,7 +432,8 @@ impl ArtiTorProvider {
                 .read_exact(&mut header)
                 .await
                 .map_err(|_| NetError::MalformedFrame)?;
-            let length = WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
+            let length =
+                WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
             let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
             full.extend_from_slice(&header);
             if length > 0 {

@@ -51,7 +51,8 @@ impl TcpTransportProvider {
                 .read_exact(&mut header)
                 .await
                 .map_err(|_| NetError::MalformedFrame)?;
-            let length = WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
+            let length =
+                WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
             let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
             full.extend_from_slice(&header);
             if length > 0 {

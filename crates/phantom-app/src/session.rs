@@ -713,7 +713,15 @@ async fn dispatcher(
             }
         }
         while let Some(cell) = deferred.pop_front() {
-            handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred, &mut gate).await;
+            handle_incoming(
+                cell,
+                &sender,
+                &mut receiver,
+                event_tx,
+                &mut deferred,
+                &mut gate,
+            )
+            .await;
         }
     }
     Ok(())
