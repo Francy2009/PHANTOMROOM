@@ -32,6 +32,12 @@ pub const BURST_BYTES_PER_SEC: u64 = 512 * 1024;
 /// Maximum file payload carried by one `FILE_CHUNK` cell.
 pub const FILE_CHUNK_BYTES: usize = CELL_DATA_LEN;
 
+/// Consecutive unauthenticated cells tolerated before the tunnel is closed.
+///
+/// A single replayed or corrupted cell must not tear down a healthy session;
+/// a sustained flood of invalid cells is treated as an attack.
+pub const MAX_CONSECUTIVE_INVALID_CELLS: u32 = 64;
+
 /// Tunnel gears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetronomeGear {
@@ -353,6 +359,7 @@ async fn recv_loop<R>(
     R: AsyncRead + Unpin,
 {
     let mut wire = vec![0u8; CELL_WIRE_LEN];
+    let mut consecutive_invalid = 0u32;
     loop {
         if reader.read_exact(&mut wire).await.is_err() {
             break;
@@ -360,16 +367,30 @@ async fn recv_loop<R>(
         if let Some(observer) = &observer {
             let _ = observer.send((Instant::now(), wire.len()));
         }
-        let Ok(outcome) = ratchet.lock().await.decrypt(&wire) else {
-            break;
-        };
-        for response in outcome.outgoing {
-            if control.send(response).await.is_err() {
-                return;
+        match ratchet.lock().await.decrypt(&wire) {
+            Ok(outcome) => {
+                consecutive_invalid = 0;
+                for response in outcome.outgoing {
+                    if control.send(response).await.is_err() {
+                        return;
+                    }
+                }
+                if !is_control_cell(outcome.cell.cell_type)
+                    && inbound.send(outcome.cell).await.is_err()
+                {
+                    return;
+                }
             }
-        }
-        if !is_control_cell(outcome.cell.cell_type) && inbound.send(outcome.cell).await.is_err() {
-            return;
+            Err(_) => {
+                // Replayed, corrupted or unauthenticated cell: drop it and keep
+                // the session alive, but bound the flood so an attacker cannot
+                // keep the receiver busy forever.
+                consecutive_invalid = consecutive_invalid.saturating_add(1);
+                if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_CELLS {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
         }
     }
 }
@@ -379,4 +400,53 @@ fn is_control_cell(cell_type: u8) -> bool {
         cell_type,
         CELL_CHAFF | CELL_RATCHET_KEM_INIT | CELL_RATCHET_KEM_RESP
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use phantom_crypto::pq_ratchet::{PqDoubleRatchet, RatchetCell, CELL_CHAT_MSG};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_cells_are_dropped_without_closing_the_tunnel() {
+        let root = [7u8; 32];
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            client,
+            root,
+            TunnelRole::Initiator,
+            TunnelConfig::default(),
+        );
+        let (_sender, mut receiver) = connection.split();
+
+        let (mut server_read, mut server_write) = tokio::io::split(server);
+        let drain = tokio::spawn(async move {
+            let mut buffer = [0u8; CELL_WIRE_LEN];
+            while server_read.read_exact(&mut buffer).await.is_ok() {}
+        });
+
+        // Inject a replayed/corrupted cell, then a valid authenticated chat.
+        server_write
+            .write_all(&[0xA5u8; CELL_WIRE_LEN])
+            .await
+            .expect("write invalid cell");
+        let mut responder = PqDoubleRatchet::new_responder(root);
+        let chat = RatchetCell::new(CELL_CHAT_MSG, 0, b"still-alive".to_vec()).expect("cell");
+        for wire in responder.encrypt(&chat).expect("encrypt") {
+            server_write.write_all(&wire).await.expect("write chat");
+        }
+        server_write.flush().await.expect("flush");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("chat must arrive after an invalid cell")
+            .expect("chat cell");
+        assert_eq!(received.cell_type, CELL_CHAT_MSG);
+        assert_eq!(received.payload, b"still-alive");
+
+        tasks.abort();
+        drain.abort();
+    }
 }
