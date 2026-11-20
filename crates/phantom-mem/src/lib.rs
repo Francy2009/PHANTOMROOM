@@ -32,6 +32,6 @@ pub use ram_vault::{
     RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
 };
 pub use secret_alloc::{
-    active_memory_tier, MemorySecurityTier, SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES,
-    PAGE_SIZE_FALLBACK,
+    active_memory_tier, probe_memory_tier, raise_memlock_limit, MemorySecurityTier,
+    SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES, PAGE_SIZE_FALLBACK,
 };

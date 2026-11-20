@@ -22,7 +22,12 @@ use rand::RngExt;
 use zeroize::Zeroize;
 
 /// Protection level actually granted to a secret allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Variants are ordered strongest to weakest, and `PartialOrd`/`Ord` are
+/// deliberately **not** derived: the derived order would make the weakest tier
+/// compare as "greater", so a natural-looking `tier >= MlockedGuarded` check
+/// would accept the swappable fallback. Use [`Self::at_least`] instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemorySecurityTier {
     /// `memfd_secret`: pages removed from the kernel direct map.
     SecretMemfd,
@@ -33,6 +38,18 @@ pub enum MemorySecurityTier {
 }
 
 impl MemorySecurityTier {
+    /// `true` when this tier is at least as strong as `minimum`.
+    ///
+    /// ```
+    /// use phantom_mem::MemorySecurityTier;
+    /// assert!(MemorySecurityTier::SecretMemfd.at_least(MemorySecurityTier::MlockedGuarded));
+    /// assert!(!MemorySecurityTier::GuardedHeap.at_least(MemorySecurityTier::MlockedGuarded));
+    /// ```
+    #[must_use]
+    pub const fn at_least(self, minimum: Self) -> bool {
+        self.as_u8() <= minimum.as_u8()
+    }
+
     /// Short machine-friendly identifier.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -82,6 +99,46 @@ static DISABLE_TIER1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 #[must_use]
 pub fn active_memory_tier() -> MemorySecurityTier {
     MemorySecurityTier::from_u8(ACTIVE_TIER.load(Ordering::Relaxed))
+}
+
+/// Raises the soft `RLIMIT_MEMLOCK` to the hard limit, best effort.
+///
+/// Containers and some distributions ship with an 8 MiB soft limit, which is
+/// smaller than the vault quota and would silently downgrade every secret to
+/// the unlocked tier. Raising the soft limit never exceeds the hard limit, so
+/// this cannot weaken the system policy.
+pub fn raise_memlock_limit() {
+    #[cfg(unix)]
+    {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: `getrlimit` only writes into the provided struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, limit.as_mut_ptr()) } != 0 {
+            return;
+        }
+        // SAFETY: `getrlimit` succeeded, so the struct is initialised.
+        let mut limit = unsafe { limit.assume_init() };
+        if limit.rlim_cur == limit.rlim_max {
+            return;
+        }
+        limit.rlim_cur = limit.rlim_max;
+        // SAFETY: `setrlimit` reads the struct and clamps the soft limit to the
+        // hard limit; failure is harmless and leaves the current limit in place.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
+    }
+}
+
+/// Probes the tier a secret of `bytes` would actually get.
+///
+/// `active_memory_tier` only reports the most recent allocation, so a check at
+/// startup must allocate something representative: a tier that looks fine for
+/// a 4 KiB probe can still degrade for the 64 MiB vault when
+/// `RLIMIT_MEMLOCK` is small.
+#[must_use]
+pub fn probe_memory_tier(bytes: usize) -> MemorySecurityTier {
+    match SecretVec::new(bytes) {
+        Ok(secret) => secret.tier(),
+        Err(_) => MemorySecurityTier::GuardedHeap,
+    }
 }
 
 /// Secret allocation failures. All variants are fail-closed.

@@ -6,6 +6,7 @@ use iced::Element;
 use super::{card, footer, hint, page, primary_button, status_line, APP_VERSION};
 use crate::app::Message;
 use crate::app_state::AppState;
+use phantom_mem::MemorySecurityTier;
 
 /// Labels for the isolation indicators shown on the boot screen.
 pub const ISOLATION_INDICATORS: &[&str] = &[
@@ -27,7 +28,23 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let status = card(
         "System status",
         column![
-            status_line("Memory", true, state.memory_tier().as_str(),),
+            status_line(
+                "Memory",
+                state
+                    .memory_tier()
+                    .at_least(MemorySecurityTier::MlockedGuarded),
+                if state
+                    .memory_tier()
+                    .at_least(MemorySecurityTier::MlockedGuarded)
+                {
+                    format!("{} — locked in RAM", state.memory_tier().as_str())
+                } else {
+                    format!(
+                        "{} — WARNING: not locked, secrets may reach swap",
+                        state.memory_tier().as_str()
+                    )
+                },
+            ),
             status_line(
                 "Tor bootstrap",
                 report.tor_ready,
