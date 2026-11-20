@@ -1,2 +1,19 @@
 /target
 /wasm-guests/cdr-guest/target
+# cargo publish staging
+target/package/
+# local env / secrets — never commit
+.env
+.env.*
+*.pem
+*.key
+# portable artifacts built by CI
+*.AppImage
+*.sigstore.json
+*.sha256
+# editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

@@ -39,7 +39,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --workspace --all-targets --no-fail-fast
+
+      - name: Publish dry-run (crates.io metadata gate)
+        run: |
+          # Internal path deps now carry `version = "3.0.2"`, so manifests
+          # are publishable. Publish in topological order; dependent crates
+          # resolve their internal deps from crates.io, so the first release
+          # must be published in this order:
+          #   phantom-mem -> phantom-crypto -> phantom-wasm-cdr/phantom-mailboxd/phantom-tripwire -> phantom-net -> phantom-app
+          for p in phantom-mem phantom-crypto phantom-tripwire phantom-wasm-cdr phantom-mailboxd phantom-net phantom-app; do
+            echo "--- dry-run $p ---"
+            cargo publish -p "$p" --dry-run
+          done
 
       - name: Build CDR guest
         run: |
@@ -57,21 +69,41 @@ jobs:
 
       - name: Audit unsafe confinement
         run: |
-          if grep -RInE '\bunsafe[[:space:]]*(\{|fn|impl|trait)' \
-            --include='*.rs' crates relay wasm-guests \
-            | grep -v '^crates/phantom-mem/'; then
+          # Actual `unsafe` code outside phantom-mem is a failure.
+          # Matches `unsafe {`, `unsafe fn/impl/trait/extern/mod/static`,
+          # `unsafe(...)`, `#[unsafe(...)]` and legacy `#[no_mangle]`.
+          # Allowlisted: wasm-guests/cdr-guest-abi is an audited no_std macro
+          # shim whose `#[no_mangle]` export contains no `unsafe` block
+          # (see its module docs); the crate itself forbids unsafe_code.
+          if grep -RIn --include='*.rs' -E '\bunsafe[[:space:]]*(\{|\(|\[|fn|impl|trait|extern|mod|static|opaque|auto)|#\[unsafe\(|#\[no_mangle\]' crates relay wasm-guests \
+            | grep -v '^crates/phantom-mem/' \
+            | grep -v '^wasm-guests/cdr-guest-abi/'; then
             echo "unsafe outside phantom-mem"
             exit 1
           fi
 
       - name: Audit zero-disk application code
         run: |
-          if grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir' \
+          # Runtime disk writes are forbidden. Allowlisted:
+          # - crates/phantom-wasm-cdr/build.rs copies the compiled guest into
+          #   OUT_DIR at build time only (never at runtime);
+          # - crates/phantom-net/src/tor_engine.rs creates 0700 directories
+          #   only under RAM-backed /dev/shm for Arti state/cache
+          #   (fails closed when /dev/shm is absent).
+          if grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir|std::fs::write|tokio::fs::(write|copy|rename|create_dir)|std::fs::(copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
             --include='*.rs' crates relay wasm-guests \
-            | grep -v '^crates/phantom-mem/'; then
+            | grep -v '^crates/phantom-mem/' \
+            | grep -v '^crates/phantom-wasm-cdr/build.rs' \
+            | grep -v '^crates/phantom-net/src/tor_engine.rs'; then
             echo "disk-write API in application crate"
             exit 1
           fi
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit known RustSec vulnerabilities
+        run: cargo audit
 
       - name: Release build
         run: cargo build --release -p phantom-app

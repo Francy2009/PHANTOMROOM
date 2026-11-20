@@ -171,14 +171,14 @@ repository as a substitute for OS-level hardening.
 
 ## Portable AppImage
 
-Download `PhantomRoom-3.0.1-x86_64.AppImage` from the GitHub release, then:
+Download `PhantomRoom-3.0.2-x86_64.AppImage` from the GitHub release, then:
 
 ```bash
-chmod +x PhantomRoom-3.0.1-x86_64.AppImage
-./PhantomRoom-3.0.1-x86_64.AppImage --help
-./PhantomRoom-3.0.1-x86_64.AppImage
+chmod +x PhantomRoom-3.0.2-x86_64.AppImage
+./PhantomRoom-3.0.2-x86_64.AppImage --help
+./PhantomRoom-3.0.2-x86_64.AppImage
 # start the bundled blind mailbox relay
-./PhantomRoom-3.0.1-x86_64.AppImage --mailboxd
+./PhantomRoom-3.0.2-x86_64.AppImage --mailboxd
 ```
 
 The AppImage bundles the GUI, `phantom-mailboxd`, X11/Wayland and font

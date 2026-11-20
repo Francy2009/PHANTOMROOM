@@ -12,6 +12,10 @@ use phantom_mem::apply_early_hardening;
 /// main thread first means every thread created afterwards inherits the
 /// confinement. `/dev/shm` stays writable because it is RAM-backed and is used
 /// by Arti state and Wayland shared memory.
+///
+/// Fail-closed on Linux: if the cage cannot be fully enforced the process
+/// refuses to start rather than running unconfined. On other platforms the
+/// cage is unavailable by design, so startup continues with a warning.
 fn engage_kernel_cage() {
     #[cfg(target_os = "linux")]
     let result = {
@@ -25,8 +29,14 @@ fn engage_kernel_cage() {
     #[cfg(not(target_os = "linux"))]
     let result = phantom_mem::engage_zero_disk_cage();
 
+    #[cfg(target_os = "linux")]
     if let Err(error) = result {
-        eprintln!("phantomroom: kernel cage not engaged: {error}");
+        eprintln!("phantomroom: kernel cage not engaged: {error} — refusing to run unconfined");
+        std::process::exit(1);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Err(error) = result {
+        eprintln!("phantomroom: kernel cage unavailable on this platform: {error}");
     }
 }
 
@@ -38,7 +48,17 @@ fn main() -> iced::Result {
         print_usage();
         return Ok(());
     }
-    let _ = apply_early_hardening();
+    if let Err(error) = apply_early_hardening() {
+        // Early hardening (dumpable flag, core dumps) must not fail silently
+        // on Linux: continuing would leave secrets dumpable.
+        #[cfg(target_os = "linux")]
+        {
+            eprintln!("phantomroom: early hardening failed: {error} — refusing to run");
+            std::process::exit(1);
+        }
+        #[cfg(not(target_os = "linux"))]
+        eprintln!("phantomroom: early hardening warning: {error}");
+    }
     engage_kernel_cage();
     iced::application(PhantomApp::boot, PhantomApp::update, PhantomApp::view)
         .title(|_: &PhantomApp| "PHANTOMROOM".to_owned())

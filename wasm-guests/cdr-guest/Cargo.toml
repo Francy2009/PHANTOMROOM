@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/Francy2009/PHANTOMROOM-"
 description = "Freestanding CDR guest module (wasm32-unknown-unknown, no WASI)"
+publish = false
 
 # Standalone workspace: this crate is intentionally not a member of the host
 # workspace because it targets wasm32-unknown-unknown without WASI.

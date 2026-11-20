@@ -169,7 +169,14 @@ impl PhantomApp {
     /// Boots the secure state and starts the async bootstrap task.
     pub fn boot() -> (Self, Task<Message>) {
         let options = CliOptions::parse(std::env::args().skip(1));
-        let mut state = AppState::new().expect("RAM vault");
+        let mut state = match AppState::new() {
+            Ok(state) => state,
+            // Fail-closed: without the RAM vault no secret can be held safely.
+            Err(error) => {
+                eprintln!("phantomroom: cannot initialise RAM vault: {error} — refusing to run");
+                std::process::exit(1);
+            }
+        };
         if let Some(listen) = &options.listen {
             state.set_listen_addr(listen.clone());
         }

@@ -24,8 +24,12 @@ edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-or-later"
 authors = ["PHANTOMROOM Contributors"]
-repository = "https://github.com/phantomroom/phantomroom"
+repository = "https://github.com/Francy2009/PHANTOMROOM-"
+homepage = "https://github.com/Francy2009/PHANTOMROOM-"
+documentation = "https://github.com/Francy2009/PHANTOMROOM-#readme"
 description = "Zero-disk, zero-GPU, zero-JIT ephemeral communication bunker"
+keywords = ["privacy", "tor", "post-quantum", "ephemeral", "zero-trust"]
+categories = ["cryptography", "network-programming"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -117,13 +121,13 @@ serde = { version = "1.0", default-features = false, features = [
     "alloc",
 ] }
 
-# ---- Internal crates -----------------------------------------------------------
-phantom-mem = { path = "crates/phantom-mem" }
-phantom-crypto = { path = "crates/phantom-crypto" }
-phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr" }
-phantom-mailboxd = { path = "relay/phantom-mailboxd" }
-phantom-net = { path = "crates/phantom-net" }
-phantom-tripwire = { path = "crates/phantom-tripwire" }
+# ---- Internal crates (version is required for `cargo publish`) ------------------
+phantom-mem = { path = "crates/phantom-mem", version = "3.0.2" }
+phantom-crypto = { path = "crates/phantom-crypto", version = "3.0.2" }
+phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.0.2" }
+phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.0.2" }
+phantom-net = { path = "crates/phantom-net", version = "3.0.2" }
+phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.0.2" }
 
 [profile.release]
 opt-level = 3

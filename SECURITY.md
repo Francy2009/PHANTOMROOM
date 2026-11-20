@@ -13,7 +13,7 @@ Please **do not open a public issue** for a security problem.
 
 Use GitHub's private vulnerability reporting for this repository:
 
-<https://github.com/Francy2009/PHANTOMROOM/security/advisories/new>
+<https://github.com/Francy2009/PHANTOMROOM-/security/advisories/new>
 
 Include:
 
