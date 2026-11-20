@@ -35,6 +35,14 @@ impl TcpTransportProvider {
         endpoint: &MailboxEndpoint,
         request: &WireRequest,
     ) -> Result<WireResponse, NetError> {
+        // Fail closed on anything that is not explicit loopback. `connect` on a
+        // string host goes through the system resolver and speaks cleartext, so
+        // a single caller mistake would leak the user's IP and the mailbox name
+        // to the local resolver. `.onion` endpoints must go through Arti, and
+        // arbitrary hostnames are never legitimate here.
+        if !is_loopback_host(&endpoint.onion) {
+            return Err(NetError::Unreachable);
+        }
         let deadline = std::time::Duration::from_secs(crate::tor_engine::RENDEZVOUS_TIMEOUT_SECS);
         tokio::time::timeout(deadline, async {
             let mut stream = TcpStream::connect((endpoint.onion.as_str(), endpoint.port))
@@ -168,4 +176,60 @@ impl TransportProvider for RoutingTransportProvider {
 
 fn is_onion(endpoint: &MailboxEndpoint) -> bool {
     endpoint.onion.ends_with(".onion")
+}
+
+/// `true` for an explicit loopback host only.
+///
+/// Deliberately narrower than [`crate::tor_engine::is_valid_mailbox_host`]:
+/// that helper also accepts `.onion` addresses, which must never reach a plain
+/// TCP socket.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+#[cfg(test)]
+mod tests {
+    use phantom_crypto::pow::PowProof;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn non_loopback_endpoints_are_rejected_without_connecting() {
+        let transport = TcpTransportProvider::new();
+        for host in ["example.com", "mailbox.onion", "10.0.0.1", "0.0.0.0"] {
+            let endpoint = MailboxEndpoint::new(host, 7001);
+            let result = transport
+                .get(&endpoint, [0u8; 32])
+                .await
+                .expect_err("must refuse non-loopback hosts");
+            assert!(
+                matches!(result, NetError::Unreachable),
+                "host {host} returned {result:?}"
+            );
+            assert!(
+                transport
+                    .put(
+                        &endpoint,
+                        [0u8; 32],
+                        Vec::new(),
+                        PowProof {
+                            minute: 0,
+                            nonce: 0
+                        }
+                    )
+                    .await
+                    .is_err(),
+                "host {host}"
+            );
+            assert!(transport.remove(&endpoint, [0u8; 32]).await.is_err());
+        }
+    }
+
+    #[test]
+    fn loopback_hosts_are_accepted() {
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            assert!(is_loopback_host(host), "host {host}");
+        }
+    }
 }
