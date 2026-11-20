@@ -300,6 +300,12 @@ async fn send_loop<W>(
         gear: mut gear_rx,
     } = channels;
     let mut interval = tokio::time::interval(Duration::from_micros(gear.cell_interval_micros()));
+    // Default is `Burst`: after a stall (slow peer, blocked writer, busy app)
+    // the missed ticks fire back to back and the constant-bit-rate pattern
+    // collapses into a burst, which is exactly the signal the metronome exists
+    // to hide. Skip the missed ticks instead: the wire rate stays constant and
+    // no catch-up burst is produced.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut control_wire = VecDeque::new();
     let mut wire_queue = VecDeque::new();
     let mut cells = BinaryHeap::new();
