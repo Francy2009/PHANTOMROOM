@@ -43,15 +43,14 @@ jobs:
 
       - name: Publish dry-run (crates.io metadata gate)
         run: |
-          # Internal path deps now carry `version = "3.0.2"`, so manifests
-          # are publishable. Publish in topological order; dependent crates
-          # resolve their internal deps from crates.io, so the first release
-          # must be published in this order:
-          #   phantom-mem -> phantom-crypto -> phantom-wasm-cdr/phantom-mailboxd/phantom-tripwire -> phantom-net -> phantom-app
-          for p in phantom-mem phantom-crypto phantom-tripwire phantom-wasm-cdr phantom-mailboxd phantom-net phantom-app; do
-            echo "--- dry-run $p ---"
-            cargo publish -p "$p" --dry-run
-          done
+          # Internal path deps must carry the workspace version, otherwise
+          # `cargo publish` fails with "no matching package named `phantom-*`".
+          # Dependent crates can only be dry-run once their internal deps are
+          # on crates.io, so those are reported as SKIP instead of failing;
+          # any other error still breaks the build. Publish order is
+          #   phantom-mem -> phantom-crypto -> phantom-tripwire ->
+          #   phantom-wasm-cdr / phantom-mailboxd -> phantom-net -> phantom-app
+          bash .github/scripts/publish-gate.sh
 
       - name: Build CDR guest
         run: |
