@@ -169,20 +169,29 @@ repository as a substitute for OS-level hardening.
 
 ---
 
-## Portable AppImage
+## Prebuilt binary
 
-Download `PhantomRoom-3.0.3-x86_64.AppImage` from the GitHub release, then:
+Every `v*` tag publishes a Cosign-signed x86_64 Linux binary on the
+[releases page](https://github.com/Francy2009/PHANTOMROOM-/releases):
 
 ```bash
-chmod +x PhantomRoom-3.0.3-x86_64.AppImage
-./PhantomRoom-3.0.3-x86_64.AppImage --help
-./PhantomRoom-3.0.3-x86_64.AppImage
-# start the bundled blind mailbox relay
-./PhantomRoom-3.0.3-x86_64.AppImage --mailboxd
+asset=PhantomRoom-3.0.3-x86_64-linux
+curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.3/$asset"
+curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.3/$asset.sha256"
+sha256sum -c "$asset.sha256"
+
+chmod +x "$asset"
+./"$asset" --help
+./"$asset"                    # GUI
+./"$asset" --mailboxd         # blind mailbox relay only
 ```
 
-The AppImage bundles the GUI, `phantom-mailboxd`, X11/Wayland and font
-libraries. It still requires a Linux kernel with `/dev/shm` for real Tor mode.
+The binary is a plain dynamically linked executable (glibc, X11/Wayland and
+font libraries must be installed) — no AppImage wrapper, no sandbox escape
+hatch. It still requires a Linux kernel with `/dev/shm` for real Tor mode.
+Verify the signature with `cosign verify-blob --bundle "$asset.sigstore.json"
+--certificate-identity-regexp '^https://github.com/Francy2009/PHANTOMROOM-/'
+--certificate-oidc-issuer https://token.actions.githubusercontent.com "$asset"`.
 
 ## Running a real session
 
