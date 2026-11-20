@@ -102,7 +102,10 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Audit known RustSec vulnerabilities
-        run: cargo audit
+        run: |
+          # Fails on any advisory not listed in .cargo/audit.toml. Ignored
+          # entries carry a reachability rationale (see SECURITY.md).
+          cargo audit
 
       - name: Release build
         run: cargo build --release -p phantom-app
