@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -292,6 +292,13 @@ impl OnionService {
 /// Real Arti transport with an ephemeral keystore and RAM-backed state.
 pub struct ArtiTorProvider {
     client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+    /// Per-instance `/dev/shm` directory, removed on drop.
+    ///
+    /// Keeping the guard here (instead of deleting a PID-derived path at every
+    /// start) is what makes two providers in one process safe: neither can
+    /// wipe the other's state.
+    #[cfg(target_os = "linux")]
+    _ram_dir: phantom_mem::RamDir,
 }
 
 fn install_rustls_provider() {
@@ -307,20 +314,16 @@ impl ArtiTorProvider {
     #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
         install_rustls_provider();
-        // Per-process directory with 0700 permissions: concurrent instances do
-        // not share state, and other local users cannot read Arti cache files.
-        let base = PathBuf::from(format!("/dev/shm/phantomroom-arti-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let state = base.join("state");
-        let cache = base.join("cache");
-        std::fs::create_dir_all(&state).map_err(|_| NetError::TransportInit("state directory"))?;
-        std::fs::create_dir_all(&cache).map_err(|_| NetError::TransportInit("cache directory"))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for directory in [&base, &state, &cache] {
-                let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+        // A fresh, randomly named 0700 directory on tmpfs. `RamDir::create`
+        // fails closed when the path already exists, when `chmod` fails, or
+        // when `/dev/shm` is not really RAM-backed, so Arti never writes its
+        // state into a directory owned by somebody else or onto a disk.
+        let ram_dir = phantom_mem::RamDir::create(Path::new("/dev/shm"), "phantomroom-arti")
+            .map_err(|_| NetError::TransportInit("state directory"))?;
+        let state = ram_dir.join("state");
+        let cache = ram_dir.join("cache");
+        std::fs::create_dir(&state).map_err(|_| NetError::TransportInit("state directory"))?;
+        std::fs::create_dir(&cache).map_err(|_| NetError::TransportInit("cache directory"))?;
 
         let mut builder =
             arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
@@ -338,7 +341,10 @@ impl ArtiTorProvider {
         let client = arti_client::TorClient::create_bootstrapped(config)
             .await
             .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            _ram_dir: ram_dir,
+        })
     }
 
     /// Non-Linux hosts have no guaranteed RAM-backed filesystem, so the real

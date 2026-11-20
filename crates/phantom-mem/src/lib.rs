@@ -9,6 +9,7 @@
 //! * `memfd_secret` / guarded `mmap` + `mlock` allocations ([`secret_alloc`]);
 //! * the at-rest-in-RAM [`ram_vault`];
 //! * early process hardening ([`hardening`]);
+//! * private RAM-backed scratch directories ([`ram_dir`]);
 //! * Landlock + Seccomp-BPF confinement ([`kernel_cage`]).
 //!
 //! The workspace forbids `unsafe_code`; the opt-out is declared in this
@@ -18,6 +19,7 @@
 
 pub mod hardening;
 pub mod kernel_cage;
+pub mod ram_dir;
 pub mod ram_vault;
 pub mod secret_alloc;
 
@@ -25,6 +27,7 @@ pub use hardening::{
     apply_early_hardening, set_window_display_affinity, KernelError, KernelResult,
 };
 pub use kernel_cage::{engage_zero_disk_cage, engage_zero_disk_cage_with_allowlist, CageReport};
+pub use ram_dir::{RamDir, RamDirError};
 pub use ram_vault::{
     RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
 };
