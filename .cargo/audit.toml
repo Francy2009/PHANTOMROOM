@@ -5,21 +5,14 @@
 # repository, with the reason it is not reachable in PHANTOMROOM. Re-review
 # them on every dependency update: remove the ignore as soon as a fix exists.
 #
+# RUSTSEC-2024-0398 (sharks) was fixed rather than ignored: the crate is gone
+# and crates/phantom-crypto/src/shamir.rs now implements 2-of-3 sharing over
+# GF(256) with uniform coefficients.
+#
 # Run locally with: cargo audit
 
 [advisories]
 ignore = [
-    # Shamir secret sharing: biased polynomial coefficients (leading
-    # coefficient never 0). Exploitable only when the SAME secret is shared
-    # many times (500-1500) while old shares stay available.
-    #
-    # Not applicable here: `crates/phantom-crypto/src/shamir.rs` shares an
-    # XChaCha20-Poly1305 ciphertext (fresh random nonce, key derived from a
-    # fresh SPAKE2 secret) exactly once per session, publishes the three
-    # shares to the rendezvous quorum, and never re-shares a payload. The
-    # shared value is uniform ciphertext, so excluding a byte value leaks
-    # nothing. No fixed release exists (sharks is unmaintained).
-    "RUSTSEC-2024-0398",
 
     # libsqlite3-sys (bundled SQLite < 3.54.0): a crafted database file plus a
     # sibling `-wal` with a different page size can return stale page-cache

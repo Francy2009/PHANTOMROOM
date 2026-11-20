@@ -1,12 +1,27 @@
-//! Authenticated Shamir secret sharing (2-of-3).
+//! Authenticated Shamir secret sharing (2-of-3) over GF(256).
 //!
 //! The `.onion` connection descriptor is first encrypted with
 //! `XChaCha20Poly1305` under a key derived from the SPAKE2 secret, then split
 //! into three shares. Reconstruction tries all three `(2 of 3)` combinations
 //! and accepts the first share pair whose AEAD tag verifies, discarding shares
 //! corrupted by a malicious mailbox.
+//!
+//! # Why not the `sharks` crate
+//!
+//! `sharks` is unmaintained and affected by RUSTSEC-2024-0398: its random
+//! polynomial coefficients were drawn from `1..=255`, so a coefficient could
+//! never be zero. Re-sharing the same secret many times then leaks it by
+//! exclusion. This module draws **every** coefficient uniformly from
+//! `0..=255`, including the leading one, so the shares are a true uniform
+//! sample and no value can be excluded.
+//!
+//! # Share format
+//!
+//! `[x, f(x) for each secret byte]`, where `x` is the evaluation point
+//! (`1..=SHARE_COUNT`). The first byte is the x coordinate, the rest is the
+//! share value; the secret is the polynomial evaluated at zero.
 
-use sharks::{Share, Sharks};
+use rand::RngExt;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead;
@@ -25,6 +40,59 @@ pub const KDF_CONTEXT_DESCRIPTOR: &str = "phantomroom 2026 onion descriptor v1";
 
 const AAD_DESCRIPTOR: &[u8] = b"phantomroom-descriptor-v1";
 
+/// Reduction polynomial of GF(256): `x^8 + x^4 + x^3 + x + 1` (0x11B), the AES
+/// polynomial, which is irreducible.
+const GF_POLY: u8 = 0x1b;
+
+/// Multiplies two GF(256) elements (Russian peasant, constant 8 rounds).
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        let high = a & 0x80;
+        a <<= 1;
+        if high != 0 {
+            a ^= GF_POLY;
+        }
+        b >>= 1;
+    }
+    product
+}
+
+/// Multiplicative inverse in GF(256); `0` has no inverse.
+fn gf_inv(value: u8) -> Option<u8> {
+    if value == 0 {
+        return None;
+    }
+    // a^254 == a^-1 in GF(256)* (Fermat), computed by square-and-multiply.
+    let mut result = 1u8;
+    let mut base = value;
+    let mut exponent = 254u8;
+    while exponent > 0 {
+        if exponent & 1 != 0 {
+            result = gf_mul(result, base);
+        }
+        base = gf_mul(base, base);
+        exponent >>= 1;
+    }
+    Some(result)
+}
+
+/// Lagrange interpolation at `x = 0` from two points.
+fn interpolate_at_zero(x_a: u8, y_a: u8, x_b: u8, y_b: u8) -> Option<u8> {
+    if x_a == x_b {
+        return None;
+    }
+    // l_a(0) = x_b / (x_b - x_a), l_b(0) = x_a / (x_a - x_b); in GF(2^n)
+    // subtraction is XOR.
+    let denominator = gf_inv(x_a ^ x_b)?;
+    let weight_a = gf_mul(x_b, denominator);
+    let weight_b = gf_mul(x_a, denominator);
+    Some(gf_mul(y_a, weight_a) ^ gf_mul(y_b, weight_b))
+}
+
 /// Splits an encrypted descriptor into three authenticated Shamir shares.
 pub fn split(descriptor: &[u8], pake_secret: &[u8; 32]) -> Result<Vec<Vec<u8>>, ShamirError> {
     let mut key = blake3::derive_key(KDF_CONTEXT_DESCRIPTOR, pake_secret);
@@ -32,17 +100,34 @@ pub fn split(descriptor: &[u8], pake_secret: &[u8; 32]) -> Result<Vec<Vec<u8>>, 
         aead::seal(&key, descriptor, AAD_DESCRIPTOR).ok_or(ShamirError::MalformedShare)?;
     key.zeroize();
 
-    let sharks = Sharks(THRESHOLD as u8);
-    let mut shares = Vec::with_capacity(SHARE_COUNT);
-    for share in sharks.dealer(&payload).take(SHARE_COUNT) {
-        let bytes = Vec::from(&share);
-        if bytes.len() > MAX_SHARE_BYTES {
-            payload.zeroize();
-            return Err(ShamirError::ShareTooLarge);
-        }
-        shares.push(bytes);
+    if payload.len() + 1 > MAX_SHARE_BYTES {
+        payload.zeroize();
+        return Err(ShamirError::ShareTooLarge);
     }
+
+    // Degree-(THRESHOLD-1) polynomial per byte: the secret is the constant term
+    // and every other coefficient is uniform over the whole field, including
+    // zero (RUSTSEC-2024-0398).
+    let mut coefficients = vec![0u8; payload.len()];
+    let mut shares = vec![vec![0u8; payload.len() + 1]; SHARE_COUNT];
+    let mut rng = rand::rng();
+    for (index, share) in shares.iter_mut().enumerate() {
+        // x coordinates start at 1: x = 0 would reveal the secret itself.
+        share[0] = u8::try_from(index + 1).map_err(|_| ShamirError::MalformedShare)?;
+    }
+
+    for (offset, secret_byte) in payload.iter().copied().enumerate() {
+        rng.fill(&mut coefficients[..]);
+        // Leading coefficient may legitimately be zero; that is the fix.
+        let slope = coefficients[0];
+        for share in &mut shares {
+            let x = share[0];
+            share[offset + 1] = secret_byte ^ gf_mul(slope, x);
+        }
+    }
+
     payload.zeroize();
+    coefficients.zeroize();
     Ok(shares)
 }
 
@@ -56,7 +141,7 @@ pub fn recover(
 ) -> Result<Zeroizing<Vec<u8>>, ShamirError> {
     let usable: Vec<&Vec<u8>> = shares
         .iter()
-        .filter(|share| share.len() <= MAX_SHARE_BYTES)
+        .filter(|share| share.len() <= MAX_SHARE_BYTES && share.len() > 1)
         .collect();
     if usable.len() < THRESHOLD {
         return Err(ShamirError::NotEnoughShares {
@@ -66,17 +151,15 @@ pub fn recover(
     }
 
     let mut key = blake3::derive_key(KDF_CONTEXT_DESCRIPTOR, pake_secret);
-    let sharks = Sharks(THRESHOLD as u8);
 
     for first in 0..usable.len() {
         for second in (first + 1)..usable.len() {
-            let Ok(share_a) = Share::try_from(usable[first].as_slice()) else {
+            let share_a = usable[first];
+            let share_b = usable[second];
+            if share_a.len() != share_b.len() {
                 continue;
-            };
-            let Ok(share_b) = Share::try_from(usable[second].as_slice()) else {
-                continue;
-            };
-            let Ok(mut payload) = sharks.recover(&[share_a, share_b]) else {
+            }
+            let Some(mut payload) = combine(share_a, share_b) else {
                 continue;
             };
             if let Some(plaintext) = aead::open(&key, &payload, AAD_DESCRIPTOR) {
@@ -90,6 +173,20 @@ pub fn recover(
 
     key.zeroize();
     Err(ShamirError::AuthenticationFailed)
+}
+
+/// Interpolates one payload byte-by-byte from two encoded shares.
+fn combine(share_a: &[u8], share_b: &[u8]) -> Option<Vec<u8>> {
+    let (x_a, values_a) = share_a.split_first()?;
+    let (x_b, values_b) = share_b.split_first()?;
+    if x_a == x_b || values_a.len() != values_b.len() {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(values_a.len());
+    for (byte_a, byte_b) in values_a.iter().zip(values_b) {
+        payload.push(interpolate_at_zero(*x_a, *byte_a, *x_b, *byte_b)?);
+    }
+    Some(payload)
 }
 
 /// Reconstructs a UTF-8 `.onion` descriptor from any two valid shares.
@@ -131,6 +228,11 @@ mod tests {
         let shares = split(descriptor, &secret()).expect("split");
         assert_eq!(shares.len(), SHARE_COUNT);
         assert!(shares.iter().all(|share| share.len() <= MAX_SHARE_BYTES));
+        let mut xs: Vec<u8> = shares.iter().map(|share| share[0]).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        assert_eq!(xs.len(), SHARE_COUNT, "x coordinates must be distinct");
+        assert!(!xs.contains(&0), "x = 0 would reveal the secret");
 
         let mut corrupted = shares.clone();
         corrupted[1][3] ^= 0x01;
@@ -168,5 +270,65 @@ mod tests {
             recover_descriptor(&invalid, &secret()),
             Err(ShamirError::InvalidDescriptor)
         ));
+    }
+
+    /// RUSTSEC-2024-0398: coefficients must be uniform over the whole field, so
+    /// a zero slope must occur. With the biased `sharks` dealer it never could.
+    #[test]
+    fn slope_is_uniform_including_zero() {
+        let descriptor = b"x";
+        let mut zero_slopes = 0usize;
+        for _ in 0..512 {
+            let shares = split(descriptor, &secret()).expect("split");
+            // Recover the slope from two shares: slope = (y1 ^ y2) / (x1 ^ x2).
+            let x_a = shares[0][0];
+            let x_b = shares[1][0];
+            let denominator = gf_inv(x_a ^ x_b).expect("invertible");
+            let slope = gf_mul(shares[0][1] ^ shares[1][1], denominator);
+            if slope == 0 {
+                zero_slopes += 1;
+            }
+        }
+        // ~1/256 of 512 samples is 2; allow a generous band but require > 0.
+        assert!(
+            zero_slopes > 0,
+            "zero coefficients must be possible (unbiased dealer)"
+        );
+    }
+
+    #[test]
+    fn shares_are_fresh_on_every_split() {
+        let descriptor = b"same-descriptor.onion";
+        let first = split(descriptor, &secret()).expect("first");
+        let second = split(descriptor, &secret()).expect("second");
+        assert_ne!(first, second, "each split must use fresh coefficients");
+        // Both must still recover the same descriptor.
+        assert_eq!(
+            recover(&first, &secret()).expect("first").as_slice(),
+            descriptor
+        );
+        assert_eq!(
+            recover(&second, &secret()).expect("second").as_slice(),
+            descriptor
+        );
+    }
+
+    #[test]
+    fn gf_arithmetic_matches_known_values() {
+        // AES field: 0x57 * 0x83 == 0xc1 (FIPS-197 example).
+        assert_eq!(gf_mul(0x57, 0x83), 0xc1);
+        assert_eq!(gf_mul(1, 0x42), 0x42);
+        assert_eq!(gf_mul(0, 0x42), 0);
+        for value in 1..=255u8 {
+            let inverse = gf_inv(value).expect("invertible");
+            assert_eq!(gf_mul(value, inverse), 1, "value {value:#04x}");
+        }
+        assert!(gf_inv(0).is_none());
+        // Interpolating the line f(x) = s ^ 3x through x=1,2 must give f(0) = s.
+        let s = 0x5Au8;
+        let y_a = s ^ gf_mul(3, 1);
+        let y_b = s ^ gf_mul(3, 2);
+        assert_eq!(interpolate_at_zero(1, y_a, 2, y_b), Some(s));
+        assert_eq!(interpolate_at_zero(1, y_a, 1, y_b), None);
     }
 }
