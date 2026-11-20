@@ -292,6 +292,14 @@ impl OnionService {
 /// Real Arti transport with an ephemeral keystore and RAM-backed state.
 pub struct ArtiTorProvider {
     client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+    /// One `IsolationToken` per destination.
+    ///
+    /// Without it every stream of a `TorClient` may share circuits, so the
+    /// three rendezvous mailboxes and the peer tunnel would be linkable by a
+    /// colluding guard or relay set. One token per endpoint keeps them on
+    /// separate circuits while still reusing a circuit for repeated requests to
+    /// the same mailbox.
+    isolation: Mutex<HashMap<MailboxEndpoint, arti_client::IsolationToken>>,
     /// Per-instance `/dev/shm` directory, removed on drop.
     ///
     /// Keeping the guard here (instead of deleting a PID-derived path at every
@@ -343,6 +351,7 @@ impl ArtiTorProvider {
             .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
         Ok(Self {
             client,
+            isolation: Mutex::new(HashMap::new()),
             _ram_dir: ram_dir,
         })
     }
@@ -402,15 +411,34 @@ impl ArtiTorProvider {
         Ok(OnionService { running, requests })
     }
 
+    /// Returns the isolation token for `endpoint`, creating it on first use.
+    fn isolation_for(&self, endpoint: &MailboxEndpoint) -> arti_client::IsolationToken {
+        let mut map = self
+            .isolation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(endpoint.clone())
+            .or_insert_with(arti_client::IsolationToken::new)
+    }
+
+    fn stream_prefs(&self, endpoint: &MailboxEndpoint) -> arti_client::StreamPrefs {
+        let mut prefs = arti_client::StreamPrefs::new();
+        prefs.set_isolation(self.isolation_for(endpoint));
+        prefs
+    }
+
     /// Opens a stream to an onion service.
     pub async fn connect_stream(
         &self,
         onion: &str,
         port: u16,
     ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
+        let endpoint = MailboxEndpoint::new(onion, port);
+        let prefs = self.stream_prefs(&endpoint);
         tokio::time::timeout(
             Duration::from_secs(RENDEZVOUS_TIMEOUT_SECS),
-            self.client.connect((onion, port)),
+            self.client
+                .connect_with_prefs((endpoint.onion.as_str(), endpoint.port), &prefs),
         )
         .await
         .map_err(|_| NetError::Timeout)?
@@ -450,10 +478,11 @@ impl ArtiTorProvider {
         endpoint: &MailboxEndpoint,
         request: &WireRequest,
     ) -> Result<WireResponse, NetError> {
+        let prefs = self.stream_prefs(endpoint);
         tokio::time::timeout(Duration::from_secs(RENDEZVOUS_TIMEOUT_SECS), async {
             let mut stream = self
                 .client
-                .connect((endpoint.onion.as_str(), endpoint.port))
+                .connect_with_prefs((endpoint.onion.as_str(), endpoint.port), &prefs)
                 .await
                 .map_err(|_| NetError::Unreachable)?;
             stream
