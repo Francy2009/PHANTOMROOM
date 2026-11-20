@@ -47,6 +47,13 @@ impl DecoyTasks {
     }
 }
 
+impl Drop for DecoyTasks {
+    fn drop(&mut self) {
+        // Dropping the handle must not leave the decoy peer running.
+        self.abort();
+    }
+}
+
 /// Plausible-deniability decoy peer.
 pub struct DecoyPeerActor;
 

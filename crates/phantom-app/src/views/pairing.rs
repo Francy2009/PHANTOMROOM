@@ -99,7 +99,13 @@ fn host_body(state: &AppState) -> Element<'_, Message> {
         Message::GenerateDecoyCode,
     ));
     if let Some(code) = state.decoy_code() {
-        body = body.push(hint(format!("Decoy (plausible deniability): {code}")));
+        body = body.push(hint(format!(
+            "Decoy (plausible deniability): {code} — opens a real room with a local peer, nothing leaves this machine"
+        )));
+        body = body.push(primary_button(
+            "Open decoy room",
+            Message::StartDecoySession,
+        ));
     }
     body.into()
 }

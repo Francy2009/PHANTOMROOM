@@ -188,6 +188,13 @@ impl TunnelTasks {
     }
 }
 
+impl Drop for TunnelTasks {
+    fn drop(&mut self) {
+        // Dropping the handle must not leave the metronome running.
+        self.abort();
+    }
+}
+
 /// Isochronous tunnel factory.
 pub struct IsochronousTunnel;
 

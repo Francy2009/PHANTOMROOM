@@ -47,6 +47,8 @@ pub enum Message {
     GenerateCode,
     /// Generate a decoy code.
     GenerateDecoyCode,
+    /// Open a full decoy room with the decoy code (plausible deniability).
+    StartDecoySession,
     /// Room code input changed.
     CodeInputChanged(String),
     /// Parse the room code input.
@@ -247,6 +249,10 @@ impl PhantomApp {
             }
             Message::GenerateDecoyCode => {
                 self.state.generate_decoy_code();
+                Task::none()
+            }
+            Message::StartDecoySession => {
+                self.start_decoy_session();
                 Task::none()
             }
             Message::CodeInputChanged(value) => {
@@ -517,6 +523,29 @@ impl PhantomApp {
         self.session_rx = Some(event_rx);
         self.state.set_session_active(true);
         self.state.set_session_status("listening...");
+    }
+
+    /// Opens a decoy room: a real session whose peer is local.
+    ///
+    /// The decoy code is the room code, so the UI, the SAS and the transcript
+    /// look exactly like a real room while nothing leaves the machine.
+    fn start_decoy_session(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        if self.state.decoy_code().is_none() {
+            self.state.generate_decoy_code();
+        }
+        let Some(code) = self.state.decoy_code().copied() else {
+            return;
+        };
+        let gear = self.state.gear();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        self.session = Some(SessionHandle::decoy(code, gear, event_tx));
+        self.session_rx = Some(event_rx);
+        self.state.set_session_active(true);
+        self.state
+            .set_session_status("decoy room open (local peer)");
     }
 
     fn start_joiner(&mut self) {

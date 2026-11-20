@@ -23,9 +23,10 @@ use phantom_crypto::pq_ratchet::{
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
 use phantom_net::{
-    is_valid_mailbox_host, ArtiTorProvider, FileTransfer, IsochronousTunnel, MailboxEndpoint,
-    MetronomeGear, NetError, QuorumConfig, QuorumRendezvous, RoutingTransportProvider,
-    TransportProvider, TunnelConfig, TunnelReceiver, TunnelRole, TunnelSender, MAX_FILE_BYTES,
+    is_valid_mailbox_host, ArtiTorProvider, DecoyPeerActor, FileTransfer, IsochronousTunnel,
+    MailboxEndpoint, MetronomeGear, NetError, QuorumConfig, QuorumRendezvous,
+    RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver, TunnelRole,
+    TunnelSender, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -344,6 +345,33 @@ impl SessionHandle {
         }
     }
 
+    /// Opens a plausible-deniability decoy room with the given code.
+    ///
+    /// The session is a real one: the same handshake, the same SAS gate, the
+    /// same isochronous tunnel and the same chat/file flow. Only the peer is
+    /// local (`DecoyPeerActor`), so no packet leaves the machine. This is what
+    /// makes the decoy code meaningful under coercion: the screen shows a
+    /// working room, not an idle one.
+    #[must_use]
+    pub fn decoy(
+        code: RoomCode,
+        gear: MetronomeGear,
+        event_tx: mpsc::Sender<SessionEvent>,
+    ) -> Self {
+        let (command_tx, command_rx) = mpsc::channel(64);
+        let handle = tokio::spawn(async move {
+            if let Err(error) = decoy_task(code, gear, event_tx.clone(), command_rx).await {
+                let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
+            }
+        });
+        Self {
+            command_tx,
+            tasks: Arc::new(SessionTasks {
+                handles: vec![handle],
+            }),
+        }
+    }
+
     /// Joins a Tor host through the quorum and the tunnel onion service.
     #[must_use]
     pub fn tor_join(
@@ -514,6 +542,41 @@ async fn tor_join_task(
         &mut command_rx,
     )
     .await
+}
+
+/// Runs a full session against a local decoy peer over an in-memory duplex.
+async fn decoy_task(
+    code: RoomCode,
+    gear: MetronomeGear,
+    event_tx: mpsc::Sender<SessionEvent>,
+    mut command_rx: mpsc::Receiver<SessionCommand>,
+) -> Result<(), SessionError> {
+    let (local, mut peer) = tokio::io::duplex(256 * 1024);
+
+    // The decoy peer answers the same handshake the real peer would, then keeps
+    // the tunnel alive with plausible traffic. Its tasks stop when the handle is
+    // dropped (see `DecoyTasks::drop`).
+    let peer_task = tokio::spawn(async move {
+        let secrets = handshake_responder(&mut peer, &code).await.ok()?;
+        let root_key = *secrets.root_key;
+        // Keep the handle alive for the whole session: aborting the task drops
+        // it, and `DecoyTasks::drop` stops the decoy tunnel and actor.
+        let _decoy = DecoyPeerActor::spawn(peer, root_key, gear);
+        std::future::pending::<()>().await;
+        Some(())
+    });
+
+    let result = run_session(
+        local,
+        code,
+        gear,
+        TunnelRole::Initiator,
+        &event_tx,
+        &mut command_rx,
+    )
+    .await;
+    peer_task.abort();
+    result
 }
 
 fn onion_nickname() -> String {
@@ -976,6 +1039,54 @@ mod tests {
     fn chat_sanitizer_preserves_plain_text_and_newlines() {
         let input = "line one\nline two\ttabbed\r\n";
         assert_eq!(sanitize_chat_text(input.as_bytes()), input);
+    }
+
+    /// The decoy room must be a real session: same handshake, same SAS gate,
+    /// same chat path. Otherwise the deniability claim is empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decoy_room_runs_a_real_session() {
+        let code = RoomCode::generate();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let handle = SessionHandle::decoy(code, MetronomeGear::Burst, event_tx);
+
+        let sas = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match event_rx.recv().await {
+                    Some(SessionEvent::Sas(sas)) => return sas,
+                    Some(SessionEvent::Closed(reason)) => panic!("decoy closed: {reason}"),
+                    Some(_) => continue,
+                    None => panic!("decoy channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("decoy handshake must complete");
+
+        // The peer SAS is withheld until both sides confirm.
+        handle.confirm_sas().expect("confirm");
+
+        let mut saw_chat = false;
+        let mut saw_peer_sas = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    SessionEvent::Sas(other) => assert!(sas.ct_eq(&other)),
+                    SessionEvent::PeerSasConfirmed => saw_peer_sas = true,
+                    SessionEvent::Chat(_) => {
+                        saw_chat = true;
+                        break;
+                    }
+                    SessionEvent::Closed(reason) => panic!("decoy closed: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("decoy chat must arrive after the SAS gate opens");
+
+        assert!(saw_peer_sas, "decoy peer must confirm the SAS");
+        assert!(saw_chat, "decoy peer must send plausible chat");
+        handle.abort();
     }
 
     #[test]
