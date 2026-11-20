@@ -443,7 +443,15 @@ async fn recv_loop<R>(
         if let Some(observer) = &observer {
             let _ = observer.send((Instant::now(), wire.len()));
         }
-        match ratchet.lock().await.decrypt(&wire) {
+        // The ratchet lock is released before any channel send below: holding a
+        // MutexGuard across `.await` lets a full `inbound`/`control` queue block
+        // the sender task, which then never drains the queues nor transmits the
+        // urgent PANIC_WIPE lane.
+        let outcome = {
+            let mut ratchet = ratchet.lock().await;
+            ratchet.decrypt(&wire)
+        };
+        match outcome {
             Ok(outcome) => {
                 consecutive_invalid = 0;
                 for response in outcome.outgoing {
@@ -561,6 +569,72 @@ mod tests {
         .await;
         assert!(delivered.is_ok(), "panic cell was not delivered");
 
+        tasks.abort();
+    }
+
+    /// A full inbound queue must never freeze the sender: otherwise the urgent
+    /// `PANIC_WIPE` lane never reaches the peer, which keeps its copy.
+    #[tokio::test]
+    async fn panic_is_delivered_while_inbound_queue_is_saturated() {
+        let root = [0x2Bu8; 32];
+        let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+        let (connection, tasks) =
+            IsochronousTunnel::spawn(client, root, TunnelRole::Responder, TunnelConfig::default());
+        // The application never reads: `inbound` saturates after 256 cells.
+        let (sender, receiver) = connection.split();
+        std::mem::forget(receiver);
+
+        let (server_read, server_write) = tokio::io::split(server);
+        // One ratchet for both directions: the peer encrypts the flood and
+        // decrypts our frames, so a re-key triggered mid-flood stays in sync.
+        // The write half is returned to stay alive: dropping it closes the
+        // duplex and would make our writes fail for the wrong reason.
+        let peer = tokio::spawn(async move {
+            let mut server_write = server_write;
+            let mut peer = PqDoubleRatchet::new_initiator(root);
+            for index in 0..300u32 {
+                let cell =
+                    RatchetCell::new(CELL_CHAT_MSG, 0, index.to_le_bytes().to_vec()).expect("cell");
+                for wire in peer.encrypt(&cell).expect("encrypt") {
+                    if server_write.write_all(&wire).await.is_err() {
+                        return (server_write, peer);
+                    }
+                }
+            }
+            (server_write, peer)
+        });
+
+        let (mut server_write, mut peer) = peer.await.expect("flood");
+        // Give the receiver time to fill `inbound` and block on it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        sender
+            .send_urgent(RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("cell"))
+            .await
+            .expect("send panic");
+
+        let mut server_read = server_read;
+        let mut buffer = [0u8; CELL_WIRE_LEN];
+        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                server_read
+                    .read_exact(&mut buffer)
+                    .await
+                    .expect("read frame");
+                let Ok(outcome) = peer.decrypt(&buffer) else {
+                    continue;
+                };
+                if outcome.cell.cell_type == CELL_PANIC_WIPE {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(
+            delivered.is_ok(),
+            "panic must bypass a saturated inbound queue"
+        );
+
+        let _ = server_write.write_all(&[]).await;
         tasks.abort();
     }
 }
