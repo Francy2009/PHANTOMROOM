@@ -2,6 +2,13 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.0.3] — 2026-11-20
+
+Classic UI refresh (no protocol or CLI changes; rooms and join bundles keep working):
+- numbered sections, one primary action per screen, status lines and help texts;
+- internal DRY refactor of the view layer (`primary_button`/`fixed_button`/
+  `push_indexed_rows`/`button_row` helpers) with zero behaviour change.
+
 ## [3.0.2] — 2026-11-15
 
 Hardening release: 16 fixes across the kernel cage, Tor rendezvous, tunnel and

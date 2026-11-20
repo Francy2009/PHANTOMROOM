@@ -1,8 +1,9 @@
 //! Boot view: transport bootstrap and active isolation indicators.
 
-use iced::widget::{button, column, text};
-use iced::{Element, Length};
+use iced::widget::{column, text};
+use iced::Element;
 
+use super::{card, footer, hint, page, primary_button, status_line, APP_VERSION};
 use crate::app::Message;
 use crate::app_state::AppState;
 
@@ -17,43 +18,57 @@ pub const ISOLATION_INDICATORS: &[&str] = &[
 /// Renders the boot screen.
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let report = state.boot_report();
-    let mut layers = column![text("Isolation layers:").size(18)].spacing(4);
+
+    let mut layers = column![text("Active isolation layers").size(15)].spacing(4);
     for indicator in ISOLATION_INDICATORS {
-        layers = layers.push(text(format!("• {indicator}")));
+        layers = layers.push(text(format!("  ✓ {indicator}")).size(14));
     }
 
-    column![
-        text("PHANTOMROOM").size(42),
-        text("Ephemeral bunker · zero-disk · zero-GPU").size(16),
-        text(format!(
-            "Memory isolation: {}",
-            state.memory_tier().as_str()
-        )),
-        text(format!(
-            "Tor bootstrap: {}",
-            if report.tor_ready { "ready" } else { "pending" }
-        )),
-        text(format!(
-            "Kernel cage: {}",
-            if report.cage_ready {
-                "engaged"
-            } else {
-                "pending"
-            }
-        )),
-        text(format!(
-            "Capture exclusion: {}",
-            if report.anti_screenshot {
-                "active"
-            } else {
-                "n/a"
-            }
-        )),
+    let status = card(
+        "System status",
+        column![
+            status_line("Memory", true, state.memory_tier().as_str(),),
+            status_line(
+                "Tor bootstrap",
+                report.tor_ready,
+                if report.tor_ready {
+                    "ready"
+                } else {
+                    "starting in background — local TCP works meanwhile"
+                },
+            ),
+            status_line(
+                "Kernel cage",
+                report.cage_ready,
+                if report.cage_ready {
+                    "Landlock + Seccomp engaged"
+                } else {
+                    "pending"
+                },
+            ),
+            status_line(
+                "Capture exclusion",
+                report.anti_screenshot,
+                if report.anti_screenshot {
+                    "active (Windows)"
+                } else {
+                    "n/a on this platform"
+                },
+            ),
+        ]
+        .spacing(6),
+    );
+
+    let body = column![
+        text(format!("PHANTOMROOM v{APP_VERSION}")).size(40),
+        text("Ephemeral bunker · zero-disk · zero-GPU · zero-JIT").size(16),
+        hint("No history, no logs, no disk writes. Everything lives in RAM and is wiped on exit or panic."),
         layers,
-        button("Enter Bunker").on_press(Message::EnterPairing),
+        status,
+        primary_button("Enter Bunker  →", Message::EnterPairing),
+        footer(),
     ]
-    .spacing(12)
-    .padding(24)
-    .width(Length::Fill)
-    .into()
+    .spacing(14);
+
+    page(body.into())
 }
