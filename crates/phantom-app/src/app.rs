@@ -1,19 +1,18 @@
 //! `iced` application glue.
 
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme};
 use phantom_mem::{engage_zero_disk_cage, SecretVec};
-use phantom_net::{is_valid_mailbox_host, ArtiTorProvider, MailboxEndpoint, MetronomeGear};
+use phantom_net::{is_valid_mailbox_host, MailboxEndpoint, MetronomeGear};
 use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
 use zeroize::Zeroize;
 
-use crate::app_state::{AppEvent, AppState, BootReport, ChatParty, PairingRole, Screen};
+use crate::app_state::{AppEvent, AppState, BootReport, ChatParty, Screen};
 use crate::session::{SessionEvent, SessionHandle, TorJoinInfo};
 use crate::views;
 
@@ -39,29 +38,27 @@ pub struct LoadedFile {
 pub enum Message {
     /// Bootstrap finished.
     BootCompleted(BootReport),
-    /// Enter the pairing screen.
-    EnterPairing,
-    /// Switch pairing role.
-    SetRole(PairingRole),
-    /// Generate a room code.
-    GenerateCode,
-    /// Generate a decoy code.
-    GenerateDecoyCode,
-    /// Open a full decoy room with the decoy code (plausible deniability).
+    /// Leave the boot screen.
+    Start,
+    /// Go back to the home screen (aborts any session).
+    Back,
+    /// Create a room (host).
+    CreateRoom,
+    /// Open the join screen.
+    JoinRoom,
+    /// Join field changed (room code or PHANTOM1 bundle).
+    JoinInputChanged(String),
+    /// Submit the join field.
+    SubmitJoin,
+    /// Toggle Tor for the next room.
+    ToggleTor(bool),
+    /// Toggle the advanced options.
+    ToggleAdvanced(bool),
+    /// Open a decoy room (plausible deniability).
     StartDecoySession,
-    /// Room code input changed.
-    CodeInputChanged(String),
-    /// Parse the room code input.
-    ParseCode,
-    /// Scrambled keypad pressed.
-    KeypadPressed(u16),
-    /// Scrambled word picker pressed.
-    WordPressed(usize),
-    /// Continue to the SAS gate.
-    ContinueToSas,
     /// Confirm the SAS locally.
     ConfirmSas,
-    /// Simulate the peer SAS confirmation (local demo only).
+    /// Simulate the peer SAS confirmation (debug builds only).
     PeerConfirmSas,
     /// Chat input changed.
     ChatInputChanged(String),
@@ -69,7 +66,7 @@ pub enum Message {
     SendChat,
     /// Change the metronome gear.
     SetGear(MetronomeGear),
-    /// Togle the USB tripwire.
+    /// Toggle the USB tripwire.
     TripwireToggled(bool),
     /// Open a focus-locked preview.
     OpenPreview(u64),
@@ -88,23 +85,13 @@ pub enum Message {
     /// The blocking file load finished.
     FileLoaded(Result<Arc<LoadedFile>, String>),
     /// Windows capture exclusion result.
-    AntiScrenshotApplied(bool),
-    /// Local listen address changed.
+    AntiScreenshotApplied(bool),
+    /// Local listen address changed (advanced).
     ListenAddrChanged(String),
-    /// Local connect address changed.
+    /// Local connect address changed (advanced).
     ConnectAddrChanged(String),
-    /// Start a local TCP host.
-    StartLocalHost,
-    /// Connect to a local TCP host.
-    StartLocalJoiner,
-    /// Tor mailbox endpoints changed.
+    /// Tor mailbox endpoints changed (advanced).
     MailboxesInputChanged(String),
-    /// Tor join string changed.
-    TorJoinInputChanged(String),
-    /// Start a Tor host.
-    StartTorHost,
-    /// Join a Tor host.
-    StartTorJoin,
 }
 
 /// CLI startup mode.
@@ -186,14 +173,14 @@ impl PhantomApp {
             state.set_connect_addr(connect.clone());
         }
         if let Some(code) = &options.code {
-            state.set_code_input(code.clone());
-            state.parse_code();
+            state.set_join_input(code.clone());
+            let _ = state.submit_join();
         }
         if !options.mailboxes.is_empty() {
             state.set_mailboxes_input(options.mailboxes.join(","));
         }
         if let Some(join) = &options.join {
-            state.set_tor_join_input(join.clone());
+            state.set_join_input(join.clone());
         }
         if options.mode == Some(CliMode::Host) && state.room_code().is_none() {
             state.generate_code();
@@ -235,52 +222,42 @@ impl PhantomApp {
                 }
                 Task::none()
             }
-            Message::EnterPairing => {
-                self.state.set_screen(Screen::ScrambledPairing);
+            Message::Start => {
+                self.state.set_screen(Screen::Home);
                 Task::none()
             }
-            Message::SetRole(role) => {
-                self.state.set_pairing_role(role);
+            Message::Back => {
+                self.reset_room();
+                self.state.set_screen(Screen::Home);
                 Task::none()
             }
-            Message::GenerateCode => {
-                self.state.generate_code();
+            Message::CreateRoom => {
+                self.create_room();
                 Task::none()
             }
-            Message::GenerateDecoyCode => {
-                self.state.generate_decoy_code();
+            Message::JoinRoom => {
+                self.state.set_joining(true);
+                self.state.set_screen(Screen::Room);
+                Task::none()
+            }
+            Message::JoinInputChanged(value) => {
+                self.state.set_join_input(value);
+                Task::none()
+            }
+            Message::SubmitJoin => {
+                self.join_room();
+                Task::none()
+            }
+            Message::ToggleTor(use_tor) => {
+                self.state.set_use_tor(use_tor);
+                Task::none()
+            }
+            Message::ToggleAdvanced(open) => {
+                self.state.set_advanced(open);
                 Task::none()
             }
             Message::StartDecoySession => {
                 self.start_decoy_session();
-                Task::none()
-            }
-            Message::CodeInputChanged(value) => {
-                self.state.set_code_input(value);
-                Task::none()
-            }
-            Message::ParseCode => {
-                self.state.parse_code();
-                if self.session.is_none() && self.state.room_code().is_some() {
-                    self.state.begin_sas_gate();
-                }
-                Task::none()
-            }
-            Message::KeypadPressed(digit) => {
-                self.state.update(AppEvent::KeypadPressed(digit));
-                Task::none()
-            }
-            Message::WordPressed(position) => {
-                self.state.update(AppEvent::WordPressed(position));
-                Task::none()
-            }
-            Message::ContinueToSas => {
-                if self.session.is_none() {
-                    self.state.begin_sas_gate();
-                } else {
-                    self.state
-                        .set_session_status("waiting for the peer handshake");
-                }
                 Task::none()
             }
             Message::ConfirmSas => {
@@ -385,7 +362,7 @@ impl PhantomApp {
                 }
                 Task::none()
             }
-            Message::AntiScrenshotApplied(applied) => {
+            Message::AntiScreenshotApplied(applied) => {
                 let mut report = self.state.boot_report();
                 report.anti_screenshot = applied;
                 self.state.set_boot_report(report);
@@ -399,28 +376,8 @@ impl PhantomApp {
                 self.state.set_connect_addr(value);
                 Task::none()
             }
-            Message::StartLocalHost => {
-                self.start_host();
-                Task::none()
-            }
-            Message::StartLocalJoiner => {
-                self.start_joiner();
-                Task::none()
-            }
             Message::MailboxesInputChanged(value) => {
                 self.state.set_mailboxes_input(value);
-                Task::none()
-            }
-            Message::TorJoinInputChanged(value) => {
-                self.state.set_tor_join_input(value);
-                Task::none()
-            }
-            Message::StartTorHost => {
-                self.start_tor_host();
-                Task::none()
-            }
-            Message::StartTorJoin => {
-                self.start_tor_join();
                 Task::none()
             }
         }
@@ -430,9 +387,9 @@ impl PhantomApp {
     pub fn view(&self) -> Element<'_, Message> {
         let content = match self.state.screen() {
             Screen::Boot => views::boot::view(&self.state),
-            Screen::ScrambledPairing => views::pairing::view(&self.state),
-            Screen::SasVerify => views::sas::view(&self.state),
-            Screen::BunkerWorkspace => views::workspace::view(&self.state),
+            Screen::Home | Screen::Room => views::pairing::view(&self.state),
+            Screen::Verify => views::sas::view(&self.state),
+            Screen::Chat => views::workspace::view(&self.state),
         };
         container(content)
             .width(Length::Fill)
@@ -458,7 +415,7 @@ impl PhantomApp {
         match event {
             iced::window::Event::Opened { .. } => {
                 iced::window::run(id, |window| apply_anti_screenshot(window))
-                    .map(Message::AntiScrenshotApplied)
+                    .map(Message::AntiScreenshotApplied)
             }
             iced::window::Event::Unfocused => {
                 self.state.update(AppEvent::WindowUnfocused);
@@ -480,10 +437,24 @@ impl PhantomApp {
             return;
         };
         match mode {
-            CliMode::Host => self.start_host(),
-            CliMode::Joiner => self.start_joiner(),
-            CliMode::TorHost => self.start_tor_host(),
-            CliMode::TorJoiner => self.start_tor_join(),
+            CliMode::Host => {
+                self.state.set_screen(Screen::Home);
+                self.create_room();
+            }
+            CliMode::Joiner => {
+                self.state.set_screen(Screen::Home);
+                self.join_room();
+            }
+            CliMode::TorHost => {
+                self.state.set_use_tor(true);
+                self.state.set_screen(Screen::Home);
+                self.create_room();
+            }
+            CliMode::TorJoiner => {
+                self.state.set_use_tor(true);
+                self.state.set_screen(Screen::Home);
+                self.join_room();
+            }
         }
     }
 
@@ -501,7 +472,20 @@ impl PhantomApp {
         }
     }
 
-    fn start_host(&mut self) {
+    /// Aborts the session and wipes the room-scoped state.
+    fn reset_room(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.abort();
+        }
+        self.session_rx = None;
+        self.state.reset_room();
+    }
+
+    /// Creates a room and starts the host session immediately.
+    ///
+    /// There is no separate "start" button: entering the room screen *is* the
+    /// start, so the code on screen always corresponds to a live session.
+    fn create_room(&mut self) {
         if self.session.is_some() {
             return;
         }
@@ -510,19 +494,71 @@ impl PhantomApp {
                 .set_session_status("kernel cage not fully enforced: refusing to start a session");
             return;
         }
-        if self.state.room_code().is_none() {
-            self.state.generate_code();
-        }
+        self.state.set_joining(false);
+        self.state.generate_code();
         let Some(code) = self.state.room_code().copied() else {
             return;
         };
-        let address = self.state.listen_addr().to_owned();
         let gear = self.state.gear();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
-        self.session = Some(SessionHandle::host(address, code, gear, event_tx));
+        if self.state.use_tor() {
+            let Some(mailboxes) = parse_mailboxes(self.state.mailboxes_input()) else {
+                self.state
+                    .set_session_status("need exactly three mailbox endpoints");
+                return;
+            };
+            self.session = Some(SessionHandle::tor_host(mailboxes, gear, event_tx));
+            self.state.set_session_status("starting Tor…");
+        } else {
+            let address = self.state.listen_addr().to_owned();
+            self.state
+                .set_session_status(format!("waiting on {address}"));
+            self.session = Some(SessionHandle::host(address, code, gear, event_tx));
+        }
         self.session_rx = Some(event_rx);
         self.state.set_session_active(true);
-        self.state.set_session_status("listening...");
+        self.state.set_screen(Screen::Room);
+    }
+
+    /// Joins a room from the single join field.
+    fn join_room(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        if !self.sessions_allowed() {
+            self.state
+                .set_session_status("kernel cage not fully enforced: refusing to start a session");
+            return;
+        }
+        let Some(mailboxes) = self.state.submit_join() else {
+            return;
+        };
+        let Some(code) = self.state.room_code().copied() else {
+            return;
+        };
+        let gear = self.state.gear();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        match mailboxes {
+            Some(mailboxes) => {
+                self.state.set_use_tor(true);
+                self.session = Some(SessionHandle::tor_join(
+                    TorJoinInfo::new(code, mailboxes),
+                    gear,
+                    event_tx,
+                ));
+                self.state.set_session_status("joining through Tor…");
+            }
+            None => {
+                let address = self.state.connect_addr().to_owned();
+                self.state
+                    .set_session_status(format!("connecting to {address}"));
+                self.session = Some(SessionHandle::join(address, code, gear, event_tx));
+            }
+        }
+        self.session_rx = Some(event_rx);
+        self.state.set_session_active(true);
+        self.state.set_joining(true);
+        self.state.set_screen(Screen::Room);
     }
 
     /// Opens a decoy room: a real session whose peer is local.
@@ -543,78 +579,12 @@ impl PhantomApp {
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
         self.session = Some(SessionHandle::decoy(code, gear, event_tx));
         self.session_rx = Some(event_rx);
+        self.state.set_room_code(code);
         self.state.set_session_active(true);
+        self.state.set_joining(false);
         self.state
-            .set_session_status("decoy room open (local peer)");
-    }
-
-    fn start_joiner(&mut self) {
-        if self.session.is_some() {
-            return;
-        }
-        if !self.sessions_allowed() {
-            self.state
-                .set_session_status("kernel cage not fully enforced: refusing to start a session");
-            return;
-        }
-        if self.state.room_code().is_none() {
-            self.state.parse_code();
-        }
-        let Some(code) = self.state.room_code().copied() else {
-            self.state.set_session_status("invalid room code");
-            return;
-        };
-        let address = self.state.connect_addr().to_owned();
-        let gear = self.state.gear();
-        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
-        self.session = Some(SessionHandle::join(address, code, gear, event_tx));
-        self.session_rx = Some(event_rx);
-        self.state.set_session_active(true);
-        self.state.set_session_status("connecting...");
-    }
-
-    fn start_tor_host(&mut self) {
-        if self.session.is_some() {
-            return;
-        }
-        if !self.sessions_allowed() {
-            self.state
-                .set_session_status("kernel cage not fully enforced: refusing to start a session");
-            return;
-        }
-        let Some(mailboxes) = parse_mailboxes(self.state.mailboxes_input()) else {
-            self.state
-                .set_session_status("need exactly three mailbox endpoints");
-            return;
-        };
-        let gear = self.state.gear();
-        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
-        self.session = Some(SessionHandle::tor_host(mailboxes, gear, event_tx));
-        self.session_rx = Some(event_rx);
-        self.state.set_session_active(true);
-        self.state.set_session_status("Tor host starting...");
-    }
-
-    fn start_tor_join(&mut self) {
-        if self.session.is_some() {
-            return;
-        }
-        if !self.sessions_allowed() {
-            self.state
-                .set_session_status("kernel cage not fully enforced: refusing to start a session");
-            return;
-        }
-        let Ok(join) = TorJoinInfo::from_str(self.state.tor_join_input()) else {
-            self.state.set_session_status("invalid Tor join string");
-            return;
-        };
-        self.state.set_room_code(join.code);
-        let gear = self.state.gear();
-        let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
-        self.session = Some(SessionHandle::tor_join(join, gear, event_tx));
-        self.session_rx = Some(event_rx);
-        self.state.set_session_active(true);
-        self.state.set_session_status("Tor joiner starting...");
+            .set_session_status("decoy room (local peer, nothing leaves this machine)");
+        self.state.set_screen(Screen::Room);
     }
 
     fn drain_session(&mut self) {
@@ -706,11 +676,13 @@ impl PhantomApp {
                 self.state.add_chat(ChatParty::System, text);
             }
             SessionEvent::Closed(reason) => {
+                // Back to Home with the reason visible: the user can retry
+                // instead of being stuck on a dead room screen.
                 self.state.set_session_active(false);
                 self.session = None;
-                self.state.set_session_status(format!("closed: {reason}"));
                 self.state
-                    .add_chat(ChatParty::System, format!("session closed: {reason}"));
+                    .set_session_status(format!("session closed: {reason}"));
+                self.state.set_screen(Screen::Home);
             }
         }
     }
@@ -816,9 +788,11 @@ fn parse_mailboxes(input: &str) -> Option<[MailboxEndpoint; 3]> {
 }
 
 async fn bootstrap() -> BootReport {
-    let tor_ready = ArtiTorProvider::new().await.is_ok();
+    // No eager Tor bootstrap: it costs seconds and network traffic before the
+    // user even asked for a Tor room, and it would create (then discard) a
+    // whole Arti client. The transport is started only when a Tor room opens.
     BootReport {
-        tor_ready,
+        tor_ready: false,
         cage_ready: false,
         anti_screenshot: false,
     }

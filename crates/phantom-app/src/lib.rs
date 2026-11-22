@@ -11,8 +11,8 @@ pub mod views;
 
 pub use app::{Message, PhantomApp};
 pub use app_state::{
-    AppEvent, AppState, BootReport, ChatLine, ChatParty, FileEntry, KeypadError, PairingRole,
-    PreviewBuffer, ScrambledKeypad, ScrambledWordPicker, Screen, MAX_CHAT_LINES,
+    AppEvent, AppState, BootReport, ChatLine, ChatParty, FileEntry, PreviewBuffer, Screen,
+    MAX_CHAT_LINES,
 };
 pub use session::{
     SessionCommand, SessionError, SessionEvent, SessionHandle, TorJoinError, TorJoinInfo,

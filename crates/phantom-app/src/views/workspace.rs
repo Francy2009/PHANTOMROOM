@@ -1,14 +1,15 @@
-//! Bunker workspace: chat, CBR indicator, USB tripwire toggle and preview.
+//! Chat workspace: transcript, one message box, files and the panic button.
 //!
-//! Classic layout: status bar on top, then Chat, Files and Preview cards.
-//! Everything is ephemeral — closing the window wipes the preview.
+//! Only four things are visible: the conversation, the message box, the file
+//! list and "Panic wipe". Traffic gear and the USB tripwire live under
+//! "Options" so the screen stays readable.
 
 use iced::widget::{button, checkbox, column, row, rule, scrollable, text, text_input};
 use iced::{Element, Length};
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
 
-use super::{card, fixed_button, footer, hint, primary_button};
+use super::{card, fixed_button, footer, hint, primary_button, secondary_button};
 use crate::app::Message;
 use crate::app_state::AppState;
 
@@ -18,37 +19,9 @@ pub const MAX_CHAT_LINES: usize = 512;
 /// Maximum size of a decrypted preview buffer kept in RAM (16 MiB).
 pub const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 
-/// Renders the bunker workspace.
+/// Renders the chat workspace.
 pub fn view(state: &AppState) -> Element<'_, Message> {
-    let gear = state.gear();
-    let status = card(
-        "Session",
-        column![
-            row![
-                text(format!("Memory: {}", state.memory_tier().as_str())).size(13),
-                text(format!("Traffic: {}", gear_label(gear))).size(13),
-            ]
-            .spacing(16),
-            text(format!("Status: {}", state.session_status())).size(13),
-            gear_row(gear),
-            row![
-                checkbox(state.tripwire_armed())
-                    .label("USB tripwire (wipes on device change)")
-                    .on_toggle(Message::TripwireToggled),
-                button(text("⚠ PANIC WIPE").size(14))
-                    .on_press(Message::Panic)
-                    .width(Length::Fixed(170.0)),
-            ]
-            .spacing(12)
-            .align_y(iced::Alignment::Center),
-            hint("Stealth = slowest/quietest. Panic wipes RAM now and tells the peer."),
-        ]
-        .spacing(8),
-    );
-
-    // Render the author label and the zeroizing chat text separately so the
-    // secret is never copied into a plain, non-zeroized String.
-    let chat_lines = state.chat().iter().map(|line| {
+    let lines = state.chat().iter().map(|line| {
         row![
             text(format!("{}:", line.from.label())).size(13),
             text(line.text()).size(14),
@@ -56,17 +29,18 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(6)
         .into()
     });
+
     let chat = card(
-        "Chat (ephemeral)",
+        "Conversation",
         column![
             scrollable(
-                iced::widget::Column::with_children(chat_lines)
+                iced::widget::Column::with_children(lines)
                     .spacing(4)
                     .width(Length::Fill),
             )
-            .height(Length::Fixed(220.0)),
+            .height(Length::Fixed(260.0)),
             row![
-                text_input("Write an ephemeral message…", state.chat_input())
+                text_input("Message…", state.chat_input())
                     .on_input(Message::ChatInputChanged)
                     .on_submit(Message::SendChat)
                     .width(Length::Fill),
@@ -78,7 +52,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     );
 
     let mut files_body = column![hint(
-        "Drag & drop a file into the window — it is sanitised (CDR) before sending."
+        "Drop a file on the window: it is sanitised before it is sent."
     )]
     .spacing(6);
     if state.files().is_empty() {
@@ -87,33 +61,24 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     for file in state.files() {
         files_body = files_body.push(
             row![
-                text(format!(
-                    "{} · {} · {}×{}",
-                    file.name,
-                    kind_label(file.kind),
-                    file.width,
-                    file.height
-                ))
-                .size(13)
-                .width(Length::Fill),
-                fixed_button("Preview", Message::OpenPreview(file.id), 90.0),
+                text(format!("{} · {}", file.name, kind_label(file.kind)))
+                    .size(13)
+                    .width(Length::Fill),
+                fixed_button("Open", Message::OpenPreview(file.id), 80.0),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
         );
     }
-    let files = card("Files", files_body);
 
-    let preview_body: Element<'_, Message> = if let Some(preview) = state.preview() {
-        // Text previews borrow directly from the zeroizing secret buffer instead
-        // of allocating a plain copy. The image branch only formats metadata.
+    let preview: Element<'_, Message> = if let Some(preview) = state.preview() {
         let body: Element<'_, Message> = if preview.kind() == CdrKind::Text {
             text(std::str::from_utf8(preview.data()).unwrap_or("<invalid text>"))
                 .size(14)
                 .into()
         } else {
             text(format!(
-                "Image {}×{} RGBA8 — kept in CPU RAM, never uploaded to GPU. Close to wipe.",
+                "Image {}×{} — kept in RAM, never uploaded to the GPU.",
                 preview.width(),
                 preview.height()
             ))
@@ -122,31 +87,51 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         };
         column![
             body,
-            primary_button("Close & wipe preview", Message::ClosePreview),
+            primary_button("Close and wipe", Message::ClosePreview),
         ]
         .spacing(8)
         .into()
     } else {
-        hint("No preview open. Opening a file locks it — it wipes when the window loses focus.")
+        hint("Open a file to preview it. It wipes when the window loses focus.")
     };
-    let preview = card("Preview (focus-locked)", preview_body);
+    files_body = files_body.push(rule::horizontal(1)).push(preview);
 
-    column![
-        text("Bunker workspace").size(20),
-        status,
-        chat,
-        files,
-        preview,
-        rule::horizontal(1),
-        footer(),
+    let panic = row![
+        checkbox(state.tripwire_armed())
+            .label("Wipe if a USB device is plugged in")
+            .on_toggle(Message::TripwireToggled),
+        primary_button("PANIC WIPE", Message::Panic),
     ]
     .spacing(12)
-    .padding(16)
-    .width(Length::Fill)
-    .into()
+    .align_y(iced::Alignment::Center);
+
+    let mut body = column![
+        text("Room").size(20),
+        hint(state.session_status()),
+        chat,
+        card("Files", files_body),
+        card("Emergency", panic),
+    ]
+    .spacing(12);
+
+    if state.advanced() {
+        body = body.push(card(
+            "Options",
+            column![
+                gear_row(state.gear()),
+                hint("Stealth is slowest and quietest.")
+            ]
+            .spacing(8),
+        ));
+    }
+
+    body = body
+        .push(secondary_button("Leave room", Message::Back))
+        .push(footer());
+
+    body.padding(16).width(Length::Fill).into()
 }
 
-/// Traffic-gear selector: same three buttons, current gear marked with ●.
 fn gear_row(current: MetronomeGear) -> Element<'static, Message> {
     const GEARS: [(MetronomeGear, &str); 3] = [
         (MetronomeGear::Stealth, "Stealth"),
@@ -163,14 +148,6 @@ fn gear_row(current: MetronomeGear) -> Element<'static, Message> {
         );
     }
     out.into()
-}
-
-fn gear_label(gear: MetronomeGear) -> &'static str {
-    match gear {
-        MetronomeGear::Stealth => "Stealth 16 KiB/s",
-        MetronomeGear::Balanced => "Balanced 128 KiB/s",
-        MetronomeGear::Burst => "Burst 512 KiB/s",
-    }
 }
 
 fn kind_label(kind: CdrKind) -> &'static str {

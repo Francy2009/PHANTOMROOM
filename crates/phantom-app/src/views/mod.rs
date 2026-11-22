@@ -3,7 +3,7 @@
 //! Each screen is implemented in Step 7:
 //!
 //! * [`boot`] — bootstrap progress and active isolation tier;
-//! * [`pairing`] — scrambled keypad / word picker and decoy code;
+//! * [`pairing`] — home (create/join) and room screens;
 //! * [`sas`] — blocking six-emoji verification gate;
 //! * [`workspace`] — chat, CBR metronome, file transfer and focus-locked
 //!   preview.
@@ -86,19 +86,23 @@ pub fn status_line(
 /// message + full-width button. Behaviour is identical to writing the three
 /// calls inline.
 #[must_use]
-pub fn primary_button(label: impl Into<String>, msg: Message) -> Button<'static, Message> {
+pub fn primary_button<'a>(label: impl Into<String>, msg: Message) -> Button<'a, Message> {
     button(text(label.into()).size(15).width(Length::Fill))
         .on_press(msg)
         .width(Length::Fill)
 }
 
-/// Fixed-width side button placed next to an input (Host/Join/Send/Preview).
+/// Secondary action: outlined look, same size as the primary one.
 #[must_use]
-pub fn fixed_button(
-    label: impl Into<String>,
-    msg: Message,
-    width: f32,
-) -> Button<'static, Message> {
+pub fn secondary_button<'a>(label: impl Into<String>, msg: Message) -> Button<'a, Message> {
+    button(text(label.into()).size(15))
+        .on_press(msg)
+        .width(Length::Fill)
+}
+
+/// Fixed-width side button placed next to an input (Send/Preview).
+#[must_use]
+pub fn fixed_button<'a>(label: impl Into<String>, msg: Message, width: f32) -> Button<'a, Message> {
     button(text(label.into()).width(Length::Fill))
         .on_press(msg)
         .width(Length::Fixed(width))

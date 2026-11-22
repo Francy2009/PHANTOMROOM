@@ -13,32 +13,24 @@ use phantom_mem::{
 };
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
-use rand::RngExt;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum number of retained chat lines.
 pub const MAX_CHAT_LINES: usize = 512;
 
-/// Screens of the boot → pairing → SAS → workspace flow.
+/// Screens of the linear flow: boot → home → room → verify → chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
     /// Boot / transport initialisation.
     Boot,
-    /// Room code generation or entry.
-    ScrambledPairing,
+    /// Choose "create" or "join".
+    Home,
+    /// Host waiting with its room code, or joiner typing it.
+    Room,
     /// Blocking SAS verification gate.
-    SasVerify,
+    Verify,
     /// Bunker workspace.
-    BunkerWorkspace,
-}
-
-/// Pairing role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PairingRole {
-    /// Host generating the room code.
-    Host,
-    /// Joiner entering the room code.
-    Joiner,
+    Chat,
 }
 
 /// Events that can affect the UI state machine.
@@ -48,10 +40,6 @@ pub enum AppEvent {
     WindowUnfocused,
     /// The main window was minimised.
     WindowMinimised,
-    /// The user pressed a scrambled keypad button.
-    KeypadPressed(u16),
-    /// The user pressed a scrambled word button.
-    WordPressed(usize),
     /// The local user confirmed the SAS.
     SasConfirmed,
     /// The remote peer confirmed the SAS.
@@ -201,170 +189,21 @@ impl Drop for PreviewBuffer {
     }
 }
 
-/// Keypad input failures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum KeypadError {
-    #[error("digit out of range")]
-    InvalidDigit,
-}
-
-/// Scrambled numeric keypad.
-pub struct ScrambledKeypad {
-    order: [u8; 10],
-    entered: String,
-    presses: u64,
-}
-
-impl ScrambledKeypad {
-    /// Creates a keypad with a fresh random order.
-    #[must_use]
-    pub fn new() -> Self {
-        let mut keypad = Self {
-            order: shuffled_digits(),
-            entered: String::new(),
-            presses: 0,
-        };
-        keypad.reshuffle();
-        keypad
-    }
-
-    /// Current button order.
-    #[must_use]
-    pub const fn order(&self) -> &[u8; 10] {
-        &self.order
-    }
-
-    /// Digits entered so far.
-    #[must_use]
-    pub fn entered(&self) -> &str {
-        &self.entered
-    }
-
-    /// Number of presses.
-    #[must_use]
-    pub const fn presses(&self) -> u64 {
-        self.presses
-    }
-
-    /// Records a digit and reshuffles the keypad.
-    pub fn press(&mut self, digit: u16) -> Result<(), KeypadError> {
-        let digit = u8::try_from(digit).map_err(|_| KeypadError::InvalidDigit)?;
-        if digit > 9 {
-            return Err(KeypadError::InvalidDigit);
-        }
-        self.entered.push(char::from(b'0' + digit));
-        self.presses = self.presses.wrapping_add(1);
-        self.reshuffle();
-        Ok(())
-    }
-
-    /// Clears the entered digits and reshuffles.
-    pub fn clear(&mut self) {
-        self.entered.zeroize();
-        self.reshuffle();
-    }
-
-    fn reshuffle(&mut self) {
-        let mut next = shuffled_digits();
-        if next == self.order {
-            next.rotate_left(1);
-        }
-        self.order = next;
-    }
-}
-
-impl Default for ScrambledKeypad {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Scrambled word picker for the five code words.
-#[derive(Default)]
-pub struct ScrambledWordPicker {
-    words: Vec<&'static str>,
-    order: Vec<usize>,
-    selected: Vec<&'static str>,
-}
-
-impl ScrambledWordPicker {
-    /// Builds a picker from a room code.
-    #[must_use]
-    pub fn from_code(code: &RoomCode) -> Self {
-        let words = code.word_strings().to_vec();
-        let order = (0..words.len()).collect();
-        let mut picker = Self {
-            words,
-            order,
-            selected: Vec::new(),
-        };
-        picker.reshuffle();
-        picker
-    }
-
-    /// Words available for selection.
-    #[must_use]
-    pub fn words(&self) -> &[&'static str] {
-        &self.words
-    }
-
-    /// Current display order.
-    #[must_use]
-    pub fn order(&self) -> &[usize] {
-        &self.order
-    }
-
-    /// Selected words.
-    #[must_use]
-    pub fn selected(&self) -> &[&'static str] {
-        &self.selected
-    }
-
-    /// Selects a word by display position and reshuffles.
-    pub fn press(&mut self, position: usize) -> Option<&'static str> {
-        let word_index = *self.order.get(position)?;
-        let word = *self.words.get(word_index)?;
-        self.selected.push(word);
-        self.reshuffle();
-        Some(word)
-    }
-
-    /// Clears the selection and reshuffles.
-    pub fn clear(&mut self) {
-        self.selected.clear();
-        self.reshuffle();
-    }
-
-    fn reshuffle(&mut self) {
-        let len = self.order.len();
-        if len < 2 {
-            return;
-        }
-        let mut next: Vec<usize> = (0..len).collect();
-        let mut rng = rand::rng();
-        for index in (1..len).rev() {
-            let swap = rng.random_range(0..=index);
-            next.swap(index, swap);
-        }
-        if next == self.order {
-            next.rotate_left(1);
-        }
-        self.order = next;
-    }
-}
-
 /// UI state machine.
 pub struct AppState {
     screen: Screen,
     memory_tier: MemorySecurityTier,
     boot_report: BootReport,
-    pairing_role: PairingRole,
     room_code: Option<RoomCode>,
     decoy_code: Option<RoomCode>,
-    code_input: String,
+    join_input: String,
     pairing_error: Option<String>,
-    keypad: ScrambledKeypad,
-    word_picker: ScrambledWordPicker,
+    /// Use Tor instead of the local TCP demo.
+    use_tor: bool,
+    /// Show the advanced (Tor mailboxes, addresses, decoy) options.
+    advanced: bool,
+    /// The current room is a join (true) or a host (false).
+    joining: bool,
     sas: Option<SasCode>,
     local_sas_confirmed: bool,
     peer_sas_confirmed: bool,
@@ -384,7 +223,6 @@ pub struct AppState {
     session_status: String,
     session_active: bool,
     mailboxes_input: String,
-    tor_join_input: String,
     tor_join_string: String,
 }
 
@@ -395,13 +233,13 @@ impl AppState {
             screen: Screen::Boot,
             memory_tier: active_memory_tier(),
             boot_report: BootReport::default(),
-            pairing_role: PairingRole::Host,
             room_code: None,
             decoy_code: None,
-            code_input: String::new(),
+            join_input: String::new(),
             pairing_error: None,
-            keypad: ScrambledKeypad::new(),
-            word_picker: ScrambledWordPicker::default(),
+            use_tor: false,
+            advanced: false,
+            joining: false,
             sas: None,
             local_sas_confirmed: false,
             peer_sas_confirmed: false,
@@ -421,7 +259,6 @@ impl AppState {
             session_status: "no session".to_owned(),
             session_active: false,
             mailboxes_input: "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003".to_owned(),
-            tor_join_input: String::new(),
             tor_join_string: String::new(),
         })
     }
@@ -430,17 +267,6 @@ impl AppState {
     pub fn update(&mut self, event: AppEvent) {
         match event {
             AppEvent::WindowUnfocused | AppEvent::WindowMinimised => self.close_preview(),
-            AppEvent::KeypadPressed(digit) => {
-                let _ = self.keypad.press(digit);
-            }
-            AppEvent::WordPressed(position) => {
-                if let Some(word) = self.word_picker.press(position) {
-                    if !self.code_input.is_empty() {
-                        self.code_input.push('-');
-                    }
-                    self.code_input.push_str(word);
-                }
-            }
             AppEvent::SasConfirmed => self.confirm_sas(),
             AppEvent::PeerSasConfirmed => self.peer_confirm_sas(),
             AppEvent::PanicRequested => self.panic(),
@@ -476,17 +302,6 @@ impl AppState {
         self.boot_report = report;
     }
 
-    /// Pairing role.
-    #[must_use]
-    pub const fn pairing_role(&self) -> PairingRole {
-        self.pairing_role
-    }
-
-    /// Sets the pairing role.
-    pub fn set_pairing_role(&mut self, role: PairingRole) {
-        self.pairing_role = role;
-    }
-
     /// Generated room code.
     #[must_use]
     pub fn room_code(&self) -> Option<&RoomCode> {
@@ -501,10 +316,7 @@ impl AppState {
 
     /// Generates a fresh room code.
     pub fn generate_code(&mut self) {
-        let code = RoomCode::generate();
-        self.word_picker = ScrambledWordPicker::from_code(&code);
-        self.room_code = Some(code);
-        self.keypad.clear();
+        self.room_code = Some(RoomCode::generate());
         self.pairing_error = None;
     }
 
@@ -513,49 +325,83 @@ impl AppState {
         self.decoy_code = Some(RoomCode::generate());
     }
 
-    /// Current code input.
+    /// Text typed in the single "join" field: a room code or a PHANTOM1 bundle.
     #[must_use]
-    pub fn code_input(&self) -> &str {
-        &self.code_input
+    pub fn join_input(&self) -> &str {
+        &self.join_input
     }
 
-    /// Updates the code input.
-    pub fn set_code_input(&mut self, value: String) {
-        self.code_input = value;
+    /// Updates the join field.
+    pub fn set_join_input(&mut self, value: String) {
+        self.join_input = value;
     }
 
-    /// Parses the entered code and advances to the SAS gate.
-    pub fn parse_code(&mut self) {
-        match RoomCode::parse(&self.code_input) {
-            Ok(code) => {
-                self.word_picker = ScrambledWordPicker::from_code(&code);
-                self.room_code = Some(code);
-                self.pairing_error = None;
+    /// Parses the join field.
+    ///
+    /// Returns `None` when the input is invalid (the error is stored for the
+    /// UI), `Some(None)` for a plain room code and `Some(Some(mailboxes))` when
+    /// a `PHANTOM1|...` bundle was pasted, so the caller can pick the transport
+    /// from the same single field.
+    pub fn submit_join(&mut self) -> Option<Option<[phantom_net::MailboxEndpoint; 3]>> {
+        let input = self.join_input.trim().to_owned();
+        if input.starts_with(crate::session::TOR_JOIN_PREFIX) {
+            match input.parse::<crate::session::TorJoinInfo>() {
+                Ok(join) => {
+                    self.room_code = Some(join.code);
+                    self.pairing_error = None;
+                    Some(Some(join.mailboxes))
+                }
+                Err(error) => {
+                    self.pairing_error = Some(error.to_string());
+                    None
+                }
             }
-            Err(error) => self.pairing_error = Some(error.to_string()),
+        } else {
+            match RoomCode::parse(&input) {
+                Ok(code) => {
+                    self.room_code = Some(code);
+                    self.pairing_error = None;
+                    Some(None)
+                }
+                Err(error) => {
+                    self.pairing_error = Some(error.to_string());
+                    None
+                }
+            }
         }
     }
 
-    /// Opens the blocking SAS gate for the current room code.
-    pub fn begin_sas_gate(&mut self) {
-        if self.room_code.is_none() {
-            return;
-        }
-        if self.sas.is_some() {
-            self.screen = Screen::SasVerify;
-            return;
-        }
-        // A fixed demo SAS is only acceptable in debug builds. In release a
-        // room without a real handshake has no SAS and cannot open the gate.
-        #[cfg(debug_assertions)]
-        {
-            self.sas = Some(demo_sas());
-            self.screen = Screen::SasVerify;
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            self.pairing_error = Some("no active session: SAS is not available".to_owned());
-        }
+    /// Whether the next room uses Tor.
+    #[must_use]
+    pub const fn use_tor(&self) -> bool {
+        self.use_tor
+    }
+
+    /// Enables or disables Tor for the next room.
+    pub fn set_use_tor(&mut self, use_tor: bool) {
+        self.use_tor = use_tor;
+    }
+
+    /// Whether the current room is a join rather than a host.
+    #[must_use]
+    pub const fn is_joining(&self) -> bool {
+        self.joining
+    }
+
+    /// Sets the host/join role of the current room.
+    pub fn set_joining(&mut self, joining: bool) {
+        self.joining = joining;
+    }
+
+    /// Whether the advanced options are visible.
+    #[must_use]
+    pub const fn advanced(&self) -> bool {
+        self.advanced
+    }
+
+    /// Shows or hides the advanced options.
+    pub fn set_advanced(&mut self, advanced: bool) {
+        self.advanced = advanced;
     }
 
     /// Installs the SAS produced by the real handshake and opens the gate.
@@ -563,25 +409,13 @@ impl AppState {
         self.sas = Some(sas);
         self.local_sas_confirmed = false;
         self.peer_sas_confirmed = false;
-        self.screen = Screen::SasVerify;
+        self.screen = Screen::Verify;
     }
 
     /// Pairing error, if any.
     #[must_use]
     pub fn pairing_error(&self) -> Option<&str> {
         self.pairing_error.as_deref()
-    }
-
-    /// Scrambled keypad.
-    #[must_use]
-    pub const fn keypad(&self) -> &ScrambledKeypad {
-        &self.keypad
-    }
-
-    /// Scrambled word picker.
-    #[must_use]
-    pub const fn word_picker(&self) -> &ScrambledWordPicker {
-        &self.word_picker
     }
 
     /// SAS code.
@@ -616,7 +450,7 @@ impl AppState {
 
     fn maybe_enter_bunker(&mut self) {
         if self.local_sas_confirmed && self.peer_sas_confirmed && self.sas.is_some() {
-            self.screen = Screen::BunkerWorkspace;
+            self.screen = Screen::Chat;
         }
     }
 
@@ -806,17 +640,6 @@ impl AppState {
         self.mailboxes_input = value;
     }
 
-    /// Tor join string entered by the joiner.
-    #[must_use]
-    pub fn tor_join_input(&self) -> &str {
-        &self.tor_join_input
-    }
-
-    /// Updates the Tor join string input.
-    pub fn set_tor_join_input(&mut self, value: String) {
-        self.tor_join_input = value;
-    }
-
     /// Join string produced by a Tor host.
     #[must_use]
     pub fn tor_join_string(&self) -> &str {
@@ -830,9 +653,8 @@ impl AppState {
 
     /// Installs a room code received from a Tor host.
     pub fn set_room_code(&mut self, code: RoomCode) {
-        self.word_picker = ScrambledWordPicker::from_code(&code);
         self.room_code = Some(code);
-        self.code_input = code.as_string();
+        self.join_input = code.as_string();
         self.pairing_error = None;
     }
 
@@ -849,12 +671,26 @@ impl AppState {
         self.panic_triggered = true;
     }
 
+    /// Leaves the current room and wipes everything room-scoped.
+    ///
+    /// Used by "back"/"cancel": the code, the SAS, the transcript, the files and
+    /// the preview must not survive the room they belong to.
+    pub fn reset_room(&mut self) {
+        self.wipe_sensitive();
+        self.screen = Screen::Home;
+        self.session_active = false;
+        self.joining = false;
+        self.set_session_status("no session");
+        // The vault is not sealed here: it keeps other rooms' ephemeral files
+        // only until the process exits, and a plain "back" is not a panic.
+    }
+
     /// Zeroizes every secret-bearing field except the vault (handled by the
     /// caller) so both panic and normal process exit leave no plaintext behind.
     fn wipe_sensitive(&mut self) {
         self.room_code = None;
         self.decoy_code = None;
-        self.code_input.zeroize();
+        self.join_input.zeroize();
         if let Some(error) = self.pairing_error.as_mut() {
             error.zeroize();
         }
@@ -862,10 +698,7 @@ impl AppState {
         self.chat_input.zeroize();
         self.session_status.zeroize();
         self.mailboxes_input.zeroize();
-        self.tor_join_input.zeroize();
         self.tor_join_string.zeroize();
-        self.keypad.clear();
-        self.word_picker.clear();
         self.chat.clear();
         for file in &mut self.files {
             file.name.zeroize();
@@ -892,24 +725,6 @@ impl Drop for AppState {
     }
 }
 
-#[cfg(debug_assertions)]
-fn demo_sas() -> SasCode {
-    SasCode {
-        emoji_indices: [0, 1, 2, 3, 4, 5],
-        digits: [1, 2, 3, 4, 5, 6],
-    }
-}
-
-fn shuffled_digits() -> [u8; 10] {
-    let mut order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    let mut rng = rand::rng();
-    for index in (1..order.len()).rev() {
-        let swap = rng.random_range(0..=index);
-        order.swap(index, swap);
-    }
-    order
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,16 +744,41 @@ mod tests {
     }
 
     #[test]
-    fn scrambled_keypad_order_changes_on_every_press() {
-        let mut keypad = ScrambledKeypad::new();
-        for digit in 0..10u16 {
-            let before = *keypad.order();
-            keypad.press(digit).expect("press");
-            let after = *keypad.order();
-            assert_ne!(before, after, "keypad order did not change");
-        }
-        assert_eq!(keypad.entered(), "0123456789");
-        assert_eq!(keypad.presses(), 10);
+    fn join_accepts_a_plain_code_and_rejects_garbage() {
+        let mut state = AppState::new().expect("state");
+        let code = RoomCode::generate();
+
+        state.set_join_input("not a code".to_owned());
+        assert!(state.submit_join().is_none());
+        assert!(state.pairing_error().is_some());
+        assert!(state.room_code().is_none());
+
+        state.set_join_input(code.as_string());
+        let transport = state.submit_join().expect("valid code");
+        assert!(transport.is_none(), "a plain code is a local room");
+        assert_eq!(state.room_code().map(RoomCode::as_string), Some(code.as_string()));
+        assert!(state.pairing_error().is_none());
+    }
+
+    #[test]
+    fn leaving_a_room_wipes_its_state() {
+        let mut state = AppState::new().expect("state");
+        state.generate_code();
+        state.set_join_input("leftover".to_owned());
+        state.set_sas(SasCode {
+            emoji_indices: [0, 1, 2, 3, 4, 5],
+            digits: [1, 2, 3, 4, 5, 6],
+        });
+        state.add_chat(ChatParty::Local, "secret line");
+
+        state.reset_room();
+
+        assert_eq!(state.screen(), Screen::Home);
+        assert!(state.room_code().is_none());
+        assert!(state.sas().is_none());
+        assert!(state.chat().is_empty());
+        assert!(state.join_input().is_empty());
+        assert!(!state.session_active());
     }
 
     #[test]

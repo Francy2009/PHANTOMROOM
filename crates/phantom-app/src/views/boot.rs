@@ -46,12 +46,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 },
             ),
             status_line(
-                "Tor bootstrap",
+                "Tor",
                 report.tor_ready,
                 if report.tor_ready {
                     "ready"
                 } else {
-                    "starting in background — local TCP works meanwhile"
+                    "starts when you create a Tor room (local rooms need no Tor)"
                 },
             ),
             status_line(
@@ -82,7 +82,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         hint("No history, no logs, no disk writes. Everything lives in RAM and is wiped on exit or panic."),
         layers,
         status,
-        primary_button("Enter Bunker  →", Message::EnterPairing),
+        primary_button("Start", Message::Start),
         footer(),
     ]
     .spacing(14);
