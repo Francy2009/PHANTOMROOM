@@ -756,7 +756,10 @@ mod tests {
         state.set_join_input(code.as_string());
         let transport = state.submit_join().expect("valid code");
         assert!(transport.is_none(), "a plain code is a local room");
-        assert_eq!(state.room_code().map(RoomCode::as_string), Some(code.as_string()));
+        assert_eq!(
+            state.room_code().map(RoomCode::as_string),
+            Some(code.as_string())
+        );
         assert!(state.pairing_error().is_none());
     }
 

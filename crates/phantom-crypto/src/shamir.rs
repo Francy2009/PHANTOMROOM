@@ -278,7 +278,7 @@ mod tests {
     fn slope_is_uniform_including_zero() {
         let descriptor = b"x";
         let mut zero_slopes = 0usize;
-        for _ in 0..512 {
+        for _ in 0..4096 {
             let shares = split(descriptor, &secret()).expect("split");
             // Recover the slope from two shares: slope = (y1 ^ y2) / (x1 ^ x2).
             let x_a = shares[0][0];
@@ -289,7 +289,8 @@ mod tests {
                 zero_slopes += 1;
             }
         }
-        // ~1/256 of 512 samples is 2; allow a generous band but require > 0.
+        // P(zero slope) = 1/256, so 4096 samples give ~16 zeros and a
+        // probability below 1e-7 of observing none by chance.
         assert!(
             zero_slopes > 0,
             "zero coefficients must be possible (unbiased dealer)"
