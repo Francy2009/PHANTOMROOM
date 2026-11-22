@@ -2,6 +2,47 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.0.4] — 2026-11-21
+
+Security release from an external audit plus a UI rewrite. Protocol changes:
+Shamir shares now use an in-crate GF(256) dealer, and a mailbox refuses to
+overwrite a published slot. Rooms created by 3.0.3 must be re-created.
+
+### Security fixes
+- **High** — the tunnel held the ratchet mutex across a channel send, so a full
+  inbound queue froze the sender and the urgent PANIC_WIPE never reached the
+  peer. The lock now covers only the decrypt call.
+- **High** — Arti's state directory was a predictable `/dev/shm/phantomroom-arti-<pid>`
+  path, recreated with `remove_dir_all` on every start, with `chmod` failures
+  ignored. It is now a random 0700 directory created atomically, verified to be
+  tmpfs, and removed on drop.
+- **Medium** — `TcpTransportProvider` resolved arbitrary hostnames through the
+  system resolver and spoke cleartext; it now refuses anything but loopback.
+- **Medium** — no Tor stream isolation: rendezvous mailboxes and the peer tunnel
+  shared circuits. Each endpoint now gets its own `IsolationToken`.
+- **Medium** — the metronome used `MissedTickBehavior::Burst`, turning the
+  constant-rate cover into a burst after any stall. Missed ticks are skipped.
+- **Medium** — an unlocked (swappable) secret tier was accepted silently. The
+  tier is now probed with the real vault quota, reported loudly, and
+  `--require-locked-secrets` makes it fatal.
+- **Medium** — the decoy code never started anything: plausible deniability was
+  a label. `SessionHandle::decoy` now runs the real flow against a local peer.
+- **Low** — replaced `sharks` (RUSTSEC-2024-0398, biased coefficients) with an
+  in-crate 2-of-3 GF(256) dealer using uniform coefficients.
+- **Low** — quorum replies are compared in constant time.
+- **Low** — mailboxes no longer overwrite a published share.
+
+### UI
+- Linear flow with one primary action per screen: Boot → Home → Room → Verify →
+  Chat. The scrambled keypad, word picker, role selector and the manual
+  "continue to verification" step are gone, which also removes the
+  "SAS is not available" dead end.
+- A single join field accepts a room code or a `PHANTOM1` bundle; Tor,
+  addresses and the decoy room live under "Advanced options".
+- Creating or joining a room starts the session immediately, so the code on
+  screen always belongs to a live room.
+- Closing a session returns Home with the reason instead of stranding the user.
+
 ## [3.0.3] — 2026-11-20
 
 Classic UI refresh (no protocol or CLI changes; rooms and join bundles keep working):

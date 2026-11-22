@@ -40,6 +40,23 @@ and user confirmation of a wrong SAS.
 
 See the threat model in [`README.md`](README.md) for the honest scope.
 
+## Assumptions
+
+Only what the code cannot enforce itself:
+
+1. **The room code travels out of band.** Whoever sees it can derive the Tor
+   client-auth key and decrypt the rendezvous shares. A `PHANTOM1` bundle
+   contains the code, so treat it like the code.
+2. **The SAS is compared on an independent channel.** If both people read the
+   emoji through the chat they are about to open, the gate proves nothing.
+3. **At most one of the three mailboxes is Byzantine.** Shamir 2-of-3 tolerates
+   a dead or malicious relay; two colluding relays can deny or correlate.
+4. **`/dev/shm` is tmpfs and `mlock` is permitted.** Both are verified at
+   runtime: a non-tmpfs `/dev/shm` aborts Tor state creation, and an unlocked
+   secret tier prints a warning (use `--require-locked-secrets` to refuse).
+5. **Local TCP mode is not anonymous.** It is a demo: it shows the peer address
+   and resolves hostnames through the system resolver.
+
 ## Dependency advisories
 
 `cargo audit` runs on every CI build and fails on any advisory that is not

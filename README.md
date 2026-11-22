@@ -17,8 +17,8 @@ cage that removes file-write and process-creation primitives after boot.
 
 ```text
 +---------------------------- phantom-app (iced / tiny-skia CPU) ----------------------------+
-|  BootView -> ScrambledPairingView -> SasVerifyView (blocking) -> BunkerWorkspaceView      |
-|  focus-locked preview | scrambled keypad | CBR indicator | USB toggle | panic wipe         |
+|  Boot -> Home (create/join) -> Room -> Verify (blocking SAS) -> Chat                      |
+|  one primary action per screen | focus-locked preview | USB toggle | panic wipe             |
 +---------------------------------------------+----------------------------------------------+
                                               |
 +---------------------------------------------v----------------------------------------------+
@@ -107,7 +107,7 @@ phantom-mailboxd   3 unit          PoW, TTL/LRU, wire protocol
 phantom-net        2 + 3 + 1 integration   quorum chaos, CBR 4096B invariance,
                                           file CDR+vault, decoy session, TCP transport
 phantom-tripwire   5 unit          nusb graceful, USB diff <5ms, clipboard scrub
-phantom-app        3 unit + 4 integration  focus-lock, keypad, panic, real TCP
+phantom-app        8 unit + 4 integration  flow, focus-lock, panic, real TCP
                                           session (handshake/chat/file/panic),
                                           Tor join-string parsing
 ```
@@ -126,12 +126,13 @@ phantom-app        3 unit + 4 integration  focus-lock, keypad, panic, real TCP
   pixels; EXIF/GPS/XMP/ICC/comments are discarded.
 - **Terminal/text injection:** ANSI/OSC/CSI and Unicode bidi overrides are
   removed from documents.
-- **Shoulder-surfing / MITM pairing:** SPAKE2 + ML-KEM-768 + X25519 with a
-  six-emoji/six-digit SAS.
+- **MITM pairing:** SPAKE2 + ML-KEM-768 + X25519 with a blocking
+  six-emoji/six-digit SAS that both people must compare out of band.
 - **Quantum harvest-now-decrypt-later:** hybrid X25519 + ML-KEM-768 and a
   continuous PQ double ratchet with periodic re-encapsulation.
 - **Traffic analysis of message timing/size:** isochronous 4096-byte CBR cells
-  with CHAFF during silence, three metronome gears, and a decoy peer.
+  with CHAFF during silence, three metronome gears, skipped (never burst)
+  missed ticks, and a decoy room whose peer is local.
 - **Single/dual mailbox failure:** quorum rendezvous over three blind
   mailboxes; Shamir 2-of-3 tolerates one dead or Byzantine share.
 - **USB exfiltration / dead-man token removal:** 15 ms USB bus diff raises an
@@ -175,9 +176,9 @@ Every `v*` tag publishes a Cosign-signed x86_64 Linux binary on the
 [releases page](https://github.com/Francy2009/PHANTOMROOM-/releases):
 
 ```bash
-asset=PhantomRoom-3.0.3-x86_64-linux
-curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.3/$asset"
-curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.3/$asset.sha256"
+asset=PhantomRoom-3.0.4-x86_64-linux
+curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.4/$asset"
+curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.4/$asset.sha256"
 sha256sum -c "$asset.sha256"
 
 chmod +x "$asset"
