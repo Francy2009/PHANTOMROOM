@@ -248,6 +248,8 @@ fn map_relay(error: RelayError) -> NetError {
         RelayError::PayloadTooLarge => NetError::MailboxPayloadTooLarge,
         RelayError::NotFound => NetError::MailboxRejected("not found"),
         RelayError::CapacityExhausted => NetError::MailboxRejected("capacity exhausted"),
+        // Mock transport only: the real providers map this to success.
+        RelayError::SlotOccupied => NetError::MailboxRejected("slot already occupied"),
         RelayError::Malformed => NetError::MalformedFrame,
     }
 }
@@ -528,7 +530,9 @@ impl TransportProvider for ArtiTorProvider {
             .request(endpoint, &WireRequest::put(tag, payload, proof))
             .await?;
         match response.status {
-            STATUS_OK => Ok(()),
+            // An occupied slot means our earlier attempt already landed: the
+            // mailbox never overwrites, so this is a successful retry.
+            STATUS_OK | phantom_mailboxd::STATUS_OCCUPIED => Ok(()),
             STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
             STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
             _ => Err(NetError::MalformedFrame),

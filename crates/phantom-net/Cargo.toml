@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
+subtle.workspace = true
 phantom-wasm-cdr.workspace = true
 phantom-mailboxd.workspace = true
 tokio.workspace = true

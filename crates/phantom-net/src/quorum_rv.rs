@@ -14,6 +14,7 @@ use phantom_crypto::handshake::{
 use phantom_crypto::pow::{self, PowProof, DEFAULT_DIFFICULTY_BITS};
 use phantom_crypto::shamir::{self, ShamirError};
 use phantom_crypto::RoomCode;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::tor_engine::{MailboxEndpoint, TransportProvider, QUORUM_SIZE, QUORUM_THRESHOLD};
@@ -170,7 +171,17 @@ impl QuorumRendezvous {
             let results = futures::future::join_all(futures).await;
             let payloads: Vec<Vec<u8>> = results.into_iter().flatten().collect();
             for payload in &payloads {
-                let count = payloads.iter().filter(|other| *other == payload).count();
+                // Constant-time equality: an early-exit `==` leaks how many
+                // leading bytes two payloads share to anyone who can time the
+                // client, which is free side-channel information about the
+                // quorum replies.
+                let count = payloads
+                    .iter()
+                    .filter(|other| {
+                        other.len() == payload.len()
+                            && bool::from(other.as_slice().ct_eq(payload.as_slice()))
+                    })
+                    .count();
                 best = best.max(count);
                 if count >= QUORUM_THRESHOLD {
                     return Ok(payload.clone());

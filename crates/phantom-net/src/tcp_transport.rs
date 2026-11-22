@@ -91,7 +91,9 @@ impl TransportProvider for TcpTransportProvider {
             .request(endpoint, &WireRequest::put(tag, payload, proof))
             .await?;
         match response.status {
-            STATUS_OK => Ok(()),
+            // An occupied slot means our earlier attempt already landed: the
+            // mailbox never overwrites, so this is a successful retry.
+            STATUS_OK | phantom_mailboxd::STATUS_OCCUPIED => Ok(()),
             STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
             STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
             _ => Err(NetError::MalformedFrame),

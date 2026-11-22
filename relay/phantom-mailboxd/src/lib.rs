@@ -48,6 +48,9 @@ pub const STATUS_CAPACITY: u8 = 4;
 /// Malformed request.
 pub const STATUS_MALFORMED: u8 = 5;
 
+/// The slot already holds a payload; `put` never overwrites.
+pub const STATUS_OCCUPIED: u8 = 6;
+
 /// Request header length.
 pub const REQUEST_HEADER_LEN: usize = 1 + 1 + 32 + 8 + 8 + 2;
 /// Response header length.
@@ -62,6 +65,8 @@ pub enum RelayError {
     PayloadTooLarge,
     #[error("slot not found")]
     NotFound,
+    #[error("slot already occupied")]
+    SlotOccupied,
     #[error("relay capacity exhausted")]
     CapacityExhausted,
     #[error("malformed wire request")]
@@ -147,6 +152,12 @@ impl Mailbox {
         let now = Instant::now();
         let mut slots = self.lock();
         slots.retain(|_, slot| slot.expires_at > now);
+        // Shares are published once. Refusing an overwrite stops anyone who
+        // learned the slot tag from replacing a share with a corrupted one and
+        // breaking the rendezvous for both peers.
+        if slots.contains_key(&tag) {
+            return Err(RelayError::SlotOccupied);
+        }
         if slots.len() >= self.config.capacity {
             let oldest = slots
                 .iter()
@@ -352,6 +363,7 @@ impl WireResponse {
             RelayError::PayloadTooLarge => STATUS_TOO_LARGE,
             RelayError::NotFound => STATUS_NOT_FOUND,
             RelayError::CapacityExhausted => STATUS_CAPACITY,
+            RelayError::SlotOccupied => STATUS_OCCUPIED,
             RelayError::Malformed => STATUS_MALFORMED,
         };
         Self::new(status, Vec::new())
@@ -438,6 +450,25 @@ mod tests {
     fn proof(tag: &[u8; 32], minute: u64) -> PowProof {
         let nonce = pow::solve(tag, minute, 8).expect("pow");
         PowProof { minute, nonce }
+    }
+
+    #[test]
+    fn a_published_slot_can_never_be_overwritten() {
+        let mailbox = Mailbox::new(config());
+        let tag = [0x5Au8; 32];
+        let minute = pow::current_unix_minute();
+        let valid = proof(&tag, minute);
+
+        mailbox
+            .put(tag, b"genuine-share".to_vec(), valid, minute)
+            .expect("first put");
+        // Same tag, valid proof, different payload: must be refused so a
+        // corrupted share cannot replace the real one.
+        assert_eq!(
+            mailbox.put(tag, b"forged-share".to_vec(), valid, minute),
+            Err(RelayError::SlotOccupied)
+        );
+        assert_eq!(mailbox.get(&tag).expect("get"), b"genuine-share");
     }
 
     #[test]
