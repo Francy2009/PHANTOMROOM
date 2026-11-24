@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,21 +18,21 @@ use phantom_crypto::handshake::{
     SasCode,
 };
 use phantom_crypto::pq_ratchet::{
-    RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_FILE_REJECT, CELL_PANIC_WIPE,
-    CELL_SAS_CONFIRM,
+    RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_PANIC_WIPE, CELL_SAS_CONFIRM,
 };
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
+use phantom_net::file_transfer::peer_stream;
 use phantom_net::{
     is_valid_mailbox_host, ArtiTorProvider, DecoyPeerActor, FileTransfer, IsochronousTunnel,
     MailboxEndpoint, MetronomeGear, NetError, QuorumConfig, QuorumRendezvous,
     RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver, TunnelRole,
-    TunnelSender, validate_mailbox_endpoints, MAX_FILE_BYTES,
+    TunnelSender, validate_mailbox_endpoints, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -52,7 +53,6 @@ pub const MAX_FILES_PER_SESSION: u32 = 32;
 pub const MAX_REJECTED_CONNECTIONS: u32 = 8;
 
 /// Session-side events delivered to the UI.
-#[derive(Clone)]
 pub enum SessionEvent {
     /// Host bound its listener.
     Listening(SocketAddr),
@@ -74,6 +74,8 @@ pub enum SessionEvent {
         height: u32,
         /// Sanitised payload.
         payload: Arc<SecretVec>,
+        /// Signals that the UI persisted the payload in its vault.
+        persisted: oneshot::Sender<()>,
     },
     /// Remote peer confirmed the SAS.
     PeerSasConfirmed,
@@ -231,20 +233,28 @@ pub enum SessionError {
 
 struct SessionChannels {
     commands: mpsc::Receiver<SessionCommand>,
+    control: mpsc::Receiver<SessionCommand>,
     panic: mpsc::Receiver<()>,
 }
 
 fn session_channels() -> (
     mpsc::Sender<SessionCommand>,
+    mpsc::Sender<SessionCommand>,
     mpsc::Sender<()>,
     SessionChannels,
 ) {
     let (command_tx, commands) = mpsc::channel(64);
+    let (control_tx, control) = mpsc::channel(64);
     let (panic_tx, panic) = mpsc::channel(1);
     (
         command_tx,
+        control_tx,
         panic_tx,
-        SessionChannels { commands, panic },
+        SessionChannels {
+            commands,
+            control,
+            panic,
+        },
     )
 }
 
@@ -270,6 +280,7 @@ impl Drop for SessionTasks {
 #[derive(Clone)]
 pub struct SessionHandle {
     command_tx: mpsc::Sender<SessionCommand>,
+    control_tx: mpsc::Sender<SessionCommand>,
     panic_tx: mpsc::Sender<()>,
     tasks: Arc<SessionTasks>,
 }
@@ -283,7 +294,7 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, panic_tx, channels) = session_channels();
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) = host_task(address, code, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
@@ -291,6 +302,7 @@ impl SessionHandle {
         });
         Self {
             command_tx,
+            control_tx,
             panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
@@ -306,7 +318,7 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, panic_tx, channels) = session_channels();
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) =
                 host_on_task(listener, code, gear, event_tx.clone(), channels).await
@@ -316,6 +328,7 @@ impl SessionHandle {
         });
         Self {
             command_tx,
+            control_tx,
             panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
@@ -331,7 +344,7 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, panic_tx, channels) = session_channels();
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) = join_task(address, code, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
@@ -339,6 +352,7 @@ impl SessionHandle {
         });
         Self {
             command_tx,
+            control_tx,
             panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
@@ -354,7 +368,7 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, panic_tx, channels) = session_channels();
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) = tor_host_task(mailboxes, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
@@ -362,6 +376,7 @@ impl SessionHandle {
         });
         Self {
             command_tx,
+            control_tx,
             panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
@@ -382,7 +397,7 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, panic_tx, channels) = session_channels();
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) = decoy_task(code, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
@@ -390,6 +405,7 @@ impl SessionHandle {
         });
         Self {
             command_tx,
+            control_tx,
             panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
@@ -404,7 +420,7 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, panic_tx, channels) = session_channels();
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) = tor_join_task(join, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
@@ -412,6 +428,7 @@ impl SessionHandle {
         });
         Self {
             command_tx,
+            control_tx,
             panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
@@ -421,7 +438,7 @@ impl SessionHandle {
 
     /// Sends a chat line.
     pub fn send_chat(&self, text: impl Into<String>) -> Result<(), SessionError> {
-        self.try_send(SessionCommand::SendChat(text.into()))
+        self.try_send_control(SessionCommand::SendChat(text.into()))
     }
 
     /// Sends a sanitised file.
@@ -440,12 +457,12 @@ impl SessionHandle {
 
     /// Changes the tunnel gear.
     pub fn set_gear(&self, gear: MetronomeGear) -> Result<(), SessionError> {
-        self.try_send(SessionCommand::SetGear(gear))
+        self.try_send_control(SessionCommand::SetGear(gear))
     }
 
     /// Sends the SAS confirmation.
     pub fn confirm_sas(&self) -> Result<(), SessionError> {
-        self.try_send(SessionCommand::ConfirmSas)
+        self.try_send_control(SessionCommand::ConfirmSas)
     }
 
     /// Queues the idempotent emergency wipe signal.
@@ -459,6 +476,14 @@ impl SessionHandle {
     /// Aborts every session task.
     pub fn abort(&self) {
         self.tasks.abort();
+    }
+
+    fn try_send_control(&self, command: SessionCommand) -> Result<(), SessionError> {
+        match self.control_tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(SessionError::Backpressure),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::Closed),
+        }
     }
 
     fn try_send(&self, command: SessionCommand) -> Result<(), SessionError> {
@@ -707,12 +732,25 @@ where
     );
     let (sender, receiver) = connection.split();
     let _ = event_tx.send(SessionEvent::Sas(sas)).await;
+    let gate = SasGate::default();
+    let control_gate = gate.clone();
     let panic_sender = sender.clone();
-    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let control_sender = sender.clone();
+    let (stop_tx, stop_rx) = watch::channel(());
+    let mut panic_stop = stop_rx.clone();
+    let mut control_stop = stop_rx;
     let result = tokio::join!(
         async {
-            let result = dispatcher(sender, receiver, event_tx, &mut channels.commands).await;
-            let _ = done_tx.send(());
+            let result = dispatcher(
+                sender,
+                receiver,
+                role,
+                event_tx,
+                &mut channels.commands,
+                gate,
+            )
+            .await;
+            let _ = stop_tx.send(());
             result
         },
         async {
@@ -726,7 +764,24 @@ where
                             let _ = panic_sender.send_urgent(cell).await;
                         }
                     }
-                    _ = &mut done_rx => break,
+                    _ = panic_stop.changed() => break,
+                }
+            }
+        },
+        async {
+            loop {
+                tokio::select! {
+                    command = channels.control.recv() => {
+                        let Some(command) = command else { break };
+                        handle_control_command(
+                            command,
+                            &control_sender,
+                            &control_gate,
+                            event_tx,
+                        )
+                        .await;
+                    }
+                    _ = control_stop.changed() => break,
                 }
             }
         }
@@ -796,16 +851,24 @@ where
 ///
 /// Peer chat and files are withheld until *both* sides have confirmed the
 /// human-verified SAS. Panic cells are always honoured.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SasGate {
-    local: bool,
-    peer: bool,
+    local: Arc<AtomicBool>,
+    peer: Arc<AtomicBool>,
     files_accepted: u32,
 }
 
 impl SasGate {
     fn open(&self) -> bool {
-        self.local && self.peer
+        self.local.load(Ordering::Acquire) && self.peer.load(Ordering::Acquire)
+    }
+
+    fn confirm_local(&self) {
+        self.local.store(true, Ordering::Release);
+    }
+
+    fn confirm_peer(&self) {
+        self.peer.store(true, Ordering::Release);
     }
 }
 
@@ -817,11 +880,12 @@ enum DispatcherEvent {
 async fn dispatcher(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
+    role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
     commands: &mut mpsc::Receiver<SessionCommand>,
+    mut gate: SasGate,
 ) -> Result<(), SessionError> {
     let mut deferred = VecDeque::new();
-    let mut gate = SasGate::default();
     let mut security_alerted = false;
     loop {
         if receiver.take_security_alert() && !security_alerted {
@@ -841,6 +905,7 @@ async fn dispatcher(
                 handle_incoming(
                     cell,
                     &sender,
+                    role,
                     &mut receiver,
                     event_tx,
                     &mut deferred,
@@ -869,9 +934,10 @@ async fn dispatcher(
                 break;
             }
             DispatcherEvent::Command(Some(command)) => {
-                handle_command(
+                handle_file_command(
                     command,
                     &sender,
+                    role,
                     &mut receiver,
                     event_tx,
                     &mut deferred,
@@ -885,6 +951,7 @@ async fn dispatcher(
             handle_incoming(
                 cell,
                 &sender,
+                role,
                 &mut receiver,
                 event_tx,
                 &mut deferred,
@@ -899,6 +966,7 @@ async fn dispatcher(
 async fn handle_incoming(
     cell: RatchetCell,
     sender: &TunnelSender,
+    role: TunnelRole,
     receiver: &mut TunnelReceiver,
     event_tx: &mpsc::Sender<SessionEvent>,
     deferred: &mut VecDeque<RatchetCell>,
@@ -913,24 +981,23 @@ async fn handle_incoming(
             let _ = event_tx.send(SessionEvent::Chat(text)).await;
         }
         CELL_SAS_CONFIRM => {
-            gate.peer = true;
+            gate.confirm_peer();
             let _ = event_tx.send(SessionEvent::PeerSasConfirmed).await;
         }
         CELL_PANIC_WIPE => {
             let _ = event_tx.send(SessionEvent::PeerPanic).await;
         }
         CELL_FILE_OFFER => {
+            if cell.stream_id != peer_stream(role) {
+                return;
+            }
             if !gate.open() {
                 // Never run CDR or touch the vault before the SAS gate opens.
-                if let Ok(cell) = RatchetCell::new(CELL_FILE_REJECT, 1, Vec::new()) {
-                    let _ = sender.send(cell).await;
-                }
+                let _ = FileTransfer::reject(sender, role).await;
                 return;
             }
             if gate.files_accepted >= MAX_FILES_PER_SESSION {
-                if let Ok(cell) = RatchetCell::new(CELL_FILE_REJECT, 1, Vec::new()) {
-                    let _ = sender.send(cell).await;
-                }
+                let _ = FileTransfer::reject(sender, role).await;
                 let _ = event_tx
                     .send(SessionEvent::Notice(
                         "file budget exhausted for this session".to_owned(),
@@ -944,6 +1011,7 @@ async fn handle_incoming(
             match FileTransfer::receive_with(
                 sender,
                 receiver,
+                role,
                 Some(cell),
                 |size| size <= MAX_FILE_BYTES,
                 deferred,
@@ -951,15 +1019,34 @@ async fn handle_incoming(
             .await
             {
                 Ok((meta, payload)) => {
-                    let _ = event_tx
+                    let (persisted_tx, persisted_rx) = oneshot::channel();
+                    if event_tx
                         .send(SessionEvent::File {
                             name: meta.name,
                             kind: meta.kind,
                             width: meta.width,
                             height: meta.height,
                             payload: Arc::new(payload),
+                            persisted: persisted_tx,
                         })
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if tokio::time::timeout(FILE_PERSIST_TIMEOUT, persisted_rx)
+                        .await
+                        != Ok(Ok(()))
+                    {
+                        return;
+                    }
+                    if let Err(error) = FileTransfer::acknowledge(sender, role).await {
+                        let _ = event_tx
+                            .send(SessionEvent::Notice(format!(
+                                "file completion acknowledgement failed: {error}"
+                            )))
+                            .await;
+                    }
                 }
                 Err(NetError::Closed) => {}
                 Err(error) => {
@@ -975,13 +1062,11 @@ async fn handle_incoming(
     }
 }
 
-async fn handle_command(
+async fn handle_control_command(
     command: SessionCommand,
     sender: &TunnelSender,
-    receiver: &mut TunnelReceiver,
+    gate: &SasGate,
     event_tx: &mpsc::Sender<SessionEvent>,
-    deferred: &mut VecDeque<RatchetCell>,
-    gate: &mut SasGate,
 ) {
     match command {
         SessionCommand::SendChat(text) => {
@@ -1001,46 +1086,68 @@ async fn handle_command(
                 }
             }
         }
-        SessionCommand::SendFile {
-            name,
-            kind,
-            payload,
-        } => {
-            if !gate.open() {
-                let _ = event_tx
-                    .send(SessionEvent::Notice(
-                        "SAS not confirmed; file withheld".to_owned(),
-                    ))
-                    .await;
-                return;
-            }
-            match FileTransfer::send_with(
-                sender,
-                receiver,
-                &name,
-                kind,
-                payload.as_slice(),
-                deferred,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(NetError::Closed) => {}
-                Err(error) => {
-                    let _ = event_tx
-                        .send(SessionEvent::Notice(format!("file send failed: {error}")))
-                        .await;
-                }
-            }
-        }
         SessionCommand::SetGear(gear) => {
             let _ = sender.set_gear(gear).await;
         }
         SessionCommand::ConfirmSas => {
-            gate.local = true;
             if let Ok(cell) = RatchetCell::new(CELL_SAS_CONFIRM, 0, Vec::new()) {
-                let _ = sender.send(cell).await;
+                if sender.send(cell).await.is_ok() {
+                    gate.confirm_local();
+                }
             }
+        }
+        SessionCommand::SendFile { .. } => {
+            let _ = event_tx
+                .send(SessionEvent::Notice(
+                    "another file transfer is already in progress".to_owned(),
+                ))
+                .await;
+        }
+    }
+}
+
+async fn handle_file_command(
+    command: SessionCommand,
+    sender: &TunnelSender,
+    role: TunnelRole,
+    receiver: &mut TunnelReceiver,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    deferred: &mut VecDeque<RatchetCell>,
+    gate: &mut SasGate,
+) {
+    let SessionCommand::SendFile {
+        name,
+        kind,
+        payload,
+    } = command
+    else {
+        return;
+    };
+    if !gate.open() {
+        let _ = event_tx
+            .send(SessionEvent::Notice(
+                "SAS not confirmed; file withheld".to_owned(),
+            ))
+            .await;
+        return;
+    }
+    match FileTransfer::send_with(
+        sender,
+        receiver,
+        role,
+        &name,
+        kind,
+        payload.as_slice(),
+        deferred,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(NetError::Closed) => {}
+        Err(error) => {
+            let _ = event_tx
+                .send(SessionEvent::Notice(format!("file send failed: {error}")))
+                .await;
         }
     }
 }
@@ -1118,9 +1225,81 @@ fn is_bidi_control(character: char) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn chat_control_is_processed_while_a_file_waits_for_acceptance() {
+        let (local, remote) = tokio::io::duplex(1 << 20);
+        let root = [61u8; 32];
+        let (local_connection, local_tasks) = IsochronousTunnel::spawn(
+            local,
+            root,
+            TunnelRole::Initiator,
+            TunnelConfig {
+                gear: MetronomeGear::Burst,
+                frame_observer: None,
+            },
+        );
+        let (remote_connection, remote_tasks) = IsochronousTunnel::spawn(
+            remote,
+            root,
+            TunnelRole::Responder,
+            TunnelConfig {
+                gear: MetronomeGear::Burst,
+                frame_observer: None,
+            },
+        );
+        let (sender, mut receiver) = local_connection.split();
+        let (_remote_sender, mut remote_receiver) = remote_connection.split();
+        let mut file_gate = SasGate::default();
+        file_gate.confirm_local();
+        file_gate.confirm_peer();
+        let control_gate = file_gate.clone();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let control_event_tx = event_tx.clone();
+        let mut deferred = VecDeque::new();
+        let file_sender = sender.clone();
+        let file_task = tokio::spawn(async move {
+            handle_file_command(
+                SessionCommand::SendFile {
+                    name: "note.txt".to_owned(),
+                    kind: CdrKind::Text,
+                    payload: Arc::new(SecretVec::from_slice(b"file").expect("secret")),
+                },
+                &file_sender,
+                TunnelRole::Initiator,
+                &mut receiver,
+                &event_tx,
+                &mut deferred,
+                &mut file_gate,
+            )
+            .await;
+        });
+        let offer = tokio::time::timeout(Duration::from_secs(2), remote_receiver.recv())
+            .await
+            .expect("offer timeout")
+            .expect("offer");
+        assert_eq!(offer.cell_type, CELL_FILE_OFFER);
+
+        handle_control_command(
+            SessionCommand::SendChat("during transfer".to_owned()),
+            &sender,
+            &control_gate,
+            &control_event_tx,
+        )
+        .await;
+        let chat = tokio::time::timeout(Duration::from_secs(2), remote_receiver.recv())
+            .await
+            .expect("chat timeout")
+            .expect("chat");
+        assert_eq!(chat.cell_type, CELL_CHAT_MSG);
+        assert_eq!(chat.payload, b"during transfer");
+        file_task.abort();
+        local_tasks.abort();
+        remote_tasks.abort();
+    }
+
     #[test]
     fn panic_signals_are_bounded_and_coalesced() {
-        let (_command_tx, panic_tx, mut channels) = session_channels();
+        let (_command_tx, _control_tx, panic_tx, mut channels) = session_channels();
         panic_tx.try_send(()).expect("first panic");
         assert!(matches!(
             panic_tx.try_send(()),

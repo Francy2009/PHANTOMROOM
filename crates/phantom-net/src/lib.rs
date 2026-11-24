@@ -25,7 +25,10 @@ pub use cell::{
     CELL_TAG_LEN, CELL_WIRE_LEN,
 };
 pub use decoy_loop::{DecoyPeerActor, DecoyTasks, DECOY_DOCUMENT_COUNT};
-pub use file_transfer::{FileTransfer, ReceivedFile, MAX_FILE_BYTES};
+pub use file_transfer::{
+    FileTransfer, ReceivedFile, FILE_PERSIST_TIMEOUT, INITIATOR_FILE_STREAM, MAX_FILE_BYTES,
+    RESPONDER_FILE_STREAM,
+};
 pub use isochronous::{
     IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelReceiver, TunnelRole,
     TunnelSender, TunnelTasks, BALANCED_BYTES_PER_SEC, BURST_BYTES_PER_SEC, FILE_CHUNK_BYTES,
@@ -82,6 +85,8 @@ pub enum NetError {
     Backpressure,
     #[error("file transfer rejected: vault quota exhausted")]
     QuotaExhausted,
+    #[error("peer is busy with another file transfer")]
+    TransferBusy,
     #[error("file transfer hash mismatch")]
     HashMismatch,
     #[error("decoy actor could not be started")]

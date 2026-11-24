@@ -60,8 +60,10 @@ async fn wait_for_file(rx: &mut mpsc::Receiver<SessionEvent>) -> (String, CdrKin
                 name,
                 kind,
                 payload,
+                persisted,
                 ..
             } => {
+                persisted.send(()).expect("persist file");
                 return (
                     name,
                     kind,

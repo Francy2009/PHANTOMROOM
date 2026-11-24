@@ -690,15 +690,19 @@ impl PhantomApp {
                 width,
                 height,
                 payload,
+                persisted,
             } => {
                 match self
                     .state
                     .store_file(name.clone(), kind, width, height, payload)
                 {
-                    Ok(_) => self.state.add_chat(
-                        ChatParty::System,
-                        format!("file received and sanitised: {name}"),
-                    ),
+                    Ok(_) => {
+                        let _ = persisted.send(());
+                        self.state.add_chat(
+                            ChatParty::System,
+                            format!("file received and sanitised: {name}"),
+                        );
+                    }
                     Err(_) => self
                         .state
                         .add_chat(ChatParty::System, "file rejected: vault quota"),

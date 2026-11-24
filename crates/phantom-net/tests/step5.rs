@@ -177,11 +177,18 @@ async fn file_transfer_cdr_and_vault() {
             FileTransfer::send(
                 &host_sender,
                 &mut host_receiver,
+                TunnelRole::Initiator,
                 "image.png",
                 CdrKind::Png,
                 &png,
             ),
-            FileTransfer::receive(&joiner_sender, &mut joiner_receiver, &vault, 42),
+            FileTransfer::receive(
+                &joiner_sender,
+                &mut joiner_receiver,
+                TunnelRole::Responder,
+                &vault,
+                42,
+            ),
         )
     })
     .await
@@ -242,14 +249,26 @@ async fn decoy_session_is_protocol_indistinguishable() {
     let vault = Arc::new(Mutex::new(RamVault::new(1 << 20).expect("vault")));
     let first = tokio::time::timeout(
         Duration::from_secs(5),
-        FileTransfer::receive(&client_sender, &mut client_receiver, &vault, 1),
+        FileTransfer::receive(
+            &client_sender,
+            &mut client_receiver,
+            TunnelRole::Initiator,
+            &vault,
+            1,
+        ),
     )
     .await
     .expect("doc1 timeout")
     .expect("doc1");
     let second = tokio::time::timeout(
         Duration::from_secs(5),
-        FileTransfer::receive(&client_sender, &mut client_receiver, &vault, 2),
+        FileTransfer::receive(
+            &client_sender,
+            &mut client_receiver,
+            TunnelRole::Initiator,
+            &vault,
+            2,
+        ),
     )
     .await
     .expect("doc2 timeout")

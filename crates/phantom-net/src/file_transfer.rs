@@ -15,9 +15,9 @@ use phantom_crypto::pq_ratchet::{
 use phantom_mem::{RamVault, SecretVec, VaultError};
 use phantom_wasm_cdr::{CdrEngine, CdrKind};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
-use crate::isochronous::{TunnelReceiver, TunnelSender, FILE_CHUNK_BYTES};
+use crate::isochronous::{TunnelReceiver, TunnelSender, TunnelRole, FILE_CHUNK_BYTES};
 use crate::NetError;
 
 /// Maximum accepted file size (matches the CDR input budget).
@@ -35,10 +35,34 @@ pub const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for the next file chunk or the completion acknowledgement.
 pub const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Timeout for the receiving application to persist a sanitised file.
+pub const FILE_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Timeout for the initial offer while a file is expected.
 pub const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(30);
 
-const STREAM_ID: u32 = 1;
+/// Transfer identifier used by the tunnel initiator.
+pub const INITIATOR_FILE_STREAM: u32 = 1;
+/// Transfer identifier used by the tunnel responder.
+pub const RESPONDER_FILE_STREAM: u32 = 2;
+
+const REJECT_BUSY: &[u8] = b"busy";
+
+/// Returns the nonzero transfer stream owned by this tunnel role.
+pub const fn local_stream(role: TunnelRole) -> u32 {
+    match role {
+        TunnelRole::Initiator => INITIATOR_FILE_STREAM,
+        TunnelRole::Responder => RESPONDER_FILE_STREAM,
+    }
+}
+
+/// Returns the nonzero transfer stream owned by the remote tunnel role.
+pub const fn peer_stream(role: TunnelRole) -> u32 {
+    match role {
+        TunnelRole::Initiator => RESPONDER_FILE_STREAM,
+        TunnelRole::Responder => INITIATOR_FILE_STREAM,
+    }
+}
 
 /// Buffers a non-file cell for later dispatch, enforcing a hard bound.
 fn defer(deferred: &mut VecDeque<RatchetCell>, cell: RatchetCell) -> Result<(), NetError> {
@@ -47,6 +71,12 @@ fn defer(deferred: &mut VecDeque<RatchetCell>, cell: RatchetCell) -> Result<(), 
     }
     deferred.push_back(cell);
     Ok(())
+}
+
+/// Preserves a panic even when the ordinary deferred-cell budget is exhausted.
+fn defer_panic(deferred: &mut VecDeque<RatchetCell>, cell: RatchetCell) {
+    debug_assert_eq!(cell.cell_type, CELL_PANIC_WIPE);
+    deferred.push_front(cell);
 }
 
 /// Receives one cell with a deadline so a stalled peer cannot freeze the
@@ -93,10 +123,15 @@ impl FileTransfer {
     /// Used by the decoy peer, which must keep the conversation plausible.
     pub(crate) async fn send_unacknowledged(
         sender: &TunnelSender,
+        role: TunnelRole,
         name: &str,
         kind: CdrKind,
         bytes: &[u8],
     ) -> Result<(), NetError> {
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(NetError::MalformedFrame);
+        }
+        let stream_id = local_stream(role);
         let hash = *blake3::hash(bytes).as_bytes();
         let offer = FileOffer {
             name: sanitize_name(name),
@@ -105,11 +140,11 @@ impl FileTransfer {
             kind: kind.code(),
         };
         let payload = postcard::to_allocvec(&offer).map_err(|_| NetError::MalformedFrame)?;
-        send_cell(sender, CELL_FILE_OFFER, payload).await?;
+        send_cell(sender, CELL_FILE_OFFER, stream_id, payload).await?;
         for chunk in bytes.chunks(FILE_CHUNK_BYTES) {
-            send_cell(sender, CELL_FILE_CHUNK, chunk.to_vec()).await?;
+            send_cell(sender, CELL_FILE_CHUNK, stream_id, chunk.to_vec()).await?;
         }
-        send_cell(sender, CELL_FILE_COMPLETE, Vec::new()).await?;
+        send_control(sender, CELL_FILE_COMPLETE, stream_id).await?;
         Ok(())
     }
 
@@ -117,12 +152,13 @@ impl FileTransfer {
     pub async fn send(
         sender: &TunnelSender,
         receiver: &mut TunnelReceiver,
+        role: TunnelRole,
         name: &str,
         kind: CdrKind,
         bytes: &[u8],
     ) -> Result<[u8; 32], NetError> {
         let mut deferred = VecDeque::new();
-        Self::send_with(sender, receiver, name, kind, bytes, &mut deferred).await
+        Self::send_with(sender, receiver, role, name, kind, bytes, &mut deferred).await
     }
 
     /// Sends a file, forwarding non-file cells to `deferred`.
@@ -132,6 +168,7 @@ impl FileTransfer {
     pub async fn send_with(
         sender: &TunnelSender,
         receiver: &mut TunnelReceiver,
+        role: TunnelRole,
         name: &str,
         kind: CdrKind,
         bytes: &[u8],
@@ -140,6 +177,7 @@ impl FileTransfer {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(NetError::MalformedFrame);
         }
+        let stream_id = local_stream(role);
         let hash = *blake3::hash(bytes).as_bytes();
         let offer = FileOffer {
             name: sanitize_name(name),
@@ -148,35 +186,60 @@ impl FileTransfer {
             kind: kind.code(),
         };
         let payload = postcard::to_allocvec(&offer).map_err(|_| NetError::MalformedFrame)?;
-        send_cell(sender, CELL_FILE_OFFER, payload).await?;
+        send_cell(sender, CELL_FILE_OFFER, stream_id, payload).await?;
 
         loop {
             let cell = recv_with_timeout(receiver, FILE_ACCEPT_TIMEOUT).await?;
             match cell.cell_type {
-                CELL_FILE_ACCEPT => break,
-                CELL_FILE_REJECT => return Err(NetError::QuotaExhausted),
-                _ => {
-                    let panic = cell.cell_type == CELL_PANIC_WIPE;
-                    defer(deferred, cell)?;
-                    if panic {
-                        return Err(NetError::Closed);
-                    }
+                CELL_FILE_ACCEPT if cell.stream_id == stream_id && cell.payload.is_empty() => break,
+                CELL_FILE_REJECT if cell.stream_id == stream_id && cell.payload.is_empty() => {
+                    return Err(NetError::QuotaExhausted);
                 }
+                CELL_FILE_REJECT
+                    if cell.stream_id == stream_id && cell.payload == REJECT_BUSY =>
+                {
+                    return Err(NetError::TransferBusy);
+                }
+                CELL_FILE_OFFER if cell.stream_id == peer_stream(role) => {
+                    send_cell(sender, CELL_FILE_REJECT, cell.stream_id, REJECT_BUSY.to_vec())
+                        .await?;
+                    return Err(NetError::TransferBusy);
+                }
+                CELL_FILE_ACCEPT | CELL_FILE_REJECT if cell.stream_id == stream_id => {
+                    return Err(NetError::MalformedFrame);
+                }
+                CELL_PANIC_WIPE => {
+                    defer_panic(deferred, cell);
+                    return Err(NetError::Closed);
+                }
+                _ => defer(deferred, cell)?,
             }
         }
 
         for chunk in bytes.chunks(FILE_CHUNK_BYTES) {
-            send_cell(sender, CELL_FILE_CHUNK, chunk.to_vec()).await?;
+            send_cell(sender, CELL_FILE_CHUNK, stream_id, chunk.to_vec()).await?;
         }
-        send_cell(sender, CELL_FILE_COMPLETE, Vec::new()).await?;
+        send_control(sender, CELL_FILE_COMPLETE, stream_id).await?;
 
         loop {
             let cell = recv_with_timeout(receiver, FILE_CHUNK_TIMEOUT).await?;
             match cell.cell_type {
-                CELL_FILE_COMPLETE => break,
+                CELL_FILE_COMPLETE
+                    if cell.stream_id == stream_id && cell.payload.is_empty() =>
+                {
+                    break;
+                }
+                CELL_FILE_OFFER if cell.stream_id == peer_stream(role) => {
+                    send_cell(sender, CELL_FILE_REJECT, cell.stream_id, REJECT_BUSY.to_vec())
+                        .await?;
+                    return Err(NetError::TransferBusy);
+                }
                 CELL_PANIC_WIPE => {
-                    defer(deferred, cell)?;
+                    defer_panic(deferred, cell);
                     return Err(NetError::Closed);
+                }
+                CELL_FILE_COMPLETE if cell.stream_id == stream_id => {
+                    return Err(NetError::MalformedFrame);
                 }
                 _ => defer(deferred, cell)?,
             }
@@ -188,6 +251,7 @@ impl FileTransfer {
     pub async fn receive(
         sender: &TunnelSender,
         receiver: &mut TunnelReceiver,
+        role: TunnelRole,
         vault: &Mutex<RamVault>,
         id: u64,
     ) -> Result<ReceivedFile, NetError> {
@@ -195,6 +259,7 @@ impl FileTransfer {
         let (meta, payload) = Self::receive_with(
             sender,
             receiver,
+            role,
             None,
             |size| {
                 vault
@@ -214,16 +279,29 @@ impl FileTransfer {
                     _ => NetError::VaultFailed,
                 })?;
         }
+        Self::acknowledge(sender, role).await?;
         Ok(ReceivedFile { id, ..meta })
+    }
+
+    /// Rejects an offered file on the peer's transfer stream.
+    pub async fn reject(sender: &TunnelSender, role: TunnelRole) -> Result<(), NetError> {
+        send_control(sender, CELL_FILE_REJECT, peer_stream(role)).await
+    }
+
+    /// Acknowledges a received file after the caller has persisted its payload.
+    pub async fn acknowledge(sender: &TunnelSender, role: TunnelRole) -> Result<(), NetError> {
+        send_control(sender, CELL_FILE_COMPLETE, peer_stream(role)).await
     }
 
     /// Receives a file and returns its sanitised payload instead of storing it.
     ///
     /// `first` may carry a `FILE_OFFER` cell already read by the caller.
-    /// Non-file cells are pushed to `deferred` for later dispatch.
+    /// Non-file cells are pushed to `deferred` for later dispatch. The caller
+    /// must send the completion acknowledgement after persisting the payload.
     pub async fn receive_with<F>(
         sender: &TunnelSender,
         receiver: &mut TunnelReceiver,
+        role: TunnelRole,
         first: Option<RatchetCell>,
         can_fit: F,
         deferred: &mut VecDeque<RatchetCell>,
@@ -231,72 +309,80 @@ impl FileTransfer {
     where
         F: FnOnce(usize) -> bool,
     {
+        let expected_stream = peer_stream(role);
         let offer = match first {
-            Some(cell) if cell.cell_type == CELL_FILE_OFFER => {
+            Some(cell)
+                if cell.cell_type == CELL_FILE_OFFER && cell.stream_id == expected_stream =>
+            {
                 postcard::from_bytes::<FileOffer>(&cell.payload)
                     .map_err(|_| NetError::MalformedFrame)?
             }
             Some(cell) => {
+                if cell.cell_type == CELL_PANIC_WIPE {
+                    defer_panic(deferred, cell);
+                    return Err(NetError::Closed);
+                }
                 defer(deferred, cell)?;
-                read_offer(receiver, deferred).await?
+                read_offer(receiver, role, deferred).await?
             }
-            None => read_offer(receiver, deferred).await?,
+            None => read_offer(receiver, role, deferred).await?,
         };
         let kind = CdrKind::from_code(offer.kind).ok_or(NetError::CdrRejected)?;
         let size = usize::try_from(offer.size).map_err(|_| NetError::MalformedFrame)?;
         if size > MAX_FILE_BYTES || !can_fit(size) {
-            send_cell(sender, CELL_FILE_REJECT, Vec::new()).await?;
+            send_control(sender, CELL_FILE_REJECT, expected_stream).await?;
             return Err(NetError::QuotaExhausted);
         }
-        send_cell(sender, CELL_FILE_ACCEPT, Vec::new()).await?;
+        send_control(sender, CELL_FILE_ACCEPT, expected_stream).await?;
 
-        let mut data = Vec::with_capacity(size);
+        let mut data = Zeroizing::new(Vec::with_capacity(size));
         loop {
             let cell = recv_with_timeout(receiver, FILE_CHUNK_TIMEOUT).await?;
             if cell.cell_type == CELL_PANIC_WIPE {
-                defer(deferred, cell)?;
-                data.zeroize();
+                defer_panic(deferred, cell);
                 return Err(NetError::Closed);
             }
-            if cell.stream_id != STREAM_ID {
+            if cell.stream_id != expected_stream {
                 defer(deferred, cell)?;
                 continue;
             }
             match cell.cell_type {
                 CELL_FILE_CHUNK => {
-                    if data.len().saturating_add(cell.payload.len()) > MAX_FILE_BYTES {
-                        data.zeroize();
-                        send_cell(sender, CELL_FILE_REJECT, Vec::new()).await?;
+                    if data.len().saturating_add(cell.payload.len()) > size {
+                        send_control(sender, CELL_FILE_REJECT, expected_stream).await?;
                         return Err(NetError::MalformedFrame);
                     }
                     data.extend_from_slice(&cell.payload);
                 }
-                CELL_FILE_COMPLETE => break,
-                CELL_FILE_REJECT => {
-                    data.zeroize();
+                CELL_FILE_COMPLETE if cell.payload.is_empty() => break,
+                CELL_FILE_COMPLETE => {
+                    send_control(sender, CELL_FILE_REJECT, expected_stream).await?;
+                    return Err(NetError::MalformedFrame);
+                }
+                CELL_FILE_REJECT if cell.payload.is_empty() => {
                     return Err(NetError::QuotaExhausted);
+                }
+                CELL_FILE_REJECT => {
+                    send_control(sender, CELL_FILE_REJECT, expected_stream).await?;
+                    return Err(NetError::MalformedFrame);
                 }
                 _ => defer(deferred, cell)?,
             }
         }
 
         if data.len() != size || *blake3::hash(&data).as_bytes() != offer.hash {
-            data.zeroize();
-            send_cell(sender, CELL_FILE_REJECT, Vec::new()).await?;
+            send_control(sender, CELL_FILE_REJECT, expected_stream).await?;
             return Err(NetError::HashMismatch);
         }
 
         let output = match CdrEngine::sanitize(&data, kind) {
             Ok(output) => output,
             Err(_) => {
-                data.zeroize();
-                send_cell(sender, CELL_FILE_REJECT, Vec::new()).await?;
+                send_control(sender, CELL_FILE_REJECT, expected_stream).await?;
                 return Err(NetError::CdrRejected);
             }
         };
-        data.zeroize();
 
-        send_cell(sender, CELL_FILE_COMPLETE, Vec::new()).await?;
         Ok((
             ReceivedFile {
                 id: 0,
@@ -313,11 +399,17 @@ impl FileTransfer {
 
 async fn read_offer(
     receiver: &mut TunnelReceiver,
+    role: TunnelRole,
     deferred: &mut VecDeque<RatchetCell>,
 ) -> Result<FileOffer, NetError> {
+    let expected_stream = peer_stream(role);
     loop {
         let cell = recv_with_timeout(receiver, FILE_OFFER_TIMEOUT).await?;
-        if cell.cell_type == CELL_FILE_OFFER {
+        if cell.cell_type == CELL_PANIC_WIPE {
+            defer_panic(deferred, cell);
+            return Err(NetError::Closed);
+        }
+        if cell.cell_type == CELL_FILE_OFFER && cell.stream_id == expected_stream {
             return postcard::from_bytes::<FileOffer>(&cell.payload)
                 .map_err(|_| NetError::MalformedFrame);
         }
@@ -325,10 +417,26 @@ async fn read_offer(
     }
 }
 
-async fn send_cell(sender: &TunnelSender, cell_type: u8, payload: Vec<u8>) -> Result<(), NetError> {
+async fn send_cell(
+    sender: &TunnelSender,
+    cell_type: u8,
+    stream_id: u32,
+    payload: Vec<u8>,
+) -> Result<(), NetError> {
+    if stream_id == 0 {
+        return Err(NetError::MalformedFrame);
+    }
     let cell =
-        RatchetCell::new(cell_type, STREAM_ID, payload).map_err(|_| NetError::RatchetFailed)?;
+        RatchetCell::new(cell_type, stream_id, payload).map_err(|_| NetError::RatchetFailed)?;
     sender.send(cell).await
+}
+
+async fn send_control(
+    sender: &TunnelSender,
+    cell_type: u8,
+    stream_id: u32,
+) -> Result<(), NetError> {
+    send_cell(sender, cell_type, stream_id, Vec::new()).await
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -350,9 +458,267 @@ fn sanitize_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use phantom_crypto::pq_ratchet::CELL_CHAT_MSG;
+    use phantom_crypto::pq_ratchet::{
+        CELL_CHAT_MSG, CELL_FILE_ACCEPT, CELL_FILE_COMPLETE, CELL_FILE_OFFER, CELL_PANIC_WIPE,
+    };
+    use tokio::io::duplex;
 
     use super::*;
+    use crate::isochronous::{IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelTasks};
+
+    fn tunnels(
+        root: u8,
+    ) -> (
+        TunnelSender,
+        TunnelReceiver,
+        TunnelSender,
+        TunnelReceiver,
+        TunnelTasks,
+        TunnelTasks,
+    ) {
+        let (initiator, responder) = duplex(1 << 20);
+        let (initiator_connection, initiator_tasks) = IsochronousTunnel::spawn(
+            initiator,
+            [root; 32],
+            TunnelRole::Initiator,
+            TunnelConfig {
+                gear: MetronomeGear::Burst,
+                frame_observer: None,
+            },
+        );
+        let (responder_connection, responder_tasks) = IsochronousTunnel::spawn(
+            responder,
+            [root; 32],
+            TunnelRole::Responder,
+            TunnelConfig {
+                gear: MetronomeGear::Burst,
+                frame_observer: None,
+            },
+        );
+        let (initiator_sender, initiator_receiver) = initiator_connection.split();
+        let (responder_sender, responder_receiver) = responder_connection.split();
+        (
+            initiator_sender,
+            initiator_receiver,
+            responder_sender,
+            responder_receiver,
+            initiator_tasks,
+            responder_tasks,
+        )
+    }
+
+    async fn assert_no_completion(receiver: &mut TunnelReceiver) {
+        let result = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                let cell = receiver.recv().await.expect("tunnel closed");
+                assert_ne!(cell.cell_type, CELL_FILE_COMPLETE, "premature completion");
+            }
+        })
+        .await;
+        assert!(result.is_err(), "completion was acknowledged early");
+    }
+
+    #[test]
+    fn transfer_streams_are_nonzero_and_role_separated() {
+        assert_ne!(local_stream(TunnelRole::Initiator), 0);
+        assert_ne!(local_stream(TunnelRole::Responder), 0);
+        assert_ne!(
+            local_stream(TunnelRole::Initiator),
+            local_stream(TunnelRole::Responder)
+        );
+        assert_eq!(
+            peer_stream(TunnelRole::Initiator),
+            local_stream(TunnelRole::Responder)
+        );
+        assert_eq!(
+            peer_stream(TunnelRole::Responder),
+            local_stream(TunnelRole::Initiator)
+        );
+    }
+
+    #[test]
+    fn panic_bypasses_a_full_deferred_queue() {
+        let mut deferred = VecDeque::new();
+        for _ in 0..MAX_DEFERRED_CELLS {
+            deferred.push_back(RatchetCell::new(CELL_CHAT_MSG, 0, Vec::new()).expect("chat"));
+        }
+        let panic = RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("panic");
+        defer_panic(&mut deferred, panic);
+        assert_eq!(deferred.len(), MAX_DEFERRED_CELLS + 1);
+        assert_eq!(deferred.front().map(|cell| cell.cell_type), Some(CELL_PANIC_WIPE));
+    }
+
+    #[tokio::test]
+    async fn receive_does_not_acknowledge_before_the_caller_persists() {
+        let (
+            initiator_sender,
+            mut initiator_receiver,
+            responder_sender,
+            mut responder_receiver,
+            initiator_tasks,
+            responder_tasks,
+        ) = tunnels(31);
+        let mut deferred = VecDeque::new();
+        let (sent, received) = tokio::join!(
+            FileTransfer::send_unacknowledged(
+                &initiator_sender,
+                TunnelRole::Initiator,
+                "note.txt",
+                CdrKind::Text,
+                b"secret",
+            ),
+            FileTransfer::receive_with(
+                &responder_sender,
+                &mut responder_receiver,
+                TunnelRole::Responder,
+                None,
+                |_| true,
+                &mut deferred,
+            )
+        );
+        sent.expect("send");
+        received.expect("receive");
+        assert_no_completion(&mut initiator_receiver).await;
+
+        FileTransfer::acknowledge(&responder_sender, TunnelRole::Responder)
+            .await
+            .expect("acknowledge");
+        let ack = tokio::time::timeout(Duration::from_secs(2), initiator_receiver.recv())
+            .await
+            .expect("ack timeout")
+            .expect("ack");
+        assert_eq!(ack.cell_type, CELL_FILE_COMPLETE);
+        assert_eq!(ack.stream_id, INITIATOR_FILE_STREAM);
+        initiator_tasks.abort();
+        responder_tasks.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_vault_insert_does_not_acknowledge_the_file() {
+        let (
+            initiator_sender,
+            mut initiator_receiver,
+            responder_sender,
+            mut responder_receiver,
+            initiator_tasks,
+            responder_tasks,
+        ) = tunnels(32);
+        let vault = Mutex::new(RamVault::new(1 << 20).expect("vault"));
+        vault.lock().expect("vault lock").wipe();
+        let (sent, received) = tokio::join!(
+            FileTransfer::send_unacknowledged(
+                &initiator_sender,
+                TunnelRole::Initiator,
+                "note.txt",
+                CdrKind::Text,
+                b"secret",
+            ),
+            FileTransfer::receive(
+                &responder_sender,
+                &mut responder_receiver,
+                TunnelRole::Responder,
+                &vault,
+                7,
+            )
+        );
+        sent.expect("send");
+        assert!(matches!(received, Err(NetError::VaultFailed)));
+        assert_no_completion(&mut initiator_receiver).await;
+        initiator_tasks.abort();
+        responder_tasks.abort();
+    }
+
+    #[tokio::test]
+    async fn sender_ignores_control_cells_for_the_opposite_direction() {
+        let (
+            initiator_sender,
+            mut initiator_receiver,
+            responder_sender,
+            mut responder_receiver,
+            initiator_tasks,
+            responder_tasks,
+        ) = tunnels(33);
+        let responder = tokio::spawn(async move {
+            let offer = responder_receiver.recv().await.expect("offer");
+            assert_eq!(offer.cell_type, CELL_FILE_OFFER);
+            assert_eq!(offer.stream_id, INITIATOR_FILE_STREAM);
+            send_control(&responder_sender, CELL_FILE_ACCEPT, RESPONDER_FILE_STREAM)
+                .await
+                .expect("wrong-direction accept");
+            send_control(&responder_sender, CELL_FILE_ACCEPT, INITIATOR_FILE_STREAM)
+                .await
+                .expect("accept");
+            loop {
+                let cell = responder_receiver.recv().await.expect("file cell");
+                if cell.cell_type == CELL_FILE_COMPLETE {
+                    assert_eq!(cell.stream_id, INITIATOR_FILE_STREAM);
+                    break;
+                }
+            }
+            send_control(&responder_sender, CELL_FILE_COMPLETE, RESPONDER_FILE_STREAM)
+                .await
+                .expect("wrong-direction completion");
+            send_control(&responder_sender, CELL_FILE_COMPLETE, INITIATOR_FILE_STREAM)
+                .await
+                .expect("completion");
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            FileTransfer::send(
+                &initiator_sender,
+                &mut initiator_receiver,
+                TunnelRole::Initiator,
+                "note.txt",
+                CdrKind::Text,
+                b"secret",
+            ),
+        )
+        .await
+        .expect("transfer timeout")
+        .expect("transfer");
+        assert_eq!(result, *blake3::hash(b"secret").as_bytes());
+        responder.await.expect("responder");
+        initiator_tasks.abort();
+        responder_tasks.abort();
+    }
+
+    #[tokio::test]
+    async fn simultaneous_sends_fail_fast_instead_of_deadlocking() {
+        let (
+            initiator_sender,
+            mut initiator_receiver,
+            responder_sender,
+            mut responder_receiver,
+            initiator_tasks,
+            responder_tasks,
+        ) = tunnels(34);
+        let (initiator, responder) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                FileTransfer::send(
+                    &initiator_sender,
+                    &mut initiator_receiver,
+                    TunnelRole::Initiator,
+                    "initiator.txt",
+                    CdrKind::Text,
+                    b"initiator",
+                ),
+                FileTransfer::send(
+                    &responder_sender,
+                    &mut responder_receiver,
+                    TunnelRole::Responder,
+                    "responder.txt",
+                    CdrKind::Text,
+                    b"responder",
+                ),
+            )
+        })
+        .await
+        .expect("simultaneous transfer timeout");
+        assert!(matches!(initiator, Err(NetError::TransferBusy)));
+        assert!(matches!(responder, Err(NetError::TransferBusy)));
+        initiator_tasks.abort();
+        responder_tasks.abort();
+    }
 
     #[test]
     fn deferred_queue_is_bounded() {
