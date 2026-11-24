@@ -171,6 +171,7 @@ fn continuous_pq_ratchet_1000_cells_with_three_rekeys() {
 
         for response in responses {
             assert_eq!(response.len(), CELL_WIRE_LEN);
+            assert!(joiner.control_sent(&response));
             let outcome = host.decrypt(&response).expect("host decrypt response");
             assert_eq!(outcome.cell.cell_type, CELL_RATCHET_KEM_RESP);
             assert_eq!(outcome.cell.payload.len(), 1120);

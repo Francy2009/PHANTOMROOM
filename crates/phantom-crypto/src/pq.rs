@@ -2,7 +2,7 @@
 
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, KeyExport};
 use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768};
-use x25519_dalek::{EphemeralSecret, PublicKey};
+use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 pub(crate) fn generate_keypair() -> (DecapsulationKey<MlKem768>, Vec<u8>) {
@@ -32,6 +32,20 @@ pub(crate) fn decapsulate(dk: &DecapsulationKey<MlKem768>, ct: &[u8]) -> Option<
 }
 
 pub(crate) fn x25519_shared(secret: EphemeralSecret, public: [u8; 32]) -> Option<[u8; 32]> {
+    let shared = secret.diffie_hellman(&PublicKey::from(public));
+    let bytes = shared.to_bytes();
+    if bytes.iter().all(|byte| *byte == 0) {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+pub(crate) fn x25519_shared_bytes(
+    secret: &[u8; 32],
+    public: [u8; 32],
+) -> Option<[u8; 32]> {
+    let secret = StaticSecret::from(*secret);
     let shared = secret.diffie_hellman(&PublicKey::from(public));
     let bytes = shared.to_bytes();
     if bytes.iter().all(|byte| *byte == 0) {

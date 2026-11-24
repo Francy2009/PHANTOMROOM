@@ -7,14 +7,15 @@
 //! with `0x04 RATCHET_KEM_RESP`. A fresh X25519 + ML-KEM-768 shared secret is
 //! mixed into the root key of both flows without pausing traffic.
 //!
-//! During a re-key both peers keep the previous receive chain as a fallback, so
-//! cells already in flight under the old chain are still accepted. The old
-//! chain is dropped as soon as a cell under the new chain authenticates.
+//! During a re-key both peers keep the previous receive chain and a bounded
+//! skipped-key window, so cells already in flight under the old chain are still
+//! accepted without permitting unbounded reordering or replay.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ml_kem::{DecapsulationKey, MlKem768};
-use x25519_dalek::{EphemeralSecret, PublicKey};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead;
@@ -83,8 +84,20 @@ pub const KDF_CONTEXT_CHAIN_R2I: &str = "phantomroom 2026 ratchet chain r2i v1";
 /// Domain separation context for root-key mixing.
 pub const KDF_CONTEXT_ROOT: &str = "phantomroom 2026 ratchet root v1";
 
+/// Domain separation context for the retained re-key root.
+pub const KDF_CONTEXT_REKEY_ROOT: &str = "phantomroom 2026 ratchet rekey root v1";
+
+/// Domain separation context for fresh chain seeds.
+pub const KDF_CONTEXT_CHAIN_SEED: &str = "phantomroom 2026 ratchet chain seed v1";
+
 /// Domain separation context for the re-key transcript.
 pub const KDF_CONTEXT_REKEY_TRANSCRIPT: &str = "phantomroom 2026 ratchet rekey transcript v1";
+
+/// Maximum out-of-order message keys retained per receive chain.
+pub const MAX_SKIPPED_MESSAGE_KEYS: usize = 32;
+
+/// Maximum time allowed for a re-key response.
+pub const REKEY_TIMEOUT_SECS: u64 = 30;
 
 const CELL_AAD: &[u8] = b"phantomroom-ratchet-cell-v1";
 const INIT_PAYLOAD_LEN: usize = X25519_PUBLIC_KEY_LEN + MLKEM768_ENCAPS_KEY_LEN;
@@ -160,62 +173,163 @@ enum Role {
 
 struct ChainState {
     chain_key: Zeroizing<[u8; 32]>,
+    index: u64,
 }
 
 impl ChainState {
     fn new(chain_key: Zeroizing<[u8; 32]>) -> Self {
-        Self { chain_key }
+        Self { chain_key, index: 0 }
     }
 
-    fn derive_message(&self) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-        let message = blake3::derive_key(KDF_CONTEXT_MESSAGE, &self.chain_key[..]);
-        let next = blake3::derive_key(KDF_CONTEXT_CHAIN, &self.chain_key[..]);
-        (Zeroizing::new(message), Zeroizing::new(next))
+    fn message_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut material = Zeroizing::new([0u8; 40]);
+        material[..32].copy_from_slice(&self.chain_key[..]);
+        material[32..].copy_from_slice(&self.index.to_le_bytes());
+        Zeroizing::new(blake3::derive_key(KDF_CONTEXT_MESSAGE, &material[..]))
     }
 
-    fn commit(&mut self, next: Zeroizing<[u8; 32]>) {
-        self.chain_key = next;
+    fn advance(&self) -> Self {
+        Self {
+            chain_key: Zeroizing::new(blake3::derive_key(KDF_CONTEXT_CHAIN, &self.chain_key[..])),
+            index: self.index.wrapping_add(1),
+        }
     }
 }
 
+struct RecvChain {
+    state: ChainState,
+    skipped: VecDeque<Zeroizing<[u8; 32]>>,
+}
+
+impl RecvChain {
+    fn new(state: ChainState) -> Self {
+        Self {
+            state,
+            skipped: VecDeque::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChainSelection {
+    Primary,
+    Previous,
+}
+
+struct RecvCandidate {
+    plaintext: Zeroizing<[u8; CELL_CIPHERTEXT_LEN]>,
+    selection: ChainSelection,
+    next: Option<ChainState>,
+    skipped: Vec<Zeroizing<[u8; 32]>>,
+    existing_skipped: Option<usize>,
+}
+
 struct RecvState {
-    primary: ChainState,
-    previous: Option<ChainState>,
+    primary: RecvChain,
+    previous: Option<RecvChain>,
 }
 
 impl RecvState {
     fn new(primary: ChainState) -> Self {
         Self {
-            primary,
+            primary: RecvChain::new(primary),
             previous: None,
         }
     }
 
-    fn try_decrypt(&mut self, wire: &[u8]) -> Result<[u8; CELL_CIPHERTEXT_LEN], RatchetError> {
-        if let Some((plaintext, next)) = decrypt_with_chain(&self.primary, wire) {
-            self.primary.commit(next);
-            self.previous = None;
-            return Ok(plaintext);
+    fn try_decrypt_candidate(&self, wire: &[u8]) -> Result<RecvCandidate, RatchetError> {
+        if let Some(candidate) = try_chain_candidate(&self.primary, ChainSelection::Primary, wire) {
+            return Ok(candidate);
         }
-        if let Some(previous) = self.previous.as_mut() {
-            if let Some((plaintext, next)) = decrypt_with_chain(previous, wire) {
-                previous.commit(next);
-                return Ok(plaintext);
+        if let Some(previous) = &self.previous {
+            if let Some(candidate) =
+                try_chain_candidate(previous, ChainSelection::Previous, wire)
+            {
+                return Ok(candidate);
             }
         }
         Err(RatchetError::AuthenticationFailed)
     }
 
+    fn commit(&mut self, candidate: RecvCandidate) {
+        let chain = match candidate.selection {
+            ChainSelection::Primary => &mut self.primary,
+            ChainSelection::Previous => self.previous.as_mut().expect("previous chain exists"),
+        };
+        if let Some(index) = candidate.existing_skipped {
+            chain.skipped.remove(index);
+        } else {
+            if let Some(next) = candidate.next {
+                chain.state = next;
+            }
+            chain.skipped.extend(candidate.skipped);
+        }
+    }
+
     fn switch_to(&mut self, new_primary: ChainState) {
-        let old = std::mem::replace(&mut self.primary, new_primary);
+        let old = std::mem::replace(&mut self.primary, RecvChain::new(new_primary));
         self.previous = Some(old);
     }
 }
 
+fn try_chain_candidate(
+    chain: &RecvChain,
+    selection: ChainSelection,
+    wire: &[u8],
+) -> Option<RecvCandidate> {
+    for (index, key) in chain.skipped.iter().enumerate() {
+        if let Ok(plaintext) = decrypt_wire(key, wire) {
+            return Some(RecvCandidate {
+                plaintext: Zeroizing::new(plaintext),
+                selection,
+                next: None,
+                skipped: Vec::new(),
+                existing_skipped: Some(index),
+            });
+        }
+    }
+
+    let mut message_key = chain.state.message_key();
+    let mut next = chain.state.advance();
+    let mut skipped = Vec::new();
+    for offset in 0..=MAX_SKIPPED_MESSAGE_KEYS {
+        if let Ok(plaintext) = decrypt_wire(&message_key, wire) {
+            return Some(RecvCandidate {
+                plaintext: Zeroizing::new(plaintext),
+                selection,
+                next: Some(next),
+                skipped,
+                existing_skipped: None,
+            });
+        }
+        if offset == MAX_SKIPPED_MESSAGE_KEYS {
+            break;
+        }
+        if chain.skipped.len() + skipped.len() < MAX_SKIPPED_MESSAGE_KEYS {
+            skipped.push(Zeroizing::new(*message_key));
+        }
+        let following = next.advance();
+        message_key = next.message_key();
+        next = following;
+    }
+    None
+}
+
 struct InitiatorRekey {
-    x_secret: EphemeralSecret,
+    x_secret: Zeroizing<[u8; 32]>,
     mlkem_dk: DecapsulationKey<MlKem768>,
     init_wire: Vec<u8>,
+    started_at: Instant,
+}
+
+struct RekeyActivation {
+    root_key: Zeroizing<[u8; 32]>,
+    chain_seed: Zeroizing<[u8; 32]>,
+}
+
+struct PendingActivation {
+    response_wire: Vec<u8>,
+    activation: RekeyActivation,
 }
 
 /// Outcome of decrypting one wire cell.
@@ -237,6 +351,7 @@ pub struct PqDoubleRatchet {
     cells_since_rekey: u64,
     last_rekey: Instant,
     pending_rekey: Option<InitiatorRekey>,
+    pending_activation: Option<PendingActivation>,
 }
 
 impl PqDoubleRatchet {
@@ -253,16 +368,26 @@ impl PqDoubleRatchet {
     }
 
     fn new_with_role(root_key: [u8; 32], role: Role) -> Self {
-        let (send_key, recv_key) = initial_chain_keys(&root_key, role);
+        let handshake_root = Zeroizing::new(root_key);
+        let rekey_root = Zeroizing::new(blake3::derive_key(
+            KDF_CONTEXT_REKEY_ROOT,
+            &handshake_root[..],
+        ));
+        let chain_seed = Zeroizing::new(blake3::derive_key(
+            KDF_CONTEXT_CHAIN_SEED,
+            &handshake_root[..],
+        ));
+        let (send_key, recv_key) = initial_chain_keys(&chain_seed, role);
         Self {
             role,
-            root_key: Zeroizing::new(root_key),
+            root_key: rekey_root,
             send: ChainState::new(send_key),
             recv: RecvState::new(ChainState::new(recv_key)),
             generation: 0,
             cells_since_rekey: 0,
             last_rekey: Instant::now(),
             pending_rekey: None,
+            pending_activation: None,
         }
     }
 
@@ -275,6 +400,8 @@ impl PqDoubleRatchet {
     /// Encrypts a cell. The returned vector may contain a re-key init cell
     /// followed by the data cell; the caller must send them in order.
     pub fn encrypt(&mut self, cell: &RatchetCell) -> Result<Vec<Vec<u8>>, RatchetError> {
+        self.ensure_rekey_not_timed_out()?;
+        let plaintext = Zeroizing::new(cell.encode_plaintext()?);
         let mut outgoing = Vec::new();
         if self.should_rekey() {
             if let Some(init_wire) = self.start_rekey()? {
@@ -282,43 +409,96 @@ impl PqDoubleRatchet {
             }
         }
 
-        let mut plaintext = cell.encode_plaintext()?;
         let wire = encrypt_with_chain(&mut self.send, &plaintext)?;
-        plaintext[..].zeroize();
         outgoing.push(wire);
         self.cells_since_rekey = self.cells_since_rekey.saturating_add(1);
         Ok(outgoing)
     }
 
     /// Decrypts a cell and processes re-key control cells automatically.
+    ///
+    /// Receive state is committed only after every fallible validation and
+    /// re-key operation succeeds. A responder keeps its old chains until the
+    /// caller transmits the response and invokes [`Self::control_sent`].
     pub fn decrypt(&mut self, wire: &[u8]) -> Result<DecryptOutcome, RatchetError> {
+        self.ensure_rekey_not_timed_out()?;
         if wire.len() != CELL_WIRE_LEN {
             return Err(RatchetError::InvalidCellLength {
                 expected: CELL_WIRE_LEN,
                 got: wire.len(),
             });
         }
-        let mut plaintext = self.recv.try_decrypt(wire)?;
-        let cell = RatchetCell::decode_plaintext(&plaintext)?;
-        plaintext[..].zeroize();
+        let candidate = self.recv.try_decrypt_candidate(wire)?;
+        let cell = RatchetCell::decode_plaintext(&candidate.plaintext[..])?;
 
         let mut outgoing = Vec::new();
+        let mut activation = None;
+        let mut pending_activation = None;
         match cell.cell_type {
             CELL_RATCHET_KEM_INIT => {
                 if self.role != Role::Responder {
                     return Err(RatchetError::UnexpectedRekeyInit);
                 }
-                outgoing.push(self.respond_to_rekey(&cell.payload, wire)?);
+                if self.pending_activation.is_some() {
+                    return Err(RatchetError::RekeyInProgress);
+                }
+                let pending = self.respond_to_rekey(&cell.payload, wire)?;
+                outgoing.push(pending.response_wire.clone());
+                pending_activation = Some(pending);
             }
             CELL_RATCHET_KEM_RESP => {
                 if self.role != Role::Initiator {
                     return Err(RatchetError::UnexpectedRekeyResponse);
                 }
-                self.complete_rekey(&cell.payload, wire)?;
+                activation = Some(self.complete_rekey(&cell.payload, wire)?);
             }
             _ => {}
         }
+
+        self.recv.commit(candidate);
+        if let Some(pending) = pending_activation {
+            self.pending_activation = Some(pending);
+        }
+        if let Some(activation) = activation {
+            self.pending_rekey.take();
+            self.apply_activation(activation);
+        }
         Ok(DecryptOutcome { cell, outgoing })
+    }
+
+    /// Commits a responder re-key after its response has been written.
+    #[must_use]
+    pub fn control_sent(&mut self, wire: &[u8]) -> bool {
+        let Some(pending) = self.pending_activation.as_ref() else {
+            return false;
+        };
+        if pending.response_wire != wire {
+            return false;
+        }
+        let pending = self.pending_activation.take().expect("pending re-key exists");
+        self.apply_activation(pending.activation);
+        true
+    }
+
+    fn apply_activation(&mut self, activation: RekeyActivation) {
+        let (send_key, recv_key) = initial_chain_keys(&activation.chain_seed, self.role);
+        self.send = ChainState::new(send_key);
+        self.recv.switch_to(ChainState::new(recv_key));
+        self.root_key = activation.root_key;
+        self.generation = self.generation.wrapping_add(1);
+        self.cells_since_rekey = 0;
+        self.last_rekey = Instant::now();
+    }
+
+    fn ensure_rekey_not_timed_out(&self) -> Result<(), RatchetError> {
+        if self
+            .pending_rekey
+            .as_ref()
+            .is_some_and(|pending| pending.started_at.elapsed() >= Duration::from_secs(REKEY_TIMEOUT_SECS))
+        {
+            return Err(RatchetError::RekeyTimeout);
+        }
+        Ok(())
     }
 
     fn should_rekey(&self) -> bool {
@@ -332,24 +512,24 @@ impl PqDoubleRatchet {
         if self.pending_rekey.is_some() {
             return Ok(None);
         }
-        let x_secret = EphemeralSecret::random();
+        let x_secret = StaticSecret::random_from_rng(&mut rand::rng());
         let x_public = PublicKey::from(&x_secret);
+        let x_secret_bytes = Zeroizing::new(x_secret.to_bytes());
         let (mlkem_dk, ek_bytes) = pq::generate_keypair();
 
         let mut payload = Vec::with_capacity(INIT_PAYLOAD_LEN);
         payload.extend_from_slice(x_public.as_bytes());
         payload.extend_from_slice(&ek_bytes);
         let init_cell = RatchetCell::new(CELL_RATCHET_KEM_INIT, 0, payload)?;
-        let mut plaintext = init_cell.encode_plaintext()?;
+        let plaintext = Zeroizing::new(init_cell.encode_plaintext()?);
         let init_wire = encrypt_with_chain(&mut self.send, &plaintext)?;
-        plaintext[..].zeroize();
 
         self.pending_rekey = Some(InitiatorRekey {
-            x_secret,
+            x_secret: x_secret_bytes,
             mlkem_dk,
             init_wire: init_wire.clone(),
+            started_at: Instant::now(),
         });
-        self.cells_since_rekey = 0;
         Ok(Some(init_wire))
     }
 
@@ -357,77 +537,60 @@ impl PqDoubleRatchet {
         &mut self,
         payload: &[u8],
         init_wire: &[u8],
-    ) -> Result<Vec<u8>, RatchetError> {
+    ) -> Result<PendingActivation, RatchetError> {
         let (init_x_public, ek_bytes) = split_rekey_init_payload(payload)?;
         let ek = pq::parse_encapsulation_key(ek_bytes).ok_or(RatchetError::InvalidKemKey)?;
-        let (ct_bytes, mut mlkem_shared_bytes) = pq::encapsulate(&ek);
+        let (ct_bytes, mlkem_shared_bytes) = pq::encapsulate(&ek);
+        let mlkem_shared = Zeroizing::new(mlkem_shared_bytes);
 
-        let x_secret = EphemeralSecret::random();
+        let x_secret = StaticSecret::random_from_rng(&mut rand::rng());
         let x_public = PublicKey::from(&x_secret);
+        let x_secret_bytes = Zeroizing::new(x_secret.to_bytes());
+        let x_shared = Zeroizing::new(
+            pq::x25519_shared_bytes(&x_secret_bytes, init_x_public)
+                .ok_or(RatchetError::InvalidX25519Key)?,
+        );
+
         let mut resp_payload = Vec::with_capacity(RESP_PAYLOAD_LEN);
         resp_payload.extend_from_slice(x_public.as_bytes());
         resp_payload.extend_from_slice(&ct_bytes);
         let resp_cell = RatchetCell::new(CELL_RATCHET_KEM_RESP, 0, resp_payload)?;
-        let mut plaintext = resp_cell.encode_plaintext()?;
+        let plaintext = Zeroizing::new(resp_cell.encode_plaintext()?);
         let resp_wire = encrypt_with_chain(&mut self.send, &plaintext)?;
-        plaintext[..].zeroize();
-
-        let mut x_shared_bytes =
-            pq::x25519_shared(x_secret, init_x_public).ok_or(RatchetError::InvalidX25519Key)?;
 
         let transcript = rekey_transcript(init_wire, &resp_wire);
-        let new_root = mix_root(
-            &self.root_key,
-            &x_shared_bytes,
-            &mlkem_shared_bytes,
-            &transcript,
-        );
-        x_shared_bytes.zeroize();
-        mlkem_shared_bytes.zeroize();
-
-        let (send_key, recv_key) = initial_chain_keys(&new_root, self.role);
-        self.send = ChainState::new(send_key);
-        self.recv.switch_to(ChainState::new(recv_key));
-        self.root_key = new_root;
-        self.generation = self.generation.wrapping_add(1);
-        self.last_rekey = Instant::now();
-        Ok(resp_wire)
+        let activation = derive_activation(&self.root_key, &x_shared, &mlkem_shared, &transcript);
+        Ok(PendingActivation {
+            response_wire: resp_wire,
+            activation,
+        })
     }
 
-    fn complete_rekey(&mut self, payload: &[u8], resp_wire: &[u8]) -> Result<(), RatchetError> {
+    fn complete_rekey(
+        &self,
+        payload: &[u8],
+        resp_wire: &[u8],
+    ) -> Result<RekeyActivation, RatchetError> {
         let (resp_x_public, ct_bytes) = split_rekey_resp_payload(payload)?;
         let pending = self
             .pending_rekey
-            .take()
+            .as_ref()
             .ok_or(RatchetError::UnexpectedRekeyResponse)?;
-        let InitiatorRekey {
-            x_secret,
-            mlkem_dk,
-            init_wire,
-        } = pending;
 
-        let mut mlkem_shared_bytes =
-            pq::decapsulate(&mlkem_dk, ct_bytes).ok_or(RatchetError::InvalidKemKey)?;
-        let mut x_shared_bytes =
-            pq::x25519_shared(x_secret, resp_x_public).ok_or(RatchetError::InvalidX25519Key)?;
-
-        let transcript = rekey_transcript(&init_wire, resp_wire);
-        let new_root = mix_root(
-            &self.root_key,
-            &x_shared_bytes,
-            &mlkem_shared_bytes,
-            &transcript,
+        let mlkem_shared = Zeroizing::new(
+            pq::decapsulate(&pending.mlkem_dk, ct_bytes).ok_or(RatchetError::InvalidKemKey)?,
         );
-        x_shared_bytes.zeroize();
-        mlkem_shared_bytes.zeroize();
-
-        let (send_key, recv_key) = initial_chain_keys(&new_root, self.role);
-        self.send = ChainState::new(send_key);
-        self.recv.switch_to(ChainState::new(recv_key));
-        self.root_key = new_root;
-        self.generation = self.generation.wrapping_add(1);
-        self.last_rekey = Instant::now();
-        Ok(())
+        let x_shared = Zeroizing::new(
+            pq::x25519_shared_bytes(&pending.x_secret, resp_x_public)
+                .ok_or(RatchetError::InvalidX25519Key)?,
+        );
+        let transcript = rekey_transcript(&pending.init_wire, resp_wire);
+        Ok(derive_activation(
+            &self.root_key,
+            &x_shared,
+            &mlkem_shared,
+            &transcript,
+        ))
     }
 }
 
@@ -447,19 +610,10 @@ fn encrypt_with_chain(
     chain: &mut ChainState,
     plaintext: &[u8; CELL_CIPHERTEXT_LEN],
 ) -> Result<Vec<u8>, RatchetError> {
-    let (message_key, next) = chain.derive_message();
+    let message_key = chain.message_key();
     let wire = encrypt_wire(&message_key, plaintext)?;
-    chain.commit(next);
+    *chain = chain.advance();
     Ok(wire)
-}
-
-fn decrypt_with_chain(
-    chain: &ChainState,
-    wire: &[u8],
-) -> Option<([u8; CELL_CIPHERTEXT_LEN], Zeroizing<[u8; 32]>)> {
-    let (message_key, next) = chain.derive_message();
-    let plaintext = decrypt_wire(&message_key, wire).ok()?;
-    Some((plaintext, next))
 }
 
 fn encrypt_wire(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, RatchetError> {
@@ -536,6 +690,25 @@ fn mix_root(
     Zeroizing::new(new_root)
 }
 
+fn derive_activation(
+    old_root: &[u8; 32],
+    x_shared: &[u8; 32],
+    mlkem_shared: &[u8; 32],
+    transcript: &[u8; 32],
+) -> RekeyActivation {
+    let root_key = mix_root(old_root, x_shared, mlkem_shared, transcript);
+    let mut material = Vec::with_capacity(32 * 3);
+    material.extend_from_slice(x_shared);
+    material.extend_from_slice(mlkem_shared);
+    material.extend_from_slice(transcript);
+    let chain_seed = blake3::derive_key(KDF_CONTEXT_CHAIN_SEED, &material);
+    material.zeroize();
+    RekeyActivation {
+        root_key,
+        chain_seed: Zeroizing::new(chain_seed),
+    }
+}
+
 /// Ratchet failures.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RatchetError {
@@ -559,6 +732,10 @@ pub enum RatchetError {
     UnexpectedRekeyResponse,
     #[error("invalid re-key payload")]
     InvalidRekeyPayload,
+    #[error("re-key response timed out")]
+    RekeyTimeout,
+    #[error("re-key response is awaiting transmission")]
+    RekeyInProgress,
 }
 
 #[cfg(test)]
@@ -581,6 +758,108 @@ mod tests {
             RatchetCell::decode_plaintext(&[0u8; 10]),
             Err(RatchetError::InvalidCellLength { .. })
         ));
+    }
+
+    #[test]
+    fn bounded_reordering_recovers_missing_cells_once() {
+        let root = [0x31u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        let wires: Vec<Vec<u8>> = (0..3)
+            .map(|index| {
+                let cell = RatchetCell::new(CELL_CHAT_MSG, 0, vec![index]).expect("cell");
+                host.encrypt(&cell).expect("encrypt").remove(0)
+            })
+            .collect();
+
+        assert_eq!(joiner.decrypt(&wires[2]).expect("third").cell.payload, [2]);
+        assert_eq!(joiner.decrypt(&wires[0]).expect("first").cell.payload, [0]);
+        assert_eq!(joiner.decrypt(&wires[1]).expect("second").cell.payload, [1]);
+        assert_eq!(
+            joiner.decrypt(&wires[1]),
+            Err(RatchetError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn reorder_window_is_bounded() {
+        let root = [0x32u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, b"outside-window".to_vec()).expect("cell");
+        let mut wires = Vec::new();
+        for _ in 0..=(MAX_SKIPPED_MESSAGE_KEYS + 1) {
+            wires.extend(host.encrypt(&cell).expect("encrypt"));
+        }
+        assert_eq!(
+            joiner.decrypt(wires.last().expect("last wire")),
+            Err(RatchetError::AuthenticationFailed)
+        );
+        assert_eq!(joiner.recv.primary.state.index, 0);
+        assert!(joiner.recv.primary.skipped.is_empty());
+    }
+
+    #[test]
+    fn responder_cannot_use_new_chains_before_response_is_sent() {
+        let root = [0x33u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        host.cells_since_rekey = REKEY_INTERVAL_CELLS;
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, b"rekey".to_vec()).expect("cell");
+        let wires = host.encrypt(&cell).expect("encrypt");
+        assert_eq!(wires.len(), 2);
+
+        let init = joiner.decrypt(&wires[0]).expect("rekey init");
+        let response = init.outgoing[0].clone();
+        joiner.decrypt(&wires[1]).expect("old-chain data");
+
+        let early = RatchetCell::new(CELL_CHAT_MSG, 0, b"early".to_vec()).expect("cell");
+        let early_wire = joiner.encrypt(&early).expect("early encrypt").remove(0);
+        assert_eq!(host.decrypt(&early_wire).expect("old-chain early").cell.payload, b"early");
+        assert_eq!(host.decrypt(&response).expect("response").cell.cell_type, CELL_RATCHET_KEM_RESP);
+        assert!(joiner.control_sent(&response));
+
+        let later = RatchetCell::new(CELL_CHAT_MSG, 0, b"later".to_vec()).expect("cell");
+        let later_wire = joiner.encrypt(&later).expect("later encrypt").remove(0);
+        assert_eq!(host.decrypt(&later_wire).expect("new-chain later").cell.payload, b"later");
+    }
+
+    #[test]
+    fn retained_rekey_root_does_not_reconstruct_chain_seeds() {
+        let root = [0x34u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        host.cells_since_rekey = REKEY_INTERVAL_CELLS;
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, b"rekey".to_vec()).expect("cell");
+        let wires = host.encrypt(&cell).expect("encrypt");
+        let init = joiner.decrypt(&wires[0]).expect("init");
+        joiner.decrypt(&wires[1]).expect("data");
+        let response = init.outgoing[0].clone();
+        host.decrypt(&response).expect("response");
+        assert!(joiner.control_sent(&response));
+
+        let current = RatchetCell::new(CELL_CHAT_MSG, 0, b"current".to_vec()).expect("cell");
+        let current_wire = host.encrypt(&current).expect("encrypt").remove(0);
+        let mut attacker = PqDoubleRatchet::new_responder(*host.root_key);
+        assert_eq!(
+            attacker.decrypt(&current_wire),
+            Err(RatchetError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn invalid_rekey_does_not_commit_receive_state() {
+        let root = [0x35u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        let invalid = RatchetCell::new(CELL_RATCHET_KEM_INIT, 0, vec![0u8; 8]).expect("cell");
+        let wire = host.encrypt(&invalid).expect("encrypt").remove(0);
+        assert_eq!(
+            joiner.decrypt(&wire),
+            Err(RatchetError::InvalidRekeyPayload)
+        );
+        assert_eq!(joiner.recv.primary.state.index, 0);
+        assert!(joiner.recv.primary.skipped.is_empty());
     }
 
     #[test]

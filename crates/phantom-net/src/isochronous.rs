@@ -314,7 +314,7 @@ async fn send_loop<W>(
     // no catch-up burst is produced.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut control_wire = VecDeque::new();
-    let mut wire_queue = VecDeque::new();
+    let mut wire_queue: VecDeque<(Vec<u8>, bool)> = VecDeque::new();
     let mut cells = BinaryHeap::new();
     let mut sequence = 0u64;
     let mut outbound_open = true;
@@ -325,34 +325,39 @@ async fn send_loop<W>(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let Ok(wire) = next_wire(&ratchet, &mut control_wire, &mut wire_queue, &mut cells).await else {
+                let Ok((wire, is_control)) = next_wire(&ratchet, &mut control_wire, &mut wire_queue, &mut cells).await else {
                     break;
                 };
-                if writer.write_all(&wire).await.is_err() {
+                let result = if is_control {
+                    write_control_wire(&mut writer, &ratchet, wire, observer.as_ref()).await
+                } else {
+                    write_data_wire(&mut writer, wire, observer.as_ref()).await
+                };
+                if result.is_err() {
                     break;
-                }
-                if let Some(observer) = &observer {
-                    let _ = observer.send((Instant::now(), wire.len()));
                 }
             }
             result = urgent.recv(), if urgent_open => {
                 match result {
                     Some(cell) => {
+                        while let Some(wire) = control_wire.pop_front() {
+                            if write_control_wire(&mut writer, &ratchet, wire, observer.as_ref())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                         let Ok(wires) = ratchet.lock().await.encrypt(&cell) else {
                             break;
                         };
-                        let mut write_failed = false;
                         for wire in wires {
-                            if writer.write_all(&wire).await.is_err() {
-                                write_failed = true;
-                                break;
+                            if write_data_wire(&mut writer, wire, observer.as_ref())
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
-                            if let Some(observer) = &observer {
-                                let _ = observer.send((Instant::now(), wire.len()));
-                            }
-                        }
-                        if write_failed {
-                            break;
                         }
                     }
                     None => urgent_open = false,
@@ -364,21 +369,24 @@ async fn send_loop<W>(
                         // Emergency wipe bypasses the metronome: transmit it as
                         // soon as the command reaches the tunnel, regardless of
                         // the current gear.
+                        while let Some(wire) = control_wire.pop_front() {
+                            if write_control_wire(&mut writer, &ratchet, wire, observer.as_ref())
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
                         let Ok(wires) = ratchet.lock().await.encrypt(&cell) else {
                             break;
                         };
-                        let mut write_failed = false;
                         for wire in wires {
-                            if writer.write_all(&wire).await.is_err() {
-                                write_failed = true;
-                                break;
+                            if write_data_wire(&mut writer, wire, observer.as_ref())
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
-                            if let Some(observer) = &observer {
-                                let _ = observer.send((Instant::now(), wire.len()));
-                            }
-                        }
-                        if write_failed {
-                            break;
                         }
                     }
                     Some(cell) => {
@@ -414,11 +422,11 @@ async fn send_loop<W>(
 async fn next_wire(
     ratchet: &Mutex<PqDoubleRatchet>,
     control_wire: &mut VecDeque<Vec<u8>>,
-    wire_queue: &mut VecDeque<Vec<u8>>,
+    wire_queue: &mut VecDeque<(Vec<u8>, bool)>,
     cells: &mut BinaryHeap<PrioritizedCell>,
-) -> Result<Vec<u8>, NetError> {
+) -> Result<(Vec<u8>, bool), NetError> {
     if let Some(wire) = control_wire.pop_front() {
-        return Ok(wire);
+        return Ok((wire, true));
     }
     if let Some(wire) = wire_queue.pop_front() {
         return Ok(wire);
@@ -433,9 +441,43 @@ async fn next_wire(
         .encrypt(&cell)
         .map_err(|_| NetError::RatchetFailed)?;
     for wire in wires {
-        wire_queue.push_back(wire);
+        wire_queue.push_back((wire, false));
     }
     wire_queue.pop_front().ok_or(NetError::RatchetFailed)
+}
+
+async fn write_data_wire<W>(
+    writer: &mut W,
+    wire: Vec<u8>,
+    observer: Option<&mpsc::UnboundedSender<(Instant, usize)>>,
+) -> Result<(), NetError>
+where
+    W: AsyncWrite + Unpin,
+{
+    writer
+        .write_all(&wire)
+        .await
+        .map_err(|_| NetError::Closed)?;
+    if let Some(observer) = observer {
+        let _ = observer.send((Instant::now(), wire.len()));
+    }
+    Ok(())
+}
+
+async fn write_control_wire<W>(
+    writer: &mut W,
+    ratchet: &Mutex<PqDoubleRatchet>,
+    wire: Vec<u8>,
+    observer: Option<&mpsc::UnboundedSender<(Instant, usize)>>,
+) -> Result<(), NetError>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_data_wire(writer, wire.clone(), observer).await?;
+    if !ratchet.lock().await.control_sent(&wire) {
+        return Err(NetError::RatchetFailed);
+    }
+    Ok(())
 }
 
 async fn recv_loop<R>(
