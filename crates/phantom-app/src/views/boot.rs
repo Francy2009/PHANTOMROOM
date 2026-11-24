@@ -8,21 +8,32 @@ use crate::app::Message;
 use crate::app_state::AppState;
 use phantom_mem::MemorySecurityTier;
 
-/// Labels for the isolation indicators shown on the boot screen.
-pub const ISOLATION_INDICATORS: &[&str] = &[
-    "memfd_secret / mlock / zeroize",
-    "Landlock (zero-disk)",
-    "Seccomp-BPF (no exec)",
-    "wasmi CDR (zero-JIT)",
-];
-
 /// Renders the boot screen.
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let report = state.boot_report();
 
+    let memory_ready = state
+        .memory_tier()
+        .at_least(MemorySecurityTier::MlockedGuarded);
+    let cage = report.cage;
     let mut layers = column![text("Active isolation layers").size(15)].spacing(4);
-    for indicator in ISOLATION_INDICATORS {
-        layers = layers.push(text(format!("  ✓ {indicator}")).size(14));
+    for (indicator, ready) in [
+        ("memfd_secret / mlock / zeroize", memory_ready),
+        (
+            "Landlock (zero-disk)",
+            cage.is_some_and(|report| report.landlock_enforced),
+        ),
+        (
+            "Seccomp-BPF (no exec)",
+            cage.is_some_and(|report| report.seccomp_installed && report.process_wide_seccomp),
+        ),
+        ("wasmi CDR (zero-JIT)", true),
+    ] {
+        layers = layers.push(status_line(
+            indicator,
+            ready,
+            if ready { "active" } else { "unavailable" },
+        ));
     }
 
     let status = card(
@@ -56,11 +67,11 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             ),
             status_line(
                 "Kernel cage",
-                report.cage_ready,
-                if report.cage_ready {
+                cage.is_some_and(|report| report.fully_enforced()),
+                if cage.is_some_and(|report| report.fully_enforced()) {
                     "Landlock + Seccomp engaged"
                 } else {
-                    "pending"
+                    "not fully enforced"
                 },
             ),
             status_line(

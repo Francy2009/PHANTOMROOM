@@ -1,5 +1,7 @@
 //! `iced` application glue.
 
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +14,7 @@ use phantom_net::{
 };
 use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::app_state::{AppEvent, AppState, BootReport, ChatParty, Screen};
 use crate::session::{SessionEvent, SessionHandle, TorJoinInfo};
@@ -56,6 +58,8 @@ pub enum Message {
     ToggleTor(bool),
     /// Toggle the advanced options.
     ToggleAdvanced(bool),
+    /// Prepare a decoy room code without starting its session.
+    GenerateDecoyCode,
     /// Open a decoy room (plausible deniability).
     StartDecoySession,
     /// Confirm the SAS locally.
@@ -84,8 +88,13 @@ pub enum Message {
     Keyboard(iced::keyboard::Event),
     /// A file was dropped into the window.
     FileDropped(PathBuf),
-    /// The blocking file load finished.
-    FileLoaded(Result<Arc<LoadedFile>, String>),
+    /// The blocking file load finished for a specific room generation.
+    FileLoaded {
+        /// Room generation that requested the load.
+        epoch: u64,
+        /// Sanitised file or load failure.
+        result: Result<Arc<LoadedFile>, String>,
+    },
     /// Windows capture exclusion result.
     AntiScreenshotApplied(bool),
     /// Local listen address changed (advanced).
@@ -154,6 +163,7 @@ pub struct PhantomApp {
     pending_start: Option<CliMode>,
     tripwire_task: Option<tokio::task::JoinHandle<()>>,
     tripwire_rx: Option<tokio::sync::mpsc::Receiver<Result<(), String>>>,
+    load_epoch: u64,
 }
 
 impl PhantomApp {
@@ -195,6 +205,7 @@ impl PhantomApp {
                 pending_start: options.mode,
                 tripwire_task: None,
                 tripwire_rx: None,
+                load_epoch: 0,
             },
             Task::perform(bootstrap(), Message::BootCompleted),
         )
@@ -204,9 +215,7 @@ impl PhantomApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::BootCompleted(mut report) => {
-                report.cage_ready = engage_zero_disk_cage()
-                    .map(|cage| cage.fully_enforced())
-                    .unwrap_or(false);
+                report.cage = engage_zero_disk_cage().ok();
                 report.anti_screenshot = self.state.boot_report().anti_screenshot;
                 self.state.set_boot_report(report);
                 self.start_pending();
@@ -258,6 +267,10 @@ impl PhantomApp {
                 self.state.set_advanced(open);
                 Task::none()
             }
+            Message::GenerateDecoyCode => {
+                self.state.generate_decoy_code();
+                Task::none()
+            }
             Message::StartDecoySession => {
                 self.start_decoy_session();
                 Task::none()
@@ -288,12 +301,18 @@ impl PhantomApp {
                 if text.is_empty() {
                     return Task::none();
                 }
-                if let Some(session) = &self.session {
-                    if let Err(error) = session.send_chat(text) {
-                        self.state
-                            .add_chat(ChatParty::System, format!("send failed: {error}"));
-                        return Task::none();
-                    }
+                if !self.state.session_active() || self.session.is_none() {
+                    self.state
+                        .add_chat(ChatParty::System, "no live session; message not sent");
+                    return Task::none();
+                }
+                let Some(session) = &self.session else {
+                    return Task::none();
+                };
+                if let Err(error) = session.send_chat(text) {
+                    self.state
+                        .add_chat(ChatParty::System, format!("send failed: {error}"));
+                    return Task::none();
                 }
                 self.state.send_chat();
                 Task::none()
@@ -327,8 +346,11 @@ impl PhantomApp {
                 self.drain_session();
                 self.drain_tripwire()
             }
-            Message::FileDropped(path) => Task::perform(load_file(path), Message::FileLoaded),
-            Message::FileLoaded(result) => {
+            Message::FileDropped(path) => self.load_file(path),
+            Message::FileLoaded { epoch, result } => {
+                if epoch != self.load_epoch || self.state.panic_triggered() {
+                    return Task::none();
+                }
                 match result {
                     Ok(file) => {
                         match self.state.store_file(
@@ -340,16 +362,18 @@ impl PhantomApp {
                         ) {
                             Ok(id) => {
                                 self.state.open_file_preview(id);
-                                if let Some(session) = &self.session {
-                                    if let Err(error) = session.send_file(
-                                        file.name.clone(),
-                                        file.kind,
-                                        file.original.clone(),
-                                    ) {
-                                        self.state.add_chat(
-                                            ChatParty::System,
-                                            format!("file send failed: {error}"),
-                                        );
+                                if self.state.session_active() {
+                                    if let Some(session) = &self.session {
+                                        if let Err(error) = session.send_file(
+                                            file.name.clone(),
+                                            file.kind,
+                                            file.original.clone(),
+                                        ) {
+                                            self.state.add_chat(
+                                                ChatParty::System,
+                                                format!("file send failed: {error}"),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -427,9 +451,7 @@ impl PhantomApp {
                 self.state.update(AppEvent::WindowMinimised);
                 Task::none()
             }
-            iced::window::Event::FileDropped(path) => {
-                Task::perform(load_file(path), Message::FileLoaded)
-            }
+            iced::window::Event::FileDropped(path) => self.load_file(path),
             _ => Task::none(),
         }
     }
@@ -466,7 +488,10 @@ impl PhantomApp {
     fn sessions_allowed(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.state.boot_report().cage_ready
+            self.state
+                .boot_report()
+                .cage
+                .is_some_and(|cage| cage.fully_enforced())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -474,8 +499,24 @@ impl PhantomApp {
         }
     }
 
+    fn invalidate_file_loads(&mut self) {
+        self.load_epoch = self
+            .load_epoch
+            .checked_add(1)
+            .expect("file load epoch exhausted");
+    }
+
+    fn load_file(&mut self, path: PathBuf) -> Task<Message> {
+        let epoch = self.load_epoch;
+        Task::perform(load_file(path), move |result| Message::FileLoaded {
+            epoch,
+            result,
+        })
+    }
+
     /// Aborts the session and wipes the room-scoped state.
     fn reset_room(&mut self) {
+        self.invalidate_file_loads();
         if let Some(session) = self.session.take() {
             session.abort();
         }
@@ -509,12 +550,14 @@ impl PhantomApp {
                     .set_session_status("need exactly three mailbox endpoints");
                 return;
             };
+            self.invalidate_file_loads();
             self.session = Some(SessionHandle::tor_host(mailboxes, gear, event_tx));
             self.state.set_session_status("starting Tor…");
         } else {
             let address = self.state.listen_addr().to_owned();
             self.state
                 .set_session_status(format!("waiting on {address}"));
+            self.invalidate_file_loads();
             self.session = Some(SessionHandle::host(address, code, gear, event_tx));
         }
         self.session_rx = Some(event_rx);
@@ -543,6 +586,7 @@ impl PhantomApp {
         match mailboxes {
             Some(mailboxes) => {
                 self.state.set_use_tor(true);
+                self.invalidate_file_loads();
                 self.session = Some(SessionHandle::tor_join(
                     TorJoinInfo::new(code, mailboxes),
                     gear,
@@ -552,6 +596,7 @@ impl PhantomApp {
             }
             None => {
                 let address = self.state.connect_addr().to_owned();
+                self.invalidate_file_loads();
                 self.state
                     .set_session_status(format!("connecting to {address}"));
                 self.session = Some(SessionHandle::join(address, code, gear, event_tx));
@@ -579,6 +624,7 @@ impl PhantomApp {
         };
         let gear = self.state.gear();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
+        self.invalidate_file_loads();
         self.session = Some(SessionHandle::decoy(code, gear, event_tx));
         self.session_rx = Some(event_rx);
         self.state.set_room_code(code);
@@ -612,8 +658,7 @@ impl PhantomApp {
             self.handle_session_event(event);
         }
         if disconnected {
-            self.state.set_session_active(false);
-            self.session = None;
+            self.reset_room();
             self.state.set_session_status("session closed");
         }
     }
@@ -677,11 +722,12 @@ impl PhantomApp {
             SessionEvent::Notice(text) => {
                 self.state.add_chat(ChatParty::System, text);
             }
+            SessionEvent::SecurityAlert(text) => {
+                self.state
+                    .set_session_status(format!("security alert: {text}"));
+            }
             SessionEvent::Closed(reason) => {
-                // Back to Home with the reason visible: the user can retry
-                // instead of being stuck on a dead room screen.
-                self.state.set_session_active(false);
-                self.session = None;
+                self.reset_room();
                 self.state
                     .set_session_status(format!("session closed: {reason}"));
                 self.state.set_screen(Screen::Home);
@@ -750,6 +796,11 @@ impl PhantomApp {
     }
 
     fn panic(&mut self) -> Task<Message> {
+        if self.state.panic_triggered() {
+            return Task::none();
+        }
+        self.invalidate_file_loads();
+        self.disarm_tripwire();
         self.state.update(AppEvent::PanicRequested);
         if let Some(session) = &self.session {
             let _ = session.panic();
@@ -797,16 +848,21 @@ async fn bootstrap() -> BootReport {
     // whole Arti client. The transport is started only when a Tor room opens.
     BootReport {
         tor_ready: false,
-        cage_ready: false,
+        cage: None,
         anti_screenshot: false,
     }
 }
 
 async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
     tokio::task::spawn_blocking(move || {
-        // Check the size from metadata *before* reading, so dropping a huge
-        // file cannot exhaust memory ahead of the CDR limit.
-        let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.file_type().is_file() {
+            return Err("only regular files can be loaded".to_owned());
+        }
         if metadata.len() > MAX_INPUT_BYTES as u64 {
             return Err(format!(
                 "file is larger than the {} MiB CDR limit",
@@ -817,11 +873,22 @@ async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_owned());
-        let mut bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            usize::try_from(metadata.len()).unwrap_or(MAX_INPUT_BYTES).min(MAX_INPUT_BYTES),
+        ));
+        (&mut file)
+            .take(MAX_INPUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(format!(
+                "file is larger than the {} MiB CDR limit",
+                MAX_INPUT_BYTES / (1024 * 1024)
+            ));
+        }
         let kind = CdrKind::detect(&bytes);
         let original = SecretVec::from_slice(&bytes).map_err(|error| error.to_string())?;
         let output = CdrEngine::sanitize(&bytes, kind).map_err(|error| error.to_string())?;
-        bytes.zeroize();
         Ok(Arc::new(LoadedFile {
             name,
             kind,

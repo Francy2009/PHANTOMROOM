@@ -99,7 +99,7 @@ fn advanced_body(state: &AppState) -> Element<'_, Message> {
     } else {
         body = body.push(secondary_button(
             "Prepare a decoy room",
-            Message::ToggleAdvanced(true),
+            Message::GenerateDecoyCode,
         ));
     }
     body.into()
@@ -109,7 +109,10 @@ fn room_body(state: &AppState) -> Element<'_, Message> {
     if state.is_joining() {
         let mut body = column![
             hint("Paste the room code, or a PHANTOM1 bundle for a Tor room."),
-            text_input("1234-word-word-word-word-word", state.join_input())
+            text_input(
+                "word-word-word-word-word-word-word-word-word-word",
+                state.join_input(),
+            )
                 .on_input(Message::JoinInputChanged)
                 .on_submit(Message::SubmitJoin),
             primary_button("Join", Message::SubmitJoin),

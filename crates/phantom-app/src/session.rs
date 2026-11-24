@@ -90,6 +90,8 @@ pub enum SessionEvent {
     PeerPanic,
     /// Non-fatal session notice.
     Notice(String),
+    /// Immediate tunnel security alert.
+    SecurityAlert(String),
     /// Session closed.
     Closed(String),
 }
@@ -199,8 +201,6 @@ pub enum SessionCommand {
     SetGear(MetronomeGear),
     /// Send the SAS confirmation.
     ConfirmSas,
-    /// Send `PANIC_WIPE`.
-    Panic,
 }
 
 /// Session failures.
@@ -229,6 +229,25 @@ pub enum SessionError {
     Closed,
 }
 
+struct SessionChannels {
+    commands: mpsc::Receiver<SessionCommand>,
+    panic: mpsc::Receiver<()>,
+}
+
+fn session_channels() -> (
+    mpsc::Sender<SessionCommand>,
+    mpsc::Sender<()>,
+    SessionChannels,
+) {
+    let (command_tx, commands) = mpsc::channel(64);
+    let (panic_tx, panic) = mpsc::channel(1);
+    (
+        command_tx,
+        panic_tx,
+        SessionChannels { commands, panic },
+    )
+}
+
 struct SessionTasks {
     handles: Vec<JoinHandle<()>>,
 }
@@ -251,6 +270,7 @@ impl Drop for SessionTasks {
 #[derive(Clone)]
 pub struct SessionHandle {
     command_tx: mpsc::Sender<SessionCommand>,
+    panic_tx: mpsc::Sender<()>,
     tasks: Arc<SessionTasks>,
 }
 
@@ -263,14 +283,15 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, command_rx) = mpsc::channel(64);
+        let (command_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) = host_task(address, code, gear, event_tx.clone(), command_rx).await {
+            if let Err(error) = host_task(address, code, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
         Self {
             command_tx,
+            panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -285,16 +306,17 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, command_rx) = mpsc::channel(64);
+        let (command_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
             if let Err(error) =
-                host_on_task(listener, code, gear, event_tx.clone(), command_rx).await
+                host_on_task(listener, code, gear, event_tx.clone(), channels).await
             {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
         Self {
             command_tx,
+            panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -309,14 +331,15 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, command_rx) = mpsc::channel(64);
+        let (command_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) = join_task(address, code, gear, event_tx.clone(), command_rx).await {
+            if let Err(error) = join_task(address, code, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
         Self {
             command_tx,
+            panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -331,14 +354,15 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, command_rx) = mpsc::channel(64);
+        let (command_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) = tor_host_task(mailboxes, gear, event_tx.clone(), command_rx).await {
+            if let Err(error) = tor_host_task(mailboxes, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
         Self {
             command_tx,
+            panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -358,14 +382,15 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, command_rx) = mpsc::channel(64);
+        let (command_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) = decoy_task(code, gear, event_tx.clone(), command_rx).await {
+            if let Err(error) = decoy_task(code, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
         Self {
             command_tx,
+            panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -379,14 +404,15 @@ impl SessionHandle {
         gear: MetronomeGear,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
-        let (command_tx, command_rx) = mpsc::channel(64);
+        let (command_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) = tor_join_task(join, gear, event_tx.clone(), command_rx).await {
+            if let Err(error) = tor_join_task(join, gear, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
         Self {
             command_tx,
+            panic_tx,
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -422,9 +448,12 @@ impl SessionHandle {
         self.try_send(SessionCommand::ConfirmSas)
     }
 
-    /// Sends `PANIC_WIPE`.
+    /// Queues the idempotent emergency wipe signal.
     pub fn panic(&self) -> Result<(), SessionError> {
-        self.try_send(SessionCommand::Panic)
+        match self.panic_tx.try_send(()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(SessionError::Closed),
+        }
     }
 
     /// Aborts every session task.
@@ -445,7 +474,7 @@ async fn tor_host_task(
     mailboxes: [MailboxEndpoint; 3],
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut command_rx: mpsc::Receiver<SessionCommand>,
+    mut channels: SessionChannels,
 ) -> Result<(), SessionError> {
     let provider = Arc::new(ArtiTorProvider::new().await?);
     // The room code is generated *before* launching the service so the tunnel
@@ -483,7 +512,7 @@ async fn tor_host_task(
             gear,
             TunnelRole::Initiator,
             &event_tx,
-            &mut command_rx,
+            &mut channels,
         )
         .await
         {
@@ -513,7 +542,7 @@ async fn tor_join_task(
     join: TorJoinInfo,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut command_rx: mpsc::Receiver<SessionCommand>,
+    mut channels: SessionChannels,
 ) -> Result<(), SessionError> {
     let provider = Arc::new(ArtiTorProvider::new().await?);
     let transport: Arc<dyn TransportProvider> =
@@ -538,7 +567,7 @@ async fn tor_join_task(
         gear,
         TunnelRole::Responder,
         &event_tx,
-        &mut command_rx,
+        &mut channels,
     )
     .await
 }
@@ -548,7 +577,7 @@ async fn decoy_task(
     code: RoomCode,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut command_rx: mpsc::Receiver<SessionCommand>,
+    mut channels: SessionChannels,
 ) -> Result<(), SessionError> {
     let (local, mut peer) = tokio::io::duplex(256 * 1024);
     let k_pake = code.pake_secret();
@@ -573,7 +602,7 @@ async fn decoy_task(
         gear,
         TunnelRole::Initiator,
         &event_tx,
-        &mut command_rx,
+        &mut channels,
     )
     .await;
     peer_task.abort();
@@ -589,13 +618,13 @@ async fn host_task<A>(
     code: RoomCode,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    command_rx: mpsc::Receiver<SessionCommand>,
+    channels: SessionChannels,
 ) -> Result<(), SessionError>
 where
     A: ToSocketAddrs,
 {
     let listener = TcpListener::bind(address).await?;
-    host_on_task(listener, code, gear, event_tx, command_rx).await
+    host_on_task(listener, code, gear, event_tx, channels).await
 }
 
 async fn host_on_task(
@@ -603,7 +632,7 @@ async fn host_on_task(
     code: RoomCode,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut command_rx: mpsc::Receiver<SessionCommand>,
+    mut channels: SessionChannels,
 ) -> Result<(), SessionError> {
     let local = listener.local_addr()?;
     let _ = event_tx.send(SessionEvent::Listening(local)).await;
@@ -615,7 +644,7 @@ async fn host_on_task(
         gear,
         TunnelRole::Initiator,
         &event_tx,
-        &mut command_rx,
+        &mut channels,
     )
     .await
 }
@@ -625,7 +654,7 @@ async fn join_task<A>(
     code: RoomCode,
     gear: MetronomeGear,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut command_rx: mpsc::Receiver<SessionCommand>,
+    mut channels: SessionChannels,
 ) -> Result<(), SessionError>
 where
     A: ToSocketAddrs,
@@ -639,7 +668,7 @@ where
         gear,
         TunnelRole::Responder,
         &event_tx,
-        &mut command_rx,
+        &mut channels,
     )
     .await
 }
@@ -650,7 +679,7 @@ async fn run_session<S>(
     gear: MetronomeGear,
     role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
-    command_rx: &mut mpsc::Receiver<SessionCommand>,
+    channels: &mut SessionChannels,
 ) -> Result<(), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -678,7 +707,31 @@ where
     );
     let (sender, receiver) = connection.split();
     let _ = event_tx.send(SessionEvent::Sas(sas)).await;
-    let result = dispatcher(sender, receiver, event_tx, command_rx).await;
+    let panic_sender = sender.clone();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let result = tokio::join!(
+        async {
+            let result = dispatcher(sender, receiver, event_tx, &mut channels.commands).await;
+            let _ = done_tx.send(());
+            result
+        },
+        async {
+            loop {
+                tokio::select! {
+                    signal = channels.panic.recv() => {
+                        if signal.is_none() {
+                            break;
+                        }
+                        if let Ok(cell) = RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()) {
+                            let _ = panic_sender.send_urgent(cell).await;
+                        }
+                    }
+                    _ = &mut done_rx => break,
+                }
+            }
+        }
+    )
+    .0;
     tunnel_tasks.abort();
     result
 }
@@ -756,6 +809,11 @@ impl SasGate {
     }
 }
 
+enum DispatcherEvent {
+    Incoming(Result<RatchetCell, NetError>),
+    Command(Option<SessionCommand>),
+}
+
 async fn dispatcher(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
@@ -764,23 +822,64 @@ async fn dispatcher(
 ) -> Result<(), SessionError> {
     let mut deferred = VecDeque::new();
     let mut gate = SasGate::default();
+    let mut security_alerted = false;
     loop {
-        tokio::select! {
-            incoming = receiver.recv() => {
-                match incoming {
-                    Ok(cell) => handle_incoming(cell, &sender, &mut receiver, event_tx, &mut deferred, &mut gate).await,
-                    Err(_) => {
-                        let _ = event_tx.send(SessionEvent::Closed("tunnel closed".to_owned())).await;
-                        break;
-                    }
-                }
+        if receiver.take_security_alert() && !security_alerted {
+            security_alerted = true;
+            let _ = event_tx
+                .send(SessionEvent::SecurityAlert(
+                    "unauthenticated cell flood detected".to_owned(),
+                ))
+                .await;
+        }
+        let event = tokio::select! {
+            incoming = receiver.recv() => DispatcherEvent::Incoming(incoming),
+            command = commands.recv() => DispatcherEvent::Command(command),
+        };
+        match event {
+            DispatcherEvent::Incoming(Ok(cell)) => {
+                handle_incoming(
+                    cell,
+                    &sender,
+                    &mut receiver,
+                    event_tx,
+                    &mut deferred,
+                    &mut gate,
+                )
+                .await;
             }
-            command = commands.recv() => {
-                match command {
-                    Some(command) => handle_command(command, &sender, &mut receiver, event_tx, &mut deferred, &mut gate).await,
-                    None => break,
+            DispatcherEvent::Incoming(Err(_)) => {
+                let flooded = receiver.take_security_alert();
+                if flooded && !security_alerted {
+                    security_alerted = true;
+                    let _ = event_tx
+                        .send(SessionEvent::SecurityAlert(
+                            "unauthenticated cell flood detected".to_owned(),
+                        ))
+                        .await;
                 }
+                let reason = if flooded || security_alerted {
+                    "tunnel closed after invalid-cell flood"
+                } else {
+                    "tunnel closed"
+                };
+                let _ = event_tx
+                    .send(SessionEvent::Closed(reason.to_owned()))
+                    .await;
+                break;
             }
+            DispatcherEvent::Command(Some(command)) => {
+                handle_command(
+                    command,
+                    &sender,
+                    &mut receiver,
+                    event_tx,
+                    &mut deferred,
+                    &mut gate,
+                )
+                .await;
+            }
+            DispatcherEvent::Command(None) => break,
         }
         while let Some(cell) = deferred.pop_front() {
             handle_incoming(
@@ -943,11 +1042,6 @@ async fn handle_command(
                 let _ = sender.send(cell).await;
             }
         }
-        SessionCommand::Panic => {
-            if let Ok(cell) = RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()) {
-                let _ = sender.send_urgent(cell).await;
-            }
-        }
     }
 }
 
@@ -1023,6 +1117,21 @@ fn is_bidi_control(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_signals_are_bounded_and_coalesced() {
+        let (_command_tx, panic_tx, mut channels) = session_channels();
+        panic_tx.try_send(()).expect("first panic");
+        assert!(matches!(
+            panic_tx.try_send(()),
+            Err(mpsc::error::TrySendError::Full(()))
+        ));
+        assert_eq!(channels.panic.try_recv(), Ok(()));
+        assert!(matches!(
+            channels.panic.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
 
     #[test]
     fn tor_join_rejects_duplicate_endpoints_and_hostnames() {

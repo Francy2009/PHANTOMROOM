@@ -106,6 +106,7 @@ pub struct TunnelConnection {
     outbound: mpsc::Sender<RatchetCell>,
     urgent: mpsc::Sender<RatchetCell>,
     inbound: mpsc::Receiver<RatchetCell>,
+    security: mpsc::UnboundedReceiver<()>,
     gear: mpsc::Sender<MetronomeGear>,
 }
 
@@ -121,6 +122,7 @@ impl TunnelConnection {
             },
             TunnelReceiver {
                 inbound: self.inbound,
+                security: self.security,
             },
         )
     }
@@ -165,12 +167,23 @@ impl TunnelSender {
 /// Tunnel receiver.
 pub struct TunnelReceiver {
     inbound: mpsc::Receiver<RatchetCell>,
+    security: mpsc::UnboundedReceiver<()>,
 }
 
 impl TunnelReceiver {
     /// Receives a data cell.
     pub async fn recv(&mut self) -> Result<RatchetCell, NetError> {
         self.inbound.recv().await.ok_or(NetError::Closed)
+    }
+
+    /// Receives an immediate tunnel security alert.
+    pub async fn recv_security(&mut self) -> Result<(), NetError> {
+        self.security.recv().await.ok_or(NetError::Closed)
+    }
+
+    /// Returns and clears a pending security alert.
+    pub fn take_security_alert(&mut self) -> bool {
+        self.security.try_recv().is_ok()
     }
 }
 
@@ -218,6 +231,7 @@ impl IsochronousTunnel {
         let (outbound_tx, outbound_rx) = mpsc::channel(256);
         let (urgent_tx, urgent_rx) = mpsc::channel(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
+        let (security_tx, security_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::channel(256);
         let (gear_tx, gear_rx) = mpsc::channel(8);
 
@@ -237,6 +251,7 @@ impl IsochronousTunnel {
             reader,
             ratchet,
             inbound_tx,
+            security_tx,
             control_tx,
             config.frame_observer,
         ));
@@ -246,6 +261,7 @@ impl IsochronousTunnel {
                 outbound: outbound_tx,
                 urgent: urgent_tx,
                 inbound: inbound_rx,
+                security: security_rx,
                 gear: gear_tx,
             },
             TunnelTasks {
@@ -484,6 +500,7 @@ async fn recv_loop<R>(
     mut reader: R,
     ratchet: Arc<Mutex<PqDoubleRatchet>>,
     inbound: mpsc::Sender<RatchetCell>,
+    security: mpsc::UnboundedSender<()>,
     control: mpsc::Sender<Vec<u8>>,
     observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
 ) where
@@ -526,6 +543,7 @@ async fn recv_loop<R>(
                 // keep the receiver busy forever.
                 consecutive_invalid = consecutive_invalid.saturating_add(1);
                 if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_CELLS {
+                    let _ = security.send(());
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -585,6 +603,31 @@ mod tests {
 
         tasks.abort();
         drain.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_cell_flood_emits_a_specific_alert() {
+        let root = [8u8; 32];
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (connection, tasks) =
+            IsochronousTunnel::spawn(client, root, TunnelRole::Initiator, TunnelConfig::default());
+        let (_sender, mut receiver) = connection.split();
+        let (_server_read, mut server_write) = tokio::io::split(server);
+
+        for _ in 0..MAX_CONSECUTIVE_INVALID_CELLS {
+            server_write
+                .write_all(&[0xA5u8; CELL_WIRE_LEN])
+                .await
+                .expect("write invalid cell");
+        }
+        server_write.flush().await.expect("flush");
+
+        tokio::time::timeout(Duration::from_secs(2), receiver.recv_security())
+            .await
+            .expect("security alert deadline")
+            .expect("security alert");
+        assert!(matches!(receiver.recv().await, Err(NetError::Closed)));
+        tasks.abort();
     }
 
     #[tokio::test]

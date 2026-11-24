@@ -207,6 +207,23 @@ impl RamVault {
         Ok(())
     }
 
+    /// Deletes every blob and replaces the master key without sealing the vault.
+    ///
+    /// A sealed vault stays sealed. Key generation is transactional: on failure
+    /// the existing entries and master key remain unchanged.
+    pub fn clear(&mut self) -> VaultResult<()> {
+        if self.sealed {
+            return Err(VaultError::Sealed);
+        }
+        let new_master = SecretVec::random(MASTER_KEY_LEN)?;
+        self.entries.clear();
+        self.master_key.zeroize();
+        self.master_key = new_master;
+        self.used = 0;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
     /// Emergency wipe: drops every entry, zeroizes the master key and seals the
     /// vault. Subsequent operations fail with [`VaultError::Sealed`].
     pub fn wipe(&mut self) {
@@ -355,7 +372,19 @@ mod tests {
         ));
         assert!(matches!(vault.delete(id), Err(VaultError::NotFound(42))));
 
-        vault.insert(id, payload).expect("reinsert");
+        vault.insert(id, payload).expect("insert after delete");
+        assert_eq!(vault.generation(), 3);
+        vault.clear().expect("clear reusable vault");
+        assert!(vault.is_empty());
+        assert!(!vault.is_sealed());
+        assert_eq!(vault.used_bytes(), 0);
+        assert_eq!(vault.generation(), 4);
+        assert!(matches!(
+            vault.checkout_ephemeral_view(id),
+            Err(VaultError::NotFound(_))
+        ));
+
+        vault.insert(id, payload).expect("insert after clear");
         vault.wipe();
         assert!(vault.is_sealed());
         assert!(vault.is_empty());
@@ -365,6 +394,7 @@ mod tests {
         ));
         assert!(matches!(vault.insert(7, b"x"), Err(VaultError::Sealed)));
         assert!(matches!(vault.rotate_master_key(), Err(VaultError::Sealed)));
+        assert!(matches!(vault.clear(), Err(VaultError::Sealed)));
     }
 
     #[test]

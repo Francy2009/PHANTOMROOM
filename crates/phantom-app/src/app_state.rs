@@ -9,7 +9,8 @@ use std::sync::Arc;
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::RoomCode;
 use phantom_mem::{
-    active_memory_tier, MemorySecurityTier, RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES,
+    active_memory_tier, CageReport, MemorySecurityTier, RamVault, SecretVec,
+    DEFAULT_VAULT_QUOTA_BYTES,
 };
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
@@ -55,8 +56,8 @@ pub enum AppEvent {
 pub struct BootReport {
     /// Arti bootstrapped successfully.
     pub tor_ready: bool,
-    /// Landlock/Seccomp cage engaged.
-    pub cage_ready: bool,
+    /// Full kernel-cage report, absent until the cage probe completes.
+    pub cage: Option<CageReport>,
     /// Windows capture exclusion applied.
     pub anti_screenshot: bool,
 }
@@ -473,6 +474,9 @@ impl AppState {
 
     /// Sends the local chat input.
     pub fn send_chat(&mut self) {
+        if !self.session_active {
+            return;
+        }
         let text = self.chat_input.trim().to_owned();
         if text.is_empty() {
             return;
@@ -677,12 +681,14 @@ impl AppState {
     /// the preview must not survive the room they belong to.
     pub fn reset_room(&mut self) {
         self.wipe_sensitive();
+        if self.vault.clear().is_err() {
+            self.vault.wipe();
+            self.panic_triggered = true;
+        }
         self.screen = Screen::Home;
         self.session_active = false;
         self.joining = false;
         self.set_session_status("no session");
-        // The vault is not sealed here: it keeps other rooms' ephemeral files
-        // only until the process exits, and a plain "back" is not a panic.
     }
 
     /// Zeroizes every secret-bearing field except the vault (handled by the
@@ -782,6 +788,49 @@ mod tests {
         assert!(state.chat().is_empty());
         assert!(state.join_input().is_empty());
         assert!(!state.session_active());
+    }
+
+    #[test]
+    fn chat_is_not_marked_sent_without_a_live_session() {
+        let mut state = AppState::new().expect("state");
+        state.set_chat_input("not sent".to_owned());
+
+        state.send_chat();
+
+        assert!(state.chat().is_empty());
+        assert_eq!(state.chat_input(), "not sent");
+        state.set_session_active(true);
+        state.send_chat();
+        assert_eq!(state.chat().len(), 1);
+        assert!(state.chat_input().is_empty());
+    }
+
+    #[test]
+    fn leaving_a_room_clears_and_rekeys_the_vault() {
+        let mut state = AppState::new().expect("state");
+        let payload = SecretVec::from_slice(b"room file").expect("secret");
+        let generation = state.vault().generation();
+        let id = state
+            .store_file(
+                "room.txt".to_owned(),
+                CdrKind::Text,
+                0,
+                0,
+                Arc::new(payload),
+            )
+            .expect("store");
+        assert_eq!(state.vault().len(), 1);
+
+        state.reset_room();
+
+        assert!(state.vault().is_empty());
+        assert!(!state.vault().is_sealed());
+        assert!(state.vault().generation() > generation);
+        assert!(state.files().is_empty());
+        assert!(matches!(
+            state.vault().checkout_ephemeral_view(id),
+            Err(phantom_mem::VaultError::NotFound(_))
+        ));
     }
 
     #[test]
