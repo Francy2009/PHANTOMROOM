@@ -3,19 +3,29 @@
 //! Host-side zero-JIT sandbox for Content Disarm and Reconstruction.
 //!
 //! Every received file is parsed in a **fresh** `wasmi` interpreter instance:
-//! no JIT, no executable wasm pages, a hard fuel budget and a 64 MiB linear
-//! memory ceiling. The sanitised output is copied into a `phantom-mem`
-//! [`phantom_mem`] secret and handed to the caller; the instance is dropped
-//! immediately afterwards.
+//! no JIT, no executable wasm pages and a hard fuel budget. The guest's initial
+//! and maximum 64 MiB [`MAX_GUEST_LINEAR_MEMORY_BYTES`] are fixed at link time and
+//! apply only to guest linear memory,
+//! not total host memory. A separate 128 MiB
+//! [`MAX_HOST_WORKING_SET_BYTES`] logical-byte budget accounts for host input,
+//! guest wire buffers, the host output wire copy and the final payload; it is
+//! not a process RSS limit.
+//!
+//! Sensitive guest wire buffers and host-owned CDR byte buffers are zeroizing.
+//! All accessible guest linear memory is wiped before the `Store` and
+//! `Instance` are dropped, including on error paths. The sanitised output is
+//! copied into a `phantom-mem` secret and handed to the caller.
 //!
 //! The guest module itself lives in `wasm-guests/cdr-guest` and is built for
 //! `wasm32-unknown-unknown` without WASI.
+
+mod limits;
 
 pub mod cdr;
 pub mod engine;
 
 pub use cdr::{
-    CdrError, CdrKind, FUEL_BUDGET, MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
-    MAX_WASM_MEMORY_BYTES,
+    CdrError, CdrKind, FUEL_BUDGET, MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES,
+    MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
 pub use engine::{CdrEngine, CdrOutput};

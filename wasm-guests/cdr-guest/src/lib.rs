@@ -3,7 +3,8 @@
 //! Compiled for `wasm32-unknown-unknown` without WASI. The module has no
 //! filesystem, network, clock or environment imports. The host writes the
 //! input into a guest-owned `Vec`, calls [`phantom_process`], and reads the
-//! sanitised output from another guest-owned `Vec`.
+//! sanitised output from another guest-owned `Vec`. Sensitive wire buffers and
+//! decoded byte buffers use `Zeroizing` and are wiped when dropped.
 //!
 //! Output envelope:
 //!
@@ -14,7 +15,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const KIND_TEXT: u32 = 0;
 const KIND_PNG: u32 = 1;
@@ -27,8 +28,8 @@ const MAX_IMAGE_DIMENSION: u32 = 4096;
 const HEADER_LEN: usize = 13;
 const MAGIC: &[u8; 4] = b"CDR1";
 
-static INPUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-static OUTPUT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static INPUT: Mutex<Option<Zeroizing<Vec<u8>>>> = Mutex::new(None);
+static OUTPUT: Mutex<Option<Zeroizing<Vec<u8>>>> = Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
@@ -48,16 +49,17 @@ phantom_abi::export!(phantom_input_alloc(len: u32) -> u32 {
     if len == 0 || len > MAX_INPUT {
         return 0;
     }
-    let buffer = vec![0u8; len];
+    let buffer = Zeroizing::new(vec![0u8; len]);
     let ptr = ptr_u32(buffer.as_ptr());
     *lock(&INPUT) = Some(buffer);
     ptr
 });
 
 phantom_abi::export!(phantom_process(kind: u32) -> u32 {
-    let mut input = lock(&INPUT).take().unwrap_or_default();
+    // Taking the zeroizing input transfers its wipe-on-drop guarantee to this
+    // call, including every decoder/processing error path.
+    let input = lock(&INPUT).take().unwrap_or_default();
     let result = process(&input, kind);
-    input.zeroize();
 
     match result {
         Some(output) if output.len() <= MAX_OUTPUT => {
@@ -85,18 +87,16 @@ phantom_abi::export!(phantom_output_len() -> u32 {
 });
 
 phantom_abi::export!(phantom_output_clear() {
-    if let Some(mut output) = lock(&OUTPUT).take() {
-        output.zeroize();
-    }
+    // Dropping a taken zeroizing buffer wipes it before its allocation is freed.
+    drop(lock(&OUTPUT).take());
 });
 
 phantom_abi::export!(phantom_input_clear() {
-    if let Some(mut input) = lock(&INPUT).take() {
-        input.zeroize();
-    }
+    // Dropping a taken zeroizing buffer wipes it before its allocation is freed.
+    drop(lock(&INPUT).take());
 });
 
-fn process(input: &[u8], kind: u32) -> Option<Vec<u8>> {
+fn process(input: &[u8], kind: u32) -> Option<Zeroizing<Vec<u8>>> {
     match kind {
         KIND_TEXT => sanitize_text(input),
         KIND_PNG => sanitize_png(input),
@@ -106,29 +106,29 @@ fn process(input: &[u8], kind: u32) -> Option<Vec<u8>> {
     }
 }
 
-fn text_output(text: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_LEN + text.len());
+fn text_output(text: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + text.len()));
     out.extend_from_slice(MAGIC);
     out.push(0);
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&text);
+    out.extend_from_slice(text);
     out
 }
 
-fn image_output(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_LEN + rgba.len());
+fn image_output(width: u32, height: u32, rgba: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + rgba.len()));
     out.extend_from_slice(MAGIC);
     out.push(1);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&rgba);
+    out.extend_from_slice(rgba);
     out
 }
 
-fn sanitize_text(input: &[u8]) -> Option<Vec<u8>> {
+fn sanitize_text(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let text = std::str::from_utf8(input).ok()?;
-    let mut out = String::with_capacity(text.len());
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
     let mut chars = text.chars().peekable();
 
     while let Some(character) = chars.next() {
@@ -176,7 +176,7 @@ fn sanitize_text(input: &[u8]) -> Option<Vec<u8>> {
         out.push(character);
     }
 
-    Some(text_output(out.into_bytes()))
+    Some(text_output(out.as_bytes()))
 }
 
 fn is_bidi_control(character: char) -> bool {
@@ -190,7 +190,7 @@ fn is_bidi_control(character: char) -> bool {
     )
 }
 
-fn sanitize_png(input: &[u8]) -> Option<Vec<u8>> {
+fn sanitize_png(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(input));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -199,18 +199,23 @@ fn sanitize_png(input: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let size = reader.output_buffer_size()?;
-    let mut buffer = vec![0u8; size];
+    let mut buffer = Zeroizing::new(vec![0u8; size]);
     let frame = reader.next_frame(&mut buffer).ok()?;
     let bytes = &buffer[..frame.buffer_size()];
     let rgba = to_rgba(frame.color_type, bytes, width, height)?;
-    Some(image_output(width, height, rgba))
+    Some(image_output(width, height, &rgba))
 }
 
-fn to_rgba(color_type: png::ColorType, bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+fn to_rgba(
+    color_type: png::ColorType,
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<Zeroizing<Vec<u8>>> {
     let pixels = usize::try_from(width)
         .ok()?
         .checked_mul(usize::try_from(height).ok()?)?;
-    let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
+    let mut out = Zeroizing::new(Vec::with_capacity(pixels.checked_mul(4)?));
 
     match color_type {
         png::ColorType::Rgba => {
@@ -252,7 +257,7 @@ fn to_rgba(color_type: png::ColorType, bytes: &[u8], width: u32, height: u32) ->
     Some(out)
 }
 
-fn sanitize_jpeg(input: &[u8]) -> Option<Vec<u8>> {
+fn sanitize_jpeg(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
@@ -262,7 +267,7 @@ fn sanitize_jpeg(input: &[u8]) -> Option<Vec<u8>> {
         .set_max_width(MAX_IMAGE_DIMENSION as usize)
         .set_max_height(MAX_IMAGE_DIMENSION as usize);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(input), options);
-    let pixels = decoder.decode().ok()?;
+    let pixels = Zeroizing::new(decoder.decode().ok()?);
     let info = decoder.info()?;
     let width = u32::from(info.width);
     let height = u32::from(info.height);
@@ -276,10 +281,11 @@ fn sanitize_jpeg(input: &[u8]) -> Option<Vec<u8>> {
     if pixels.len() < expected {
         return None;
     }
-    Some(image_output(width, height, pixels[..expected].to_vec()))
+    let rgba = Zeroizing::new(pixels[..expected].to_vec());
+    Some(image_output(width, height, &rgba))
 }
 
-fn sanitize_webp(input: &[u8]) -> Option<Vec<u8>> {
+fn sanitize_webp(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(input)).ok()?;
     let (width, height) = decoder.dimensions();
     if !valid_dimensions(width, height) {
@@ -287,7 +293,7 @@ fn sanitize_webp(input: &[u8]) -> Option<Vec<u8>> {
     }
     let has_alpha = decoder.has_alpha();
     let size = decoder.output_buffer_size()?;
-    let mut buffer = vec![0u8; size];
+    let mut buffer = Zeroizing::new(vec![0u8; size]);
     decoder.read_image(&mut buffer).ok()?;
 
     let rgba = if has_alpha {
@@ -296,16 +302,92 @@ fn sanitize_webp(input: &[u8]) -> Option<Vec<u8>> {
         let pixels = usize::try_from(width)
             .ok()?
             .checked_mul(usize::try_from(height).ok()?)?;
-        let mut out = Vec::with_capacity(pixels.checked_mul(4)?);
+        let mut out = Zeroizing::new(Vec::with_capacity(pixels.checked_mul(4)?));
         for chunk in buffer.chunks_exact(3) {
             out.extend_from_slice(chunk);
             out.push(255);
         }
         out
     };
-    Some(image_output(width, height, rgba))
+    Some(image_output(width, height, &rgba))
 }
 
 fn valid_dimensions(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_buffers() {
+        drop(lock(&INPUT).take());
+        drop(lock(&OUTPUT).take());
+    }
+
+    #[test]
+    fn input_clear_releases_a_zeroizing_wire_buffer() {
+        let _serial = lock(&TEST_LOCK);
+        reset_buffers();
+
+        // Native x86_64 pointers need not fit the wasm32 ABI, so validate the
+        // stored allocation rather than the pointer returned by this host build.
+        phantom_input_alloc(32);
+        {
+            let mut input = lock(&INPUT);
+            let buffer: &mut Zeroizing<Vec<u8>> = input.as_mut().expect("input buffer");
+            assert_eq!(buffer.len(), 32);
+            buffer.fill(0xa5);
+        }
+
+        phantom_input_clear();
+        assert!(lock(&INPUT).is_none());
+        reset_buffers();
+    }
+
+    #[test]
+    fn process_consumes_input_and_publishes_a_zeroizing_output() {
+        let _serial = lock(&TEST_LOCK);
+        reset_buffers();
+        let input = b"safe text";
+
+        phantom_input_alloc(input.len() as u32);
+        assert_eq!(
+            lock(&INPUT).as_ref().expect("input buffer").len(),
+            input.len()
+        );
+        lock(&INPUT)
+            .as_mut()
+            .expect("input buffer")
+            .copy_from_slice(input);
+
+        let produced = phantom_process(KIND_TEXT);
+        assert!(produced > HEADER_LEN as u32);
+        assert!(lock(&INPUT).is_none());
+        {
+            let output = lock(&OUTPUT);
+            let buffer: &Zeroizing<Vec<u8>> = output.as_ref().expect("output buffer");
+            assert_eq!(&buffer[..MAGIC.len()], MAGIC);
+            assert_eq!(buffer.len(), produced as usize);
+        }
+
+        phantom_output_clear();
+        assert!(lock(&OUTPUT).is_none());
+        reset_buffers();
+    }
+
+    #[test]
+    fn invalid_kind_consumes_input_without_publishing_output() {
+        let _serial = lock(&TEST_LOCK);
+        reset_buffers();
+
+        phantom_input_alloc(8);
+        assert!(lock(&INPUT).is_some());
+        assert_eq!(phantom_process(u32::MAX), u32::MAX);
+        assert!(lock(&INPUT).is_none());
+        assert!(lock(&OUTPUT).is_none());
+        reset_buffers();
+    }
 }

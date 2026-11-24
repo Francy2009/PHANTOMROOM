@@ -21,7 +21,7 @@ exclude = ["wasm-guests/cdr-guest"]
 [workspace.package]
 version = "3.0.4"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.86"
 license = "AGPL-3.0-or-later"
 authors = ["PHANTOMROOM Contributors"]
 repository = "https://github.com/Francy2009/PHANTOMROOM-"
@@ -83,7 +83,8 @@ subtle = "2.6"
 zeroize = { version = "1.9", features = ["derive"] }
 
 # ---- Wasm sandbox --------------------------------------------------------------
-wasmi = { version = "2.0", default-features = false, features = [
+# wasmi 2.0.2 was yanked; 2.0.3 is the non-yanked patch with the same API.
+wasmi = { version = "=2.0.3", default-features = false, features = [
     "std",
     "deterministic",
     "validate",

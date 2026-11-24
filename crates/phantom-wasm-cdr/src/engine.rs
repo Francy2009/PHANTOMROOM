@@ -3,19 +3,25 @@
 use std::sync::OnceLock;
 
 use phantom_mem::SecretVec;
-use wasmi::{CompilationMode, Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
-use zeroize::Zeroize;
+use wasmi::{
+    CompilationMode, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cdr::{
-    CdrError, CdrKind, FUEL_BUDGET, MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
-    MAX_WASM_MEMORY_BYTES,
+    CdrError, CdrKind, FUEL_BUDGET, MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_IMAGE_DIMENSION,
+    MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
+};
+use crate::limits::{
+    GUEST_RESULT_HEADER_LEN, HostBuffer, HostWorkingSet, WorkingSetReservation,
 };
 
 const GUEST_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cdr_guest.wasm"));
-const HEADER_LEN: usize = 13;
 const MAGIC: &[u8; 4] = b"CDR1";
 const ABI_VERSION: u32 = 1;
 const HOST_STACK_BYTES: usize = 32 * 1024 * 1024;
+const WASM_PAGE_BYTES: u64 = 64 * 1024;
+const GUEST_MEMORY_PAGES: u64 = MAX_GUEST_LINEAR_MEMORY_BYTES as u64 / WASM_PAGE_BYTES;
 
 /// Immutable interpreter and eagerly translated module. The sandbox state
 /// (`Store` + `Instance` + linear memory) is created fresh for every file.
@@ -69,6 +75,121 @@ impl CdrEngine {
     }
 }
 
+/// Host-owned input copy tied to its working-set reservation.
+struct HostInput {
+    // Field order ensures the bytes are wiped before the reservation is released.
+    bytes: Zeroizing<Vec<u8>>,
+    _reservation: WorkingSetReservation,
+}
+
+impl HostInput {
+    fn new(input: &[u8], working_set: &HostWorkingSet) -> Result<Self, CdrError> {
+        let reservation = working_set
+            .reserve(HostBuffer::Input, input.len())
+            .map_err(|_| CdrError::HostWorkingSetExceeded)?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(input.len())
+            .map_err(|_| CdrError::HostWorkingSetExceeded)?;
+        bytes.extend_from_slice(input);
+        Ok(Self {
+            bytes,
+            _reservation: reservation,
+        })
+    }
+}
+
+/// Host-owned output wire copy tied to its working-set reservation.
+struct HostOutputWire {
+    // Field order ensures the bytes are wiped before the reservation is released.
+    bytes: Zeroizing<Vec<u8>>,
+    _reservation: WorkingSetReservation,
+}
+
+/// Wipes every accessible byte of guest linear memory before its owner drops.
+///
+/// The fixed guest has one linear memory and no start function. The guard is
+/// installed as soon as instantiation returns that memory, and therefore covers
+/// every later error return and the successful path. Guest wire reservations
+/// remain charged until after the wipe.
+struct GuestMemoryWipe<'a> {
+    memory: Memory,
+    store: &'a mut Store<StoreLimits>,
+    working_set: HostWorkingSet,
+    input_wire: Option<WorkingSetReservation>,
+    output_wire: Option<WorkingSetReservation>,
+    wiped: bool,
+}
+
+impl<'a> GuestMemoryWipe<'a> {
+    fn new(
+        memory: Memory,
+        store: &'a mut Store<StoreLimits>,
+        working_set: HostWorkingSet,
+    ) -> Self {
+        Self {
+            memory,
+            store,
+            working_set,
+            input_wire: None,
+            output_wire: None,
+            wiped: false,
+        }
+    }
+
+    fn store(&self) -> &Store<StoreLimits> {
+        self.store
+    }
+
+    fn store_mut(&mut self) -> &mut Store<StoreLimits> {
+        self.store
+    }
+
+    fn reserve_input_wire(&mut self, len: usize) -> Result<(), CdrError> {
+        self.input_wire = Some(
+            self.working_set
+                .reserve(HostBuffer::GuestInputWire, len)
+                .map_err(|_| CdrError::HostWorkingSetExceeded)?,
+        );
+        Ok(())
+    }
+
+    fn reserve_output_wire(&mut self, len: usize) -> Result<(), CdrError> {
+        self.output_wire = Some(
+            self.working_set
+                .reserve(HostBuffer::GuestOutputWire, len)
+                .map_err(|_| CdrError::HostWorkingSetExceeded)?,
+        );
+        Ok(())
+    }
+
+    fn wipe(&mut self) {
+        if !self.wiped {
+            let store = &mut *self.store;
+            self.memory.data_mut(store).zeroize();
+            self.wiped = true;
+        }
+    }
+}
+
+impl Drop for GuestMemoryWipe<'_> {
+    fn drop(&mut self) {
+        self.wipe();
+        // Dropping the reservations after the wipe models the wire buffers'
+        // lifetime: their storage remains charged until it is destroyed.
+        self.input_wire = None;
+        self.output_wire = None;
+    }
+}
+
+fn verify_guest_memory(memory: Memory, store: &Store<StoreLimits>) -> Result<(), CdrError> {
+    // A fixed initial and maximum size prevents relocation after secrets are written.
+    if memory.size(store) != GUEST_MEMORY_PAGES {
+        return Err(CdrError::GuestLoadFailed);
+    }
+    Ok(())
+}
+
 fn sanitize_inner(input: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
     if input.is_empty() {
         return Err(CdrError::Malformed(kind.label()));
@@ -77,10 +198,21 @@ fn sanitize_inner(input: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
         return Err(CdrError::InputTooLarge);
     }
 
+    let working_set = HostWorkingSet::new();
+    let input = HostInput::new(input, &working_set)?;
+    let output = run_guest(input, kind, &working_set)?;
+    parse_output(&output.bytes, kind, &working_set)
+}
+
+fn run_guest(
+    input: HostInput,
+    kind: CdrKind,
+    working_set: &HostWorkingSet,
+) -> Result<HostOutputWire, CdrError> {
     let (engine, module) = interpreter()?;
 
     let limits = StoreLimitsBuilder::new()
-        .memory_size(MAX_WASM_MEMORY_BYTES)
+        .memory_size(MAX_GUEST_LINEAR_MEMORY_BYTES)
         .build();
     let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
@@ -92,105 +224,115 @@ fn sanitize_inner(input: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
     let instance = linker
         .instantiate_and_start(&mut store, module)
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
+    let memory = instance
+        .get_memory(&store, "memory")
+        .ok_or(CdrError::GuestLoadFailed)?;
+    let mut wipe = GuestMemoryWipe::new(memory, &mut store, working_set.clone());
+    verify_guest_memory(memory, wipe.store())?;
 
     let abi_version = instance
-        .get_typed_func::<(), u32>(&store, "phantom_abi_version")
+        .get_typed_func::<(), u32>(wipe.store(), "phantom_abi_version")
         .map_err(|_| CdrError::GuestLoadFailed)?;
     let version = abi_version
-        .call(&mut store, ())
+        .call(wipe.store_mut(), ())
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
     if version != ABI_VERSION {
         return Err(CdrError::GuestLoadFailed);
     }
 
     let input_alloc = instance
-        .get_typed_func::<u32, u32>(&store, "phantom_input_alloc")
+        .get_typed_func::<u32, u32>(wipe.store(), "phantom_input_alloc")
         .map_err(|_| CdrError::GuestLoadFailed)?;
     let process = instance
-        .get_typed_func::<u32, u32>(&store, "phantom_process")
+        .get_typed_func::<u32, u32>(wipe.store(), "phantom_process")
         .map_err(|_| CdrError::GuestLoadFailed)?;
     let output_ptr = instance
-        .get_typed_func::<(), u32>(&store, "phantom_output_ptr")
+        .get_typed_func::<(), u32>(wipe.store(), "phantom_output_ptr")
         .map_err(|_| CdrError::GuestLoadFailed)?;
     let output_len = instance
-        .get_typed_func::<(), u32>(&store, "phantom_output_len")
+        .get_typed_func::<(), u32>(wipe.store(), "phantom_output_len")
         .map_err(|_| CdrError::GuestLoadFailed)?;
     let output_clear = instance
-        .get_typed_func::<(), ()>(&store, "phantom_output_clear")
+        .get_typed_func::<(), ()>(wipe.store(), "phantom_output_clear")
         .map_err(|_| CdrError::GuestLoadFailed)?;
     let input_clear = instance
-        .get_typed_func::<(), ()>(&store, "phantom_input_clear")
+        .get_typed_func::<(), ()>(wipe.store(), "phantom_input_clear")
         .map_err(|_| CdrError::GuestLoadFailed)?;
-    let memory = instance
-        .get_memory(&store, "memory")
-        .ok_or(CdrError::GuestLoadFailed)?;
 
-    let input_len = u32::try_from(input.len()).map_err(|_| CdrError::InputTooLarge)?;
+    let input_len = u32::try_from(input.bytes.len()).map_err(|_| CdrError::InputTooLarge)?;
+    wipe.reserve_input_wire(input.bytes.len())?;
     let input_pointer = input_alloc
-        .call(&mut store, input_len)
+        .call(wipe.store_mut(), input_len)
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
     if input_pointer == 0 {
         return Err(CdrError::SandboxTrapOrQuotaExceeded);
     }
-    {
-        let data = memory.data_mut(&mut store);
-        let start = input_pointer as usize;
-        let end = start
-            .checked_add(input.len())
-            .ok_or(CdrError::SandboxTrapOrQuotaExceeded)?;
-        if end > data.len() {
-            return Err(CdrError::SandboxTrapOrQuotaExceeded);
-        }
-        data[start..end].copy_from_slice(input);
-    }
+    memory
+        .write(
+            wipe.store_mut(),
+            input_pointer as usize,
+            input.bytes.as_slice(),
+        )
+        .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
+
+    // The guest now owns a separate wire copy; release the host copy and its
+    // accounting before the guest allocates any reconstructed output.
+    drop(input);
 
     let produced = process
-        .call(&mut store, kind.code())
+        .call(wipe.store_mut(), kind.code())
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
+    // A successful guest call consumes and drops its input even on a decode error.
+    wipe.input_wire = None;
     if produced == u32::MAX {
-        let _ = input_clear.call(&mut store, ());
-        let _ = output_clear.call(&mut store, ());
         return Err(CdrError::Malformed(kind.label()));
     }
 
     let pointer = output_ptr
-        .call(&mut store, ())
+        .call(wipe.store_mut(), ())
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
     let length = output_len
-        .call(&mut store, ())
+        .call(wipe.store_mut(), ())
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
     if pointer == 0 || length != produced {
-        let _ = output_clear.call(&mut store, ());
         return Err(CdrError::InvalidGuestResult);
     }
-    let length = length as usize;
+    let length = usize::try_from(length).map_err(|_| CdrError::OutputTooLarge)?;
     if length > MAX_OUTPUT_BYTES {
-        let _ = output_clear.call(&mut store, ());
         return Err(CdrError::OutputTooLarge);
     }
 
-    let mut bytes = {
-        let data = memory.data(&store);
-        let start = pointer as usize;
-        let end = start
-            .checked_add(length)
-            .ok_or(CdrError::SandboxTrapOrQuotaExceeded)?;
-        if end > data.len() {
-            let _ = output_clear.call(&mut store, ());
-            return Err(CdrError::SandboxTrapOrQuotaExceeded);
-        }
-        data[start..end].to_vec()
-    };
+    wipe.reserve_output_wire(length)?;
+    let reservation = working_set
+        .reserve(HostBuffer::HostOutputWire, length)
+        .map_err(|_| CdrError::HostWorkingSetExceeded)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| CdrError::HostWorkingSetExceeded)?;
+    bytes.resize(length, 0);
+    memory
+        .read(wipe.store(), pointer as usize, bytes.as_mut_slice())
+        .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
 
-    let _ = output_clear.call(&mut store, ());
-    let _ = input_clear.call(&mut store, ());
-    let result = parse_output(&bytes, kind);
-    bytes.zeroize();
-    result
+    // Explicit guest cleanup is best-effort; the full linear-memory wipe below
+    // is authoritative even if these calls trap after fuel exhaustion.
+    let _ = output_clear.call(wipe.store_mut(), ());
+    let _ = input_clear.call(wipe.store_mut(), ());
+    wipe.wipe();
+
+    Ok(HostOutputWire {
+        bytes,
+        _reservation: reservation,
+    })
 }
 
-fn parse_output(bytes: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
-    if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
+fn parse_output(
+    bytes: &[u8],
+    kind: CdrKind,
+    working_set: &HostWorkingSet,
+) -> Result<CdrOutput, CdrError> {
+    if bytes.len() < GUEST_RESULT_HEADER_LEN || &bytes[..4] != MAGIC {
         return Err(CdrError::InvalidGuestResult);
     }
     let payload_kind = bytes[4];
@@ -204,20 +346,19 @@ fn parse_output(bytes: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
             .try_into()
             .map_err(|_| CdrError::InvalidGuestResult)?,
     );
-    let payload = &bytes[HEADER_LEN..];
+    let payload = &bytes[GUEST_RESULT_HEADER_LEN..];
 
     match payload_kind {
-        0 => {
+        0 if kind == CdrKind::Text && width == 0 && height == 0 => {
             std::str::from_utf8(payload).map_err(|_| CdrError::InvalidUtf8)?;
             Ok(CdrOutput {
                 kind: CdrKind::Text,
                 width: 0,
                 height: 0,
-                payload: SecretVec::from_slice(payload)
-                    .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?,
+                payload: secret_payload(payload, working_set)?,
             })
         }
-        1 => {
+        1 if kind != CdrKind::Text => {
             if width == 0
                 || height == 0
                 || width > MAX_IMAGE_DIMENSION
@@ -237,10 +378,132 @@ fn parse_output(bytes: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
                 kind,
                 width,
                 height,
-                payload: SecretVec::from_slice(payload)
-                    .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?,
+                payload: secret_payload(payload, working_set)?,
             })
         }
         _ => Err(CdrError::InvalidGuestResult),
+    }
+}
+
+fn secret_payload(payload: &[u8], working_set: &HostWorkingSet) -> Result<SecretVec, CdrError> {
+    let _reservation = working_set
+        .reserve(HostBuffer::OutputPayload, payload.len())
+        .map_err(|_| CdrError::HostWorkingSetExceeded)?;
+    SecretVec::from_slice(payload).map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmi::Instance;
+
+    // One memory, one page, exported as "memory". No imports or start function.
+    const MEMORY_ONLY_WASM: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory section
+        0x07, 0x0a, 0x01, 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, // export
+    ];
+
+    fn envelope(payload_kind: u8, width: u32, height: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(GUEST_RESULT_HEADER_LEN + payload.len());
+        bytes.extend_from_slice(MAGIC);
+        bytes.push(payload_kind);
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[test]
+    fn output_envelope_must_match_the_requested_content_kind() {
+        let working_set = HostWorkingSet::new();
+        let text = envelope(0, 0, 0, b"safe");
+        parse_output(&text, CdrKind::Text, &working_set).expect("text envelope");
+        assert!(matches!(
+            parse_output(&text, CdrKind::Png, &working_set),
+            Err(CdrError::InvalidGuestResult)
+        ));
+
+        let invalid_text = envelope(0, 1, 0, b"safe");
+        assert!(matches!(
+            parse_output(&invalid_text, CdrKind::Text, &working_set),
+            Err(CdrError::InvalidGuestResult)
+        ));
+
+        let image = envelope(1, 1, 1, &[1, 2, 3, 4]);
+        assert!(matches!(
+            parse_output(&image, CdrKind::Text, &working_set),
+            Err(CdrError::InvalidGuestResult)
+        ));
+        parse_output(&image, CdrKind::Png, &working_set).expect("image envelope");
+    }
+
+    fn memory_fixture() -> (Engine, Store<StoreLimits>, Instance, Memory) {
+        let engine = Engine::default();
+        let module = Module::new(&engine, MEMORY_ONLY_WASM).expect("valid memory-only module");
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_GUEST_LINEAR_MEMORY_BYTES)
+            .build();
+        let mut store = Store::new(&engine, limits);
+        store.limiter(|limits| limits);
+        let instance = Linker::new(&engine)
+            .instantiate_and_start(&mut store, &module)
+            .expect("instantiate memory-only module");
+        let memory = instance
+            .get_memory(&store, "memory")
+            .expect("exported memory");
+        (engine, store, instance, memory)
+    }
+
+    #[test]
+    fn real_guest_memory_can_be_preallocated() {
+        let (engine, module) = interpreter().expect("load guest");
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_GUEST_LINEAR_MEMORY_BYTES)
+            .build();
+        let mut store = Store::new(engine, limits);
+        store.limiter(|limits| limits);
+        let instance = Linker::new(engine)
+            .instantiate_and_start(&mut store, module)
+            .expect("instantiate guest");
+        let memory = instance.get_memory(&store, "memory").expect("guest memory");
+
+        verify_guest_memory(memory, &store).expect("fixed guest memory");
+        assert_eq!(memory.size(&store), GUEST_MEMORY_PAGES);
+        assert!(memory.grow(&mut store, 1).is_err());
+    }
+
+    #[test]
+    fn memory_guard_wipes_every_accessible_byte_on_drop() {
+        let (_engine, mut store, _instance, memory) = memory_fixture();
+        memory.write(&mut store, 0, b"secret").expect("write first byte");
+        memory
+            .write(&mut store, 65_530, b"secret")
+            .expect("write last bytes");
+
+        let working_set = HostWorkingSet::new();
+        {
+            let mut guard = GuestMemoryWipe::new(memory, &mut store, working_set.clone());
+            guard.reserve_input_wire(6).expect("wire reservation");
+            assert_eq!(working_set.used(), 6);
+        }
+
+        assert!(memory.data(&store).iter().all(|byte| *byte == 0));
+        assert_eq!(working_set.used(), 0);
+    }
+
+    #[test]
+    fn memory_guard_wipes_on_an_early_error_return() {
+        let (_engine, mut store, _instance, memory) = memory_fixture();
+        let result: Result<(), ()> = (|| {
+            let mut guard = GuestMemoryWipe::new(memory, &mut store, HostWorkingSet::new());
+            memory
+                .write(guard.store_mut(), 17, b"secret")
+                .expect("write guest secret");
+            Err(())
+        })();
+
+        assert_eq!(result, Err(()));
+        assert!(memory.data(&store).iter().all(|byte| *byte == 0));
     }
 }

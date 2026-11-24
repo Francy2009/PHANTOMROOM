@@ -59,7 +59,11 @@ Cell types: `0x00 CHAFF`, `0x01 SAS_CONFIRM`, `0x02 CHAT_MSG`,
 - No `wgpu`, `wry`, `tauri`, `webkit2gtk`, `cranelift` or `wasmtime`.
 - GUI uses `iced` with the `tiny-skia` software renderer (CPU only).
 - Received files are parsed only inside a fresh `wasmi` interpreter instance
-  (no JIT, no executable Wasm pages, 500M fuel, 64 MiB linear-memory cap).
+  (no JIT, no executable Wasm pages, 500M fuel). The guest is linked with a fixed
+  initial and maximum 64 MiB linear memory; a separate 128 MiB per-run logical-byte CDR buffer
+  working set covers host/guest wire copies and the output payload. Neither
+  number is a process RSS limit. All accessible guest linear memory is wiped
+  before instance teardown.
 - No application writes to disk: no temp files, logs, SQLite or Tor cache on
   disk. Arti state/cache is placed in `/dev/shm` (RAM-backed) with an
   ephemeral keystore.
@@ -81,7 +85,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
 # CDR guest (embedded by the host build script)
-cargo build \
+cargo build --locked \
+  --config wasm-guests/cdr-guest/.cargo/config.toml \
   --manifest-path wasm-guests/cdr-guest/Cargo.toml \
   --target wasm32-unknown-unknown --release
 

@@ -60,7 +60,8 @@ jobs:
 
       - name: Build CDR guest
         run: |
-          cargo build \
+          cargo build --locked \
+            --config wasm-guests/cdr-guest/.cargo/config.toml \
             --manifest-path wasm-guests/cdr-guest/Cargo.toml \
             --target wasm32-unknown-unknown --release
 

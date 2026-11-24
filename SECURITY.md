@@ -72,5 +72,9 @@ records why it is not reachable here:
 | RUSTSEC-2026-0387 | `crypto-bigint` (via arti's ssh-key fork) | Timing variability affects secret ECDSA arithmetic. No secret ECDSA keys are handled; onion identity is ed25519. |
 
 Unmaintained or yanked transitive crates (currently `bincode`, `chrono`,
-`humantime`, `paste`, `ttf-parser`, `wasmi` 2.x) are reported as warnings in
-every run instead of being silenced, so they stay visible.
+`humantime`, `paste`, `ttf-parser`) are reported as warnings in every run
+instead of being silenced, so they stay visible.
+
+The CDR host pins `wasmi` and its companion crates to non-yanked 2.0.3.
+`wasmi` 2.0.0 through 2.0.2 are yanked, including the originally proposed
+2.0.2 patch, so the lockfile uses 2.0.3 for the complete dependency family.

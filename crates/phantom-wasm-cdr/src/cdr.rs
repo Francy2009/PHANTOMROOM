@@ -3,20 +3,15 @@
 //! The host engine is implemented in [`crate::engine`]. This module owns the
 //! limits and the error vocabulary shared by the engine, the UI and the tests.
 
-/// Hard linear-memory ceiling for a guest instance (64 MiB).
-pub const MAX_WASM_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+pub use crate::limits::{
+    MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
+};
 
 /// Fuel budget for a single CDR run (500 million interpreter units).
 pub const FUEL_BUDGET: u64 = 500_000_000;
 
 /// Maximum accepted image width or height.
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;
-
-/// Maximum accepted raw input size (8 MiB).
-pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum accepted sanitised output size (64 MiB).
-pub const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Class of content submitted to the CDR pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,6 +88,9 @@ pub enum CdrError {
     /// The reconstructed output is larger than [`MAX_OUTPUT_BYTES`].
     #[error("output exceeds the maximum accepted size")]
     OutputTooLarge,
+    /// A CDR buffer allocation or the aggregate working-set budget was exceeded.
+    #[error("host CDR buffer allocation or working-set limit exceeded")]
+    HostWorkingSetExceeded,
     /// The image dimensions exceed [`MAX_IMAGE_DIMENSION`].
     #[error("image dimensions exceed the maximum accepted size")]
     ImageTooLarge,

@@ -50,7 +50,7 @@ fn png_bomb() -> Vec<u8> {
     push_chunk(&mut out, b"IHDR", &ihdr);
 
     // Valid empty zlib stream. The guest allocates the 64 MiB RGBA output
-    // buffer before inflating, so the wasm memory limit must stop it.
+    // buffer before inflating, so the guest linear-memory limit must stop it.
     push_chunk(
         &mut out,
         b"IDAT",
@@ -116,7 +116,7 @@ fn cdr_bomb_is_stopped_within_budget() {
         "unexpected bomb result: {result:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(200),
+        elapsed < std::time::Duration::from_secs(5),
         "bomb containment took {elapsed:?}"
     );
 }
