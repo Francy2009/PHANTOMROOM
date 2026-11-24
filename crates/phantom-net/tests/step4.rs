@@ -9,7 +9,7 @@ use phantom_net::tor_engine::{
     MailboxEndpoint, MockFault, MockMemoryTorProvider, TransportProvider, MAX_MAILBOX_PAYLOAD,
     QUORUM_SIZE,
 };
-use phantom_net::{QuorumConfig, QuorumRendezvous};
+use phantom_net::{NetError, QuorumConfig, QuorumRendezvous};
 
 const DIFFICULTY: u32 = 8;
 const DESCRIPTOR: &str = "phantomroomtestroomtestroomtestroomtestroom.onion";
@@ -69,6 +69,7 @@ async fn run_rendezvous(
     let joiner_result = joiner_result.expect("joiner rendezvous");
     assert_eq!(host_result.descriptor.as_str(), DESCRIPTOR);
     assert_eq!(joiner_result.descriptor.as_str(), DESCRIPTOR);
+    assert_eq!(&*host_result.k_pake, &*joiner_result.k_pake);
     assert_eq!(
         host_result.client_auth.public,
         joiner_result.client_auth.public
@@ -90,4 +91,22 @@ async fn quorum_survives_byzantine_share_corruption() {
     let provider = provider(&endpoints, mailboxes());
     provider.set_fault(&endpoints[1], MockFault::CorruptPayload);
     run_rendezvous(provider, endpoints).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_rejects_duplicate_mailbox_endpoints() {
+    let mut duplicate = endpoints();
+    duplicate[1] = duplicate[0].clone();
+    let provider = provider(&duplicate, mailboxes());
+    let transport: Arc<dyn TransportProvider> = provider;
+    let rendezvous = QuorumRendezvous::new(
+        duplicate,
+        transport,
+        &RoomCode::generate(),
+        QuorumConfig::default(),
+    );
+    assert!(matches!(
+        rendezvous.host(DESCRIPTOR).await,
+        Err(NetError::MalformedFrame)
+    ));
 }

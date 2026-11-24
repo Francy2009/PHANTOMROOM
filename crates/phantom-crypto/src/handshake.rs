@@ -156,12 +156,10 @@ pub struct HandshakeSecrets {
 }
 
 /// Six distinct emoji plus six digits derived from the handshake transcript.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SasCode {
-    /// Indices into [`SAS_EMOJI`]; guaranteed distinct.
-    pub emoji_indices: [u8; SAS_EMOJI_COUNT],
-    /// Decimal digits `0..=9`.
-    pub digits: [u8; SAS_DIGITS],
+    emoji_indices: [u8; SAS_EMOJI_COUNT],
+    digits: [u8; SAS_DIGITS],
 }
 
 impl std::fmt::Debug for SasCode {
@@ -171,6 +169,29 @@ impl std::fmt::Debug for SasCode {
 }
 
 impl SasCode {
+    /// Validates externally supplied SAS components.
+    #[must_use]
+    pub fn new(emoji_indices: [u8; SAS_EMOJI_COUNT], digits: [u8; SAS_DIGITS]) -> Option<Self> {
+        if !emoji_indices
+            .iter()
+            .all(|index| usize::from(*index) < SAS_EMOJI.len())
+            || !digits.iter().all(|digit| *digit < 10)
+        {
+            return None;
+        }
+        for first in 0..emoji_indices.len() {
+            for second in (first + 1)..emoji_indices.len() {
+                if emoji_indices[first] == emoji_indices[second] {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            emoji_indices,
+            digits,
+        })
+    }
+
     /// Resolves the six emoji strings.
     #[must_use]
     pub fn emoji(&self) -> [&'static str; SAS_EMOJI_COUNT] {
@@ -234,7 +255,8 @@ pub fn handshake_responder_respond(
     let x_public = PublicKey::from(&x_secret);
 
     let ek = pq::parse_encapsulation_key(&init.mlkem_ek).ok_or(HandshakeError::InvalidKemKey)?;
-    let (ct_bytes, mut mlkem_shared_bytes) = pq::encapsulate(&ek);
+    let (ct_bytes, mlkem_shared_bytes) = pq::encapsulate(&ek);
+    let mlkem_shared = Zeroizing::new(mlkem_shared_bytes);
 
     let mac = compute_resp_mac(k_pake, init, &x_public.to_bytes(), &ct_bytes);
     let resp = HandshakeResp {
@@ -243,12 +265,12 @@ pub fn handshake_responder_respond(
         mac,
     };
 
-    let mut x_shared_bytes =
-        pq::x25519_shared(x_secret, init.x25519_public).ok_or(HandshakeError::InvalidX25519Key)?;
+    let x_shared = Zeroizing::new(
+        pq::x25519_shared(x_secret, init.x25519_public)
+            .ok_or(HandshakeError::InvalidX25519Key)?,
+    );
 
-    let root_key = derive_root_key(k_pake, &x_shared_bytes, &mlkem_shared_bytes, init, &resp);
-    x_shared_bytes.zeroize();
-    mlkem_shared_bytes.zeroize();
+    let root_key = derive_root_key(k_pake, &x_shared, &mlkem_shared, init, &resp);
 
     let sas = derive_sas(&root_key);
     let tor_client_auth = derive_tor_client_auth(k_pake);
@@ -276,14 +298,15 @@ pub fn handshake_initiator_finish(
         k_pake,
     } = state;
 
-    let mut mlkem_shared_bytes =
-        pq::decapsulate(&mlkem_dk, &resp.mlkem_ct).ok_or(HandshakeError::InvalidKemKey)?;
-    let mut x_shared_bytes =
-        pq::x25519_shared(x_secret, resp.x25519_public).ok_or(HandshakeError::InvalidX25519Key)?;
+    let mlkem_shared = Zeroizing::new(
+        pq::decapsulate(&mlkem_dk, &resp.mlkem_ct).ok_or(HandshakeError::InvalidKemKey)?,
+    );
+    let x_shared = Zeroizing::new(
+        pq::x25519_shared(x_secret, resp.x25519_public)
+            .ok_or(HandshakeError::InvalidX25519Key)?,
+    );
 
-    let root_key = derive_root_key(&k_pake, &x_shared_bytes, &mlkem_shared_bytes, &init, resp);
-    x_shared_bytes.zeroize();
-    mlkem_shared_bytes.zeroize();
+    let root_key = derive_root_key(&k_pake, &x_shared, &mlkem_shared, &init, resp);
 
     let sas = derive_sas(&root_key);
     let tor_client_auth = derive_tor_client_auth(&k_pake);
@@ -380,25 +403,35 @@ fn derive_root_key(
 }
 
 fn derive_sas(root_key: &[u8; 32]) -> SasCode {
-    let mut hash = blake3::derive_key(KDF_CONTEXT_SAS, root_key);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(KDF_CONTEXT_SAS.as_bytes());
+    hasher.update(root_key);
+    let mut reader = hasher.finalize_xof();
 
     let mut pool: [u8; SAS_EMOJI.len()] = std::array::from_fn(|index| index as u8);
-    for (index, byte) in hash.iter().enumerate().take(SAS_EMOJI_COUNT) {
+    for index in 0..SAS_EMOJI_COUNT {
         let remaining = SAS_EMOJI.len() - index;
-        let pick = index + (usize::from(*byte) % remaining);
+        let pick = index + uniform_index(&mut reader, remaining as u8);
         pool.swap(index, pick);
     }
-    let emoji_indices = [pool[0], pool[1], pool[2], pool[3], pool[4], pool[5]];
-
-    let mut digits = [0u8; SAS_DIGITS];
-    for (index, digit) in digits.iter_mut().enumerate() {
-        *digit = hash[SAS_EMOJI_COUNT + index] % 10;
-    }
-    hash.zeroize();
+    let emoji_indices = std::array::from_fn(|index| pool[index]);
+    let digits = std::array::from_fn(|_| uniform_index(&mut reader, 10) as u8);
 
     SasCode {
         emoji_indices,
         digits,
+    }
+}
+
+fn uniform_index(reader: &mut blake3::OutputReader, bound: u8) -> usize {
+    let limit = 256 - (256 % usize::from(bound));
+    loop {
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(reader, &mut byte).expect("BLAKE3 XOF is exhaustive");
+        let value = usize::from(byte[0]);
+        if value < limit {
+            return value % usize::from(bound);
+        }
     }
 }
 
@@ -430,6 +463,10 @@ mod tests {
             assert!(seen.insert(index), "emoji indices must be distinct");
         }
         assert!(sas.ct_eq(&sas));
+        assert!(SasCode::new(sas.emoji_indices, sas.digits).is_some());
+        assert!(SasCode::new([0, 0, 2, 3, 4, 5], [0; 6]).is_none());
+        assert!(SasCode::new([0, 1, 2, 3, 4, 16], [0; 6]).is_none());
+        assert!(SasCode::new([0, 1, 2, 3, 4, 5], [10; 6]).is_none());
     }
 
     #[test]

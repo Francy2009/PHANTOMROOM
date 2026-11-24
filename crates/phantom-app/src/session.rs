@@ -33,6 +33,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 /// Maximum accepted handshake frame (init is ~1.3 KiB).
 pub const MAX_HANDSHAKE_FRAME: usize = 8 * 1024;
@@ -461,7 +462,7 @@ async fn tor_host_task(
         Arc::new(RoutingTransportProvider::new(Arc::clone(&provider)));
     let rendezvous =
         QuorumRendezvous::new(mailboxes.clone(), transport, &code, QuorumConfig::default());
-    rendezvous.host(&onion).await?;
+    let rendezvous_result = rendezvous.host(&onion).await?;
     let _ = event_tx
         .send(SessionEvent::TorHostReady {
             code,
@@ -479,7 +480,7 @@ async fn tor_host_task(
         };
         match run_session(
             stream,
-            code,
+            rendezvous_result.k_pake.clone(),
             gear,
             TunnelRole::Initiator,
             &event_tx,
@@ -527,15 +528,14 @@ async fn tor_join_task(
     let result = rendezvous.joiner().await?;
     // Install the deterministic client-auth key so the restricted-discovery
     // tunnel onion service accepts us, then connect.
-    let tunnel_auth = derive_tor_client_auth(&join.code.pake_secret());
     let endpoint = MailboxEndpoint::new(result.descriptor.as_str(), 80);
-    provider.install_client_auth(&endpoint, &tunnel_auth.secret)?;
+    provider.install_client_auth(&endpoint, &result.client_auth.secret)?;
     let stream = provider
         .connect_stream(result.descriptor.as_str(), 80)
         .await?;
     run_session(
         stream,
-        join.code,
+        result.k_pake,
         gear,
         TunnelRole::Responder,
         &event_tx,
@@ -552,12 +552,14 @@ async fn decoy_task(
     mut command_rx: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), SessionError> {
     let (local, mut peer) = tokio::io::duplex(256 * 1024);
+    let k_pake = code.pake_secret();
 
     // The decoy peer answers the same handshake the real peer would, then keeps
     // the tunnel alive with plausible traffic. Its tasks stop when the handle is
     // dropped (see `DecoyTasks::drop`).
+    let peer_k_pake = k_pake.clone();
     let peer_task = tokio::spawn(async move {
-        let secrets = handshake_responder(&mut peer, &code).await.ok()?;
+        let secrets = handshake_responder(&mut peer, &peer_k_pake).await.ok()?;
         let root_key = *secrets.root_key;
         // Keep the handle alive for the whole session: aborting the task drops
         // it, and `DecoyTasks::drop` stops the decoy tunnel and actor.
@@ -568,7 +570,7 @@ async fn decoy_task(
 
     let result = run_session(
         local,
-        code,
+        k_pake,
         gear,
         TunnelRole::Initiator,
         &event_tx,
@@ -610,7 +612,7 @@ async fn host_on_task(
     let _ = event_tx.send(SessionEvent::Connected(peer)).await;
     run_session(
         stream,
-        code,
+        code.pake_secret(),
         gear,
         TunnelRole::Initiator,
         &event_tx,
@@ -634,7 +636,7 @@ where
     let _ = event_tx.send(SessionEvent::Connected(peer)).await;
     run_session(
         stream,
-        code,
+        code.pake_secret(),
         gear,
         TunnelRole::Responder,
         &event_tx,
@@ -645,7 +647,7 @@ where
 
 async fn run_session<S>(
     mut stream: S,
-    code: RoomCode,
+    k_pake: Zeroizing<[u8; 32]>,
     gear: MetronomeGear,
     role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
@@ -658,8 +660,8 @@ where
     // session slot open indefinitely.
     let secrets = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         match role {
-            TunnelRole::Initiator => handshake_initiator(&mut stream, &code).await,
-            TunnelRole::Responder => handshake_responder(&mut stream, &code).await,
+            TunnelRole::Initiator => handshake_initiator(&mut stream, &k_pake).await,
+            TunnelRole::Responder => handshake_responder(&mut stream, &k_pake).await,
         }
     })
     .await
@@ -684,13 +686,12 @@ where
 
 async fn handshake_initiator<S>(
     stream: &mut S,
-    code: &RoomCode,
+    k_pake: &[u8; 32],
 ) -> Result<HandshakeSecrets, SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let k_pake = code.pake_secret();
-    let (state, init) = handshake_initiator_start(&k_pake);
+    let (state, init) = handshake_initiator_start(k_pake);
     let bytes = postcard::to_allocvec(&init).map_err(|_| SessionError::Codec)?;
     write_frame(stream, &bytes).await?;
     let resp_bytes = read_frame(stream).await?;
@@ -700,15 +701,14 @@ where
 
 async fn handshake_responder<S>(
     stream: &mut S,
-    code: &RoomCode,
+    k_pake: &[u8; 32],
 ) -> Result<HandshakeSecrets, SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let k_pake = code.pake_secret();
     let init_bytes = read_frame(stream).await?;
     let init: HandshakeInit = postcard::from_bytes(&init_bytes).map_err(|_| SessionError::Codec)?;
-    let (secrets, resp) = handshake_responder_respond(&k_pake, &init)?;
+    let (secrets, resp) = handshake_responder_respond(k_pake, &init)?;
     let bytes = postcard::to_allocvec(&resp).map_err(|_| SessionError::Codec)?;
     write_frame(stream, &bytes).await?;
     Ok(secrets)

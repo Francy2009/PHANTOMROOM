@@ -48,6 +48,8 @@ impl Default for QuorumConfig {
 pub struct RendezvousResult {
     /// Reconstructed `.onion` descriptor.
     pub descriptor: Zeroizing<String>,
+    /// SPAKE2-derived tunnel authentication key.
+    pub k_pake: Zeroizing<[u8; 32]>,
     /// Deterministic Tor v3 client-auth keypair.
     pub client_auth: TorClientAuth,
 }
@@ -81,6 +83,7 @@ impl QuorumRendezvous {
 
     /// Host side: publishes the descriptor shares and returns the local result.
     pub async fn host(&self, descriptor: &str) -> Result<RendezvousResult, NetError> {
+        self.validate_endpoints()?;
         let (state, message_a) = pake_start_a(&self.pake_secret, HOST_ID, JOINER_ID);
         self.put_broadcast(message_tag(&self.slot_tag, b"a"), message_a)
             .await?;
@@ -91,7 +94,7 @@ impl QuorumRendezvous {
             .map_err(|_| NetError::ReconstructionFailed)?;
         let mut published = 0usize;
         for (index, share) in shares.into_iter().enumerate() {
-            let tag = share_tag(&self.slot_tag, index);
+            let tag = share_tag(&k_pake, index);
             if self
                 .put_to(&self.endpoints[index], tag, share)
                 .await
@@ -104,14 +107,17 @@ impl QuorumRendezvous {
             return Err(NetError::QuorumNotReached(published));
         }
 
+        let client_auth = derive_tor_client_auth(&k_pake);
         Ok(RendezvousResult {
             descriptor: Zeroizing::new(descriptor.to_owned()),
-            client_auth: derive_tor_client_auth(&k_pake),
+            k_pake,
+            client_auth,
         })
     }
 
     /// Joiner side: reconstructs the descriptor from at least two shares.
     pub async fn joiner(&self) -> Result<RendezvousResult, NetError> {
+        self.validate_endpoints()?;
         let (state, message_b) = pake_start_b(&self.pake_secret, HOST_ID, JOINER_ID);
         self.put_broadcast(message_tag(&self.slot_tag, b"b"), message_b)
             .await?;
@@ -122,16 +128,18 @@ impl QuorumRendezvous {
         for _ in 0..self.config.retries {
             let mut shares = Vec::with_capacity(QUORUM_SIZE);
             for index in 0..QUORUM_SIZE {
-                let tag = share_tag(&self.slot_tag, index);
+                let tag = share_tag(&k_pake, index);
                 if let Ok(Some(share)) = self.transport.get(&self.endpoints[index], tag).await {
                     shares.push(share);
                 }
             }
             match shamir::recover_descriptor(&shares, &k_pake) {
                 Ok(descriptor) => {
+                    let client_auth = derive_tor_client_auth(&k_pake);
                     return Ok(RendezvousResult {
                         descriptor,
-                        client_auth: derive_tor_client_auth(&k_pake),
+                        k_pake,
+                        client_auth,
                     });
                 }
                 Err(error) => last_error = map_shamir(error),
@@ -139,6 +147,17 @@ impl QuorumRendezvous {
             tokio::time::sleep(self.config.retry_delay).await;
         }
         Err(last_error)
+    }
+
+    fn validate_endpoints(&self) -> Result<(), NetError> {
+        for first in 0..self.endpoints.len() {
+            for second in (first + 1)..self.endpoints.len() {
+                if self.endpoints[first] == self.endpoints[second] {
+                    return Err(NetError::MalformedFrame);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn put_broadcast(&self, tag: [u8; 32], payload: Vec<u8>) -> Result<(), NetError> {
@@ -223,11 +242,11 @@ fn message_tag(slot_tag: &[u8; 32], role: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn share_tag(slot_tag: &[u8; 32], index: usize) -> [u8; 32] {
+fn share_tag(k_pake: &[u8; 32], index: usize) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"phantomroom-rendezvous-share-v1");
     hasher.update(&(index as u64).to_le_bytes());
-    hasher.update(slot_tag);
+    hasher.update(k_pake);
     *hasher.finalize().as_bytes()
 }
 

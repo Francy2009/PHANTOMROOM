@@ -768,10 +768,10 @@ mod tests {
         let mut state = AppState::new().expect("state");
         state.generate_code();
         state.set_join_input("leftover".to_owned());
-        state.set_sas(SasCode {
-            emoji_indices: [0, 1, 2, 3, 4, 5],
-            digits: [1, 2, 3, 4, 5, 6],
-        });
+        state.set_sas(
+            SasCode::new([0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6])
+                .expect("valid test SAS"),
+        );
         state.add_chat(ChatParty::Local, "secret line");
 
         state.reset_room();
