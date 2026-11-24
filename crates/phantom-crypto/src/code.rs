@@ -1,11 +1,11 @@
-//! High-entropy five-word room codes.
+//! High-entropy room codes.
 //!
-//! Wire format: `<slot: 1..=9999>-<w1>-<w2>-<w3>-<w4>-<w5>`.
+//! Wire format: `<slot: 1..=9999>` followed by ten words.
 //!
 //! The embedded EFF large wordlist contains 7776 distinct words (~12.9 bits
-//! each). Four random words plus the slot provide ~65 bits of entropy; the
-//! fifth word is a BLAKE3 checksum over the slot and the first four words, so a
-//! single typo is rejected before any network operation.
+//! each). Nine random words plus the slot provide ~129.61 bits of entropy; the
+//! tenth word is a BLAKE3 checksum over the slot and the random words, so a typo
+//! is rejected before any network operation.
 //!
 //! Two independent keys are derived with BLAKE3's KDF mode:
 //!
@@ -18,10 +18,10 @@ use rand::RngExt;
 use zeroize::Zeroizing;
 
 /// Number of words in a code.
-pub const WORDS_PER_CODE: usize = 5;
+pub const WORDS_PER_CODE: usize = 10;
 
 /// Number of random (non-checksum) words.
-pub const RANDOM_WORDS: usize = 4;
+pub const RANDOM_WORDS: usize = 9;
 
 /// Number of words in the embedded EFF large wordlist.
 pub const WORDLIST_SIZE: usize = 7776;
@@ -37,9 +37,9 @@ pub const SLOT_MAX: u16 = 9999;
 
 /// Minimum entropy of a complete code, in bits.
 ///
-/// Four random words from a 7776-word list plus the 9999-value slot give
-/// ~64.99 bits. The fifth word is checksum redundancy, not entropy.
-pub const MIN_CODE_ENTROPY_BITS: u32 = 64;
+/// Nine random words from a 7776-word list plus the 9999-value slot give
+/// ~129.61 bits. The tenth word is checksum redundancy, not entropy.
+pub const MIN_CODE_ENTROPY_BITS: u32 = 128;
 
 /// Domain separation context for `mailbox_slot_tag` derivation.
 pub const KDF_CONTEXT_SLOT_TAG: &str = "phantomroom 2026 mailbox slot tag v1";
@@ -134,11 +134,12 @@ impl RoomCode {
     /// Canonical textual representation.
     #[must_use]
     pub fn as_string(&self) -> String {
-        let words = self.word_strings();
-        format!(
-            "{}-{}-{}-{}-{}-{}",
-            self.slot, words[0], words[1], words[2], words[3], words[4]
-        )
+        let mut output = self.slot.to_string();
+        for word in self.word_strings() {
+            output.push('-');
+            output.push_str(word);
+        }
+        output
     }
 
     /// Public 256-bit mailbox routing tag.
@@ -161,21 +162,14 @@ impl RoomCode {
 
 impl fmt::Display for RoomCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let words = self.word_strings();
-        write!(
-            f,
-            "{}-{}-{}-{}-{}-{}",
-            self.slot, words[0], words[1], words[2], words[3], words[4]
-        )
+        f.write_str(&self.as_string())
     }
 }
 
 /// Redacted debug output: never print the code words.
 impl fmt::Debug for RoomCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RoomCode")
-            .field("slot", &self.slot)
-            .finish_non_exhaustive()
+        f.write_str("RoomCode(<redacted>)")
     }
 }
 
@@ -186,15 +180,26 @@ fn checksum_word(slot: u16, words: &[u16]) -> u16 {
     for word in words {
         hasher.update(&word.to_le_bytes());
     }
-    let hash = hasher.finalize();
-    let value = u16::from_le_bytes([hash.as_bytes()[0], hash.as_bytes()[1]]);
-    value % WORDLIST_SIZE as u16
+    let limit = (u32::MAX as usize + 1) / WORDLIST_SIZE * WORDLIST_SIZE;
+    loop {
+        let hash = hasher.finalize();
+        let value = u32::from_le_bytes([
+            hash.as_bytes()[0],
+            hash.as_bytes()[1],
+            hash.as_bytes()[2],
+            hash.as_bytes()[3],
+        ]) as usize;
+        if value < limit {
+            return (value % WORDLIST_SIZE) as u16;
+        }
+        hasher.update(b"rejection");
+    }
 }
 
 /// Parsing/validation failures for room codes.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CodeError {
-    #[error("room code must have a slot and five words")]
+    #[error("room code must have a slot and ten words")]
     WrongFieldCount,
     #[error("room code slot is out of range")]
     InvalidSlot,
@@ -241,33 +246,38 @@ mod tests {
 
         let code = RoomCode::generate();
         let mut fields: Vec<String> = code.to_string().split('-').map(str::to_owned).collect();
-        let original_checksum = fields[5].clone();
+        let checksum_position = WORDS_PER_CODE;
+        let original_checksum = fields[checksum_position].clone();
         let replacement = WORDLIST_TEXT
             .lines()
             .find(|word| *word != original_checksum)
             .expect("non-empty wordlist")
             .to_owned();
-        fields[5] = replacement;
+        fields[checksum_position] = replacement;
         assert_eq!(
             RoomCode::parse(&fields.join("-")),
             Err(CodeError::ChecksumMismatch)
         );
 
-        fields[5] = "notaword".to_owned();
+        fields[checksum_position] = "notaword".to_owned();
         assert_eq!(
             RoomCode::parse(&fields.join("-")),
-            Err(CodeError::UnknownWord(4))
+            Err(CodeError::UnknownWord(RANDOM_WORDS))
         );
 
         assert_eq!(RoomCode::parse("1-a-b"), Err(CodeError::WrongFieldCount));
-        assert_eq!(
-            RoomCode::parse("0-abacus-abdomen-abdominal-abide-zoology"),
-            Err(CodeError::InvalidSlot)
-        );
-        assert_eq!(
-            RoomCode::parse(" 1-abacus-abdomen-abdominal-abide-zoology"),
-            Err(CodeError::NonCanonical)
-        );
+        let invalid_slot = code.as_string().replacen(&code.slot.to_string(), "0", 1);
+        assert_eq!(RoomCode::parse(&invalid_slot), Err(CodeError::InvalidSlot));
+        let non_canonical = format!(" {code}");
+        assert_eq!(RoomCode::parse(&non_canonical), Err(CodeError::NonCanonical));
+    }
+
+    #[test]
+    fn debug_output_does_not_reveal_room_secrets() {
+        let code = RoomCode::generate();
+        let debug = format!("{code:?}");
+        assert_eq!(debug, "RoomCode(<redacted>)");
+        assert!(!debug.contains(&code.slot.to_string()));
     }
 
     #[test]

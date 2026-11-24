@@ -2,7 +2,7 @@
 //!
 //! Cryptographic core of PHANTOMROOM:
 //!
-//! * high-entropy five-word room codes ([`code`]);
+//! * high-entropy ten-word room codes ([`code`]);
 //! * adaptive BLAKE3 proof-of-work ([`pow`]);
 //! * authenticated Shamir 2-of-3 secret sharing ([`shamir`]);
 //! * hybrid X25519 + ML-KEM-768 handshake and SAS derivation ([`handshake`]);
