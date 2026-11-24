@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use phantom_crypto::pow::{self, PowProof, DEFAULT_DIFFICULTY_BITS};
 use phantom_mailboxd::{
-    apply, Mailbox, WireRequest, WireResponse, MAX_SLOT_BYTES, REQUEST_HEADER_LEN,
-    STATUS_MALFORMED, STATUS_TOO_LARGE,
+    apply, canonical_endpoint, Mailbox, MailboxConfig, WireRequest, WireResponse, MAX_SLOT_BYTES,
+    OP_PUT, REQUEST_HEADER_LEN, STATUS_MALFORMED, STATUS_TOO_LARGE,
 };
 use phantom_net::{MailboxEndpoint, TcpTransportProvider, TransportProvider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,7 +16,10 @@ async fn spawn_mailboxd() -> (MailboxEndpoint, tokio::task::JoinHandle<()>) {
         .await
         .expect("bind mailboxd");
     let address = listener.local_addr().expect("mailboxd address");
-    let mailbox = Arc::new(Mailbox::default());
+    let mailbox = Arc::new(Mailbox::new(MailboxConfig {
+        pow_endpoint: canonical_endpoint(&address.ip().to_string(), address.port()),
+        ..MailboxConfig::default()
+    }));
     let handle = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -83,19 +86,43 @@ async fn tcp_transport_roundtrip_against_mailboxd() {
     let provider = TcpTransportProvider::new();
     let tag = [0x42u8; 32];
     let minute = pow::current_unix_minute();
-    let nonce = pow::solve(&tag, minute, DEFAULT_DIFFICULTY_BITS).expect("solve");
+    let payload = b"phase-b".to_vec();
+    let context = pow::context(
+        OP_PUT,
+        &tag,
+        &canonical_endpoint(&endpoint.onion, endpoint.port),
+        &payload,
+    );
+    let nonce = pow::solve(&context, minute, DEFAULT_DIFFICULTY_BITS).expect("solve");
     let proof = PowProof { minute, nonce };
 
     provider
-        .put(&endpoint, tag, b"phase-b".to_vec(), proof)
+        .put(&endpoint, tag, payload.clone(), proof)
         .await
         .expect("put");
+    provider
+        .put(&endpoint, tag, payload.clone(), proof)
+        .await
+        .expect("identical retry");
+    let other = b"phase-c".to_vec();
+    let other_context = pow::context(
+        OP_PUT,
+        &tag,
+        &canonical_endpoint(&endpoint.onion, endpoint.port),
+        &other,
+    );
+    let other_proof = PowProof {
+        minute,
+        nonce: pow::solve(&other_context, minute, DEFAULT_DIFFICULTY_BITS).expect("solve"),
+    };
+    assert!(provider
+        .put(&endpoint, tag, other, other_proof)
+        .await
+        .is_err());
     assert_eq!(
         provider.get(&endpoint, tag).await.expect("get"),
-        Some(b"phase-b".to_vec())
+        Some(payload)
     );
-    provider.remove(&endpoint, tag).await.expect("remove");
-    assert_eq!(provider.get(&endpoint, tag).await.expect("get"), None);
 
     server.abort();
 }

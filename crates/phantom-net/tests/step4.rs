@@ -22,14 +22,19 @@ fn endpoints() -> [MailboxEndpoint; QUORUM_SIZE] {
     ]
 }
 
-fn mailboxes() -> [Arc<Mailbox>; QUORUM_SIZE] {
-    std::array::from_fn(|_| {
+fn mailboxes(endpoints: &[MailboxEndpoint; QUORUM_SIZE]) -> [Arc<Mailbox>; QUORUM_SIZE] {
+    std::array::from_fn(|index| {
+        let endpoint = &endpoints[index];
         Arc::new(Mailbox::new(MailboxConfig {
             capacity: 16,
             ttl: Duration::from_secs(120),
             max_payload: MAX_MAILBOX_PAYLOAD,
             difficulty_bits: DIFFICULTY,
             max_minute_skew: 2,
+            pow_endpoint: phantom_mailboxd::canonical_endpoint(
+                &endpoint.onion,
+                endpoint.port,
+            ),
         }))
     })
 }
@@ -79,7 +84,7 @@ async fn run_rendezvous(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quorum_survives_offline_and_flaky_mailbox() {
     let endpoints = endpoints();
-    let provider = provider(&endpoints, mailboxes());
+    let provider = provider(&endpoints, mailboxes(&endpoints));
     provider.set_fault(&endpoints[0], MockFault::Offline);
     provider.set_fault(&endpoints[1], MockFault::GarbageHalf);
     run_rendezvous(provider, endpoints).await;
@@ -88,7 +93,7 @@ async fn quorum_survives_offline_and_flaky_mailbox() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quorum_survives_byzantine_share_corruption() {
     let endpoints = endpoints();
-    let provider = provider(&endpoints, mailboxes());
+    let provider = provider(&endpoints, mailboxes(&endpoints));
     provider.set_fault(&endpoints[1], MockFault::CorruptPayload);
     run_rendezvous(provider, endpoints).await;
 }
@@ -97,7 +102,7 @@ async fn quorum_survives_byzantine_share_corruption() {
 async fn quorum_rejects_duplicate_mailbox_endpoints() {
     let mut duplicate = endpoints();
     duplicate[1] = duplicate[0].clone();
-    let provider = provider(&duplicate, mailboxes());
+    let provider = provider(&duplicate, mailboxes(&duplicate));
     let transport: Arc<dyn TransportProvider> = provider;
     let rendezvous = QuorumRendezvous::new(
         duplicate,

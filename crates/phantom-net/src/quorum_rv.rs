@@ -14,6 +14,7 @@ use phantom_crypto::handshake::{
 use phantom_crypto::pow::{self, PowProof, DEFAULT_DIFFICULTY_BITS};
 use phantom_crypto::shamir::{self, ShamirError};
 use phantom_crypto::RoomCode;
+use phantom_mailboxd::{canonical_endpoint, OP_PUT};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -22,6 +23,20 @@ use crate::NetError;
 
 const HOST_ID: &[u8] = b"phantomroom-host";
 const JOINER_ID: &[u8] = b"phantomroom-joiner";
+
+/// Rejects quorum configurations that do not name three distinct mailboxes.
+pub fn validate_mailbox_endpoints(
+    endpoints: &[MailboxEndpoint; QUORUM_SIZE],
+) -> Result<(), NetError> {
+    for first in 0..endpoints.len() {
+        for second in (first + 1)..endpoints.len() {
+            if endpoints[first] == endpoints[second] {
+                return Err(NetError::MalformedFrame);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Quorum retry policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,14 +165,7 @@ impl QuorumRendezvous {
     }
 
     fn validate_endpoints(&self) -> Result<(), NetError> {
-        for first in 0..self.endpoints.len() {
-            for second in (first + 1)..self.endpoints.len() {
-                if self.endpoints[first] == self.endpoints[second] {
-                    return Err(NetError::MalformedFrame);
-                }
-            }
-        }
-        Ok(())
+        validate_mailbox_endpoints(&self.endpoints)
     }
 
     async fn put_broadcast(&self, tag: [u8; 32], payload: Vec<u8>) -> Result<(), NetError> {
@@ -219,10 +227,16 @@ impl QuorumRendezvous {
     ) -> Result<(), NetError> {
         let minute = pow::current_unix_minute();
         let difficulty = self.config.difficulty_bits;
+        let context = pow::context(
+            OP_PUT,
+            &tag,
+            &canonical_endpoint(&endpoint.onion, endpoint.port),
+            &payload,
+        );
         let deadline = Duration::from_secs(crate::tor_engine::RENDEZVOUS_TIMEOUT_SECS);
         let nonce = tokio::time::timeout(
             deadline,
-            tokio::task::spawn_blocking(move || pow::solve(&tag, minute, difficulty)),
+            tokio::task::spawn_blocking(move || pow::solve(&context, minute, difficulty)),
         )
         .await
         .map_err(|_| NetError::Timeout)?

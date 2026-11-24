@@ -6,6 +6,7 @@
 //! offline, millisecond-scale transport with injectable faults.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,10 +20,12 @@ use futures::StreamExt;
 use phantom_crypto::handshake::TorClientAuth;
 use phantom_crypto::pow::PowProof;
 use phantom_mailboxd::{
-    Mailbox, RelayError, WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_INVALID_POW,
-    STATUS_NOT_FOUND, STATUS_OK, STATUS_TOO_LARGE,
+    apply, Mailbox, RelayError, WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_CAPACITY,
+    STATUS_INVALID_POW, STATUS_NOT_FOUND, STATUS_OCCUPIED, STATUS_OK, STATUS_RATE_LIMITED,
+    STATUS_TOO_LARGE,
 };
 use safelog::DisplayRedacted;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tor_cell::relaycell::msg::Connected;
@@ -43,7 +46,7 @@ pub const QUORUM_SIZE: usize = 3;
 pub const QUORUM_THRESHOLD: usize = 2;
 
 /// Maximum mailbox payload accepted by the transport (2 KiB).
-pub const MAX_MAILBOX_PAYLOAD: usize = 2048;
+pub const MAX_MAILBOX_PAYLOAD: usize = phantom_mailboxd::MAX_SLOT_BYTES;
 
 /// Blind mailbox endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,7 +76,7 @@ impl MailboxEndpoint {
 /// and leaking its IP via DNS resolution.
 #[must_use]
 pub fn is_valid_mailbox_host(host: &str) -> bool {
-    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+    if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
         return true;
     }
     let Some(prefix) = host.strip_suffix(".onion") else {
@@ -104,8 +107,6 @@ pub trait TransportProvider: Send + Sync {
         tag: [u8; 32],
     ) -> Result<Option<Vec<u8>>, NetError>;
 
-    /// Removes a slot.
-    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError>;
 }
 
 /// Injectable mock faults.
@@ -192,15 +193,29 @@ impl TransportProvider for MockMemoryTorProvider {
         } else {
             payload
         };
-        entry
-            .mailbox
-            .put(
-                tag,
-                payload,
-                proof,
-                phantom_crypto::pow::current_unix_minute(),
-            )
-            .map_err(map_relay)
+        let request = WireRequest::put(tag, payload, proof);
+        let response = apply(
+            &entry.mailbox,
+            &request,
+            phantom_crypto::pow::current_unix_minute(),
+        );
+        match response.status {
+            STATUS_OK => Ok(()),
+            STATUS_OCCUPIED => {
+                let stored = entry.mailbox.get(&tag).map_err(map_relay)?;
+                if payloads_match(&request.payload, &stored) {
+                    Ok(())
+                } else {
+                    Err(NetError::MailboxRejected("occupied payload mismatch"))
+                }
+            }
+            STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
+            STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
+            STATUS_CAPACITY | STATUS_RATE_LIMITED => {
+                Err(NetError::MailboxRejected("mailbox unavailable"))
+            }
+            _ => Err(NetError::MalformedFrame),
+        }
     }
 
     async fn get(
@@ -226,20 +241,10 @@ impl TransportProvider for MockMemoryTorProvider {
         }
     }
 
-    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError> {
-        let mut endpoints = self
-            .endpoints
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = endpoints.get_mut(endpoint).ok_or(NetError::Unreachable)?;
-        if entry.fault == MockFault::Offline {
-            return Err(NetError::Unreachable);
-        }
-        match entry.mailbox.remove(&tag) {
-            Ok(()) | Err(RelayError::NotFound) => Ok(()),
-            Err(error) => Err(map_relay(error)),
-        }
-    }
+}
+
+pub(crate) fn payloads_match(expected: &[u8], actual: &[u8]) -> bool {
+    expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
 }
 
 fn map_relay(error: RelayError) -> NetError {
@@ -251,6 +256,7 @@ fn map_relay(error: RelayError) -> NetError {
         // Mock transport only: the real providers map this to success.
         RelayError::SlotOccupied => NetError::MailboxRejected("slot already occupied"),
         RelayError::Malformed => NetError::MalformedFrame,
+        RelayError::RateLimited => NetError::MailboxRejected("request budget exhausted"),
     }
 }
 
@@ -500,6 +506,9 @@ impl ArtiTorProvider {
                 .map_err(|_| NetError::MalformedFrame)?;
             let length =
                 WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
+            if length > MAX_MAILBOX_PAYLOAD {
+                return Err(NetError::MailboxPayloadTooLarge);
+            }
             let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
             full.extend_from_slice(&header);
             if length > 0 {
@@ -526,15 +535,23 @@ impl TransportProvider for ArtiTorProvider {
         payload: Vec<u8>,
         proof: PowProof,
     ) -> Result<(), NetError> {
-        let response = self
-            .request(endpoint, &WireRequest::put(tag, payload, proof))
-            .await?;
+        let request = WireRequest::put(tag, payload, proof);
+        let response = self.request(endpoint, &request).await?;
         match response.status {
-            // An occupied slot means our earlier attempt already landed: the
-            // mailbox never overwrites, so this is a successful retry.
-            STATUS_OK | phantom_mailboxd::STATUS_OCCUPIED => Ok(()),
+            STATUS_OK => Ok(()),
+            STATUS_OCCUPIED => {
+                let stored = self.get(endpoint, tag).await?.ok_or(NetError::MalformedFrame)?;
+                if payloads_match(&request.payload, &stored) {
+                    Ok(())
+                } else {
+                    Err(NetError::MailboxRejected("occupied payload mismatch"))
+                }
+            }
             STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
             STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
+            STATUS_CAPACITY | STATUS_RATE_LIMITED => {
+                Err(NetError::MailboxRejected("mailbox unavailable"))
+            }
             _ => Err(NetError::MalformedFrame),
         }
     }
@@ -552,11 +569,4 @@ impl TransportProvider for ArtiTorProvider {
         }
     }
 
-    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError> {
-        let response = self.request(endpoint, &WireRequest::remove(tag)).await?;
-        match response.status {
-            STATUS_OK | STATUS_NOT_FOUND => Ok(()),
-            _ => Err(NetError::MalformedFrame),
-        }
-    }
 }

@@ -7,7 +7,9 @@ use std::time::Duration;
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme};
 use phantom_mem::{engage_zero_disk_cage, SecretVec};
-use phantom_net::{is_valid_mailbox_host, MailboxEndpoint, MetronomeGear};
+use phantom_net::{
+    is_valid_mailbox_host, validate_mailbox_endpoints, MailboxEndpoint, MetronomeGear,
+};
 use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
 use zeroize::Zeroize;
@@ -784,7 +786,9 @@ fn parse_mailboxes(input: &str) -> Option<[MailboxEndpoint; 3]> {
             port: port.parse().ok()?,
         })
     };
-    Some([parse(parts[0])?, parse(parts[1])?, parse(parts[2])?])
+    let endpoints = [parse(parts[0])?, parse(parts[1])?, parse(parts[2])?];
+    validate_mailbox_endpoints(&endpoints).ok()?;
+    Some(endpoints)
 }
 
 async fn bootstrap() -> BootReport {

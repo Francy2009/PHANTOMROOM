@@ -27,13 +27,14 @@ pub const SLOT_TTL: Duration = Duration::from_secs(120);
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Wire protocol version.
-pub const WIRE_VERSION: u8 = 1;
+pub const WIRE_VERSION: u8 = 2;
 /// Write operation.
 pub const OP_PUT: u8 = 0;
 /// Read operation.
 pub const OP_GET: u8 = 1;
-/// Delete operation.
-pub const OP_REMOVE: u8 = 2;
+
+/// Maximum requests accepted globally in one minute.
+pub const MAX_REQUESTS_PER_MINUTE: u64 = 4096;
 
 /// Success status.
 pub const STATUS_OK: u8 = 0;
@@ -50,6 +51,8 @@ pub const STATUS_MALFORMED: u8 = 5;
 
 /// The slot already holds a payload; `put` never overwrites.
 pub const STATUS_OCCUPIED: u8 = 6;
+/// Request budget exhausted.
+pub const STATUS_RATE_LIMITED: u8 = 7;
 
 /// Request header length.
 pub const REQUEST_HEADER_LEN: usize = 1 + 1 + 32 + 8 + 8 + 2;
@@ -71,10 +74,12 @@ pub enum RelayError {
     CapacityExhausted,
     #[error("malformed wire request")]
     Malformed,
+    #[error("request budget exhausted")]
+    RateLimited,
 }
 
 /// Mailbox configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxConfig {
     /// Maximum active slots.
     pub capacity: usize,
@@ -86,6 +91,14 @@ pub struct MailboxConfig {
     pub difficulty_bits: u32,
     /// Accepted minute skew.
     pub max_minute_skew: u64,
+    /// Canonical public endpoint committed to by every write proof.
+    pub pow_endpoint: String,
+}
+
+/// Returns the canonical endpoint representation used by the PoW context.
+#[must_use]
+pub fn canonical_endpoint(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
 }
 
 impl Default for MailboxConfig {
@@ -96,14 +109,56 @@ impl Default for MailboxConfig {
             max_payload: MAX_SLOT_BYTES,
             difficulty_bits: DEFAULT_DIFFICULTY_BITS,
             max_minute_skew: 2,
+            pow_endpoint: String::new(),
         }
+    }
+}
+
+#[derive(Debug)]
+struct BudgetWindow {
+    started_at: Instant,
+    requests: u64,
+}
+
+/// Fixed-window request budget shared by all daemon connections.
+#[derive(Debug)]
+pub struct RequestBudget {
+    window: Mutex<BudgetWindow>,
+}
+
+impl Default for RequestBudget {
+    fn default() -> Self {
+        Self {
+            window: Mutex::new(BudgetWindow {
+                started_at: Instant::now(),
+                requests: 0,
+            }),
+        }
+    }
+}
+
+impl RequestBudget {
+    /// Records a request, returning `false` when the current window is full.
+    pub fn accept(&self) -> bool {
+        let mut window = match self.window.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if window.started_at.elapsed() >= Duration::from_secs(60) {
+            window.started_at = Instant::now();
+            window.requests = 0;
+        }
+        if window.requests >= MAX_REQUESTS_PER_MINUTE {
+            return false;
+        }
+        window.requests += 1;
+        true
     }
 }
 
 struct Slot {
     payload: Vec<u8>,
     expires_at: Instant,
-    last_access: Instant,
 }
 
 /// RAM-only mailbox store.
@@ -124,7 +179,10 @@ impl Mailbox {
     pub fn new(config: MailboxConfig) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
-            config,
+            config: MailboxConfig {
+                max_payload: config.max_payload.min(MAX_SLOT_BYTES),
+                ..config
+            },
         }
     }
 
@@ -139,8 +197,17 @@ impl Mailbox {
         if payload.len() > self.config.max_payload {
             return Err(RelayError::PayloadTooLarge);
         }
-        pow::verify_fresh(
+        if self.config.pow_endpoint.is_empty() {
+            return Err(RelayError::InvalidPow);
+        }
+        let context = pow::context(
+            OP_PUT,
             &tag,
+            &self.config.pow_endpoint,
+            payload.as_slice(),
+        );
+        pow::verify_fresh(
+            &context,
             proof.minute,
             now_minute,
             self.config.max_minute_skew,
@@ -159,28 +226,17 @@ impl Mailbox {
             return Err(RelayError::SlotOccupied);
         }
         if slots.len() >= self.config.capacity {
-            let oldest = slots
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_access)
-                .map(|(tag, _)| *tag);
-            let Some(oldest) = oldest else {
-                return Err(RelayError::CapacityExhausted);
-            };
-            slots.remove(&oldest);
+            return Err(RelayError::CapacityExhausted);
         }
         let expires_at = now.checked_add(self.config.ttl).unwrap_or(now);
         slots.insert(
             tag,
-            Slot {
-                payload,
-                expires_at,
-                last_access: now,
-            },
+            Slot { payload, expires_at },
         );
         Ok(())
     }
 
-    /// Fetches a payload and refreshes its LRU timestamp.
+    /// Fetches a payload.
     pub fn get(&self, tag: &[u8; 32]) -> Result<Vec<u8>, RelayError> {
         let now = Instant::now();
         let mut slots = self.lock();
@@ -189,21 +245,7 @@ impl Mailbox {
             slots.remove(tag);
             return Err(RelayError::NotFound);
         }
-        let Some(slot) = slots.get_mut(tag) else {
-            return Err(RelayError::NotFound);
-        };
-        slot.last_access = now;
-        Ok(slot.payload.clone())
-    }
-
-    /// Removes a slot.
-    pub fn remove(&self, tag: &[u8; 32]) -> Result<(), RelayError> {
-        let now = Instant::now();
-        let mut slots = self.lock();
-        match slots.remove(tag) {
-            Some(slot) if slot.expires_at > now => Ok(()),
-            _ => Err(RelayError::NotFound),
-        }
+        slots.get(tag).map(|slot| slot.payload.clone()).ok_or(RelayError::NotFound)
     }
 
     /// Evicts every expired slot.
@@ -267,20 +309,6 @@ impl WireRequest {
     pub fn get(tag: [u8; 32]) -> Self {
         Self {
             op: OP_GET,
-            tag,
-            proof: PowProof {
-                minute: 0,
-                nonce: 0,
-            },
-            payload: Vec::new(),
-        }
-    }
-
-    /// Builds a delete request.
-    #[must_use]
-    pub fn remove(tag: [u8; 32]) -> Self {
-        Self {
-            op: OP_REMOVE,
             tag,
             proof: PowProof {
                 minute: 0,
@@ -365,6 +393,7 @@ impl WireResponse {
             RelayError::CapacityExhausted => STATUS_CAPACITY,
             RelayError::SlotOccupied => STATUS_OCCUPIED,
             RelayError::Malformed => STATUS_MALFORMED,
+            RelayError::RateLimited => STATUS_RATE_LIMITED,
         };
         Self::new(status, Vec::new())
     }
@@ -420,8 +449,7 @@ pub fn apply(mailbox: &Mailbox, request: &WireRequest, now_minute: u64) -> WireR
                 now_minute,
             )
             .map(|()| Vec::new()),
-        OP_GET => mailbox.get(&request.tag),
-        OP_REMOVE => mailbox.remove(&request.tag).map(|()| Vec::new()),
+        OP_GET if request.payload.is_empty() => mailbox.get(&request.tag),
         _ => Err(RelayError::Malformed),
     };
     match result {
@@ -437,6 +465,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod tests {
     use super::*;
 
+    const ENDPOINT: &str = "127.0.0.1:7001";
+
     fn config() -> MailboxConfig {
         MailboxConfig {
             capacity: 8,
@@ -444,11 +474,13 @@ mod tests {
             max_payload: MAX_SLOT_BYTES,
             difficulty_bits: 8,
             max_minute_skew: 2,
+            pow_endpoint: ENDPOINT.to_owned(),
         }
     }
 
-    fn proof(tag: &[u8; 32], minute: u64) -> PowProof {
-        let nonce = pow::solve(tag, minute, 8).expect("pow");
+    fn proof(tag: &[u8; 32], payload: &[u8], minute: u64) -> PowProof {
+        let context = pow::context(OP_PUT, tag, ENDPOINT, payload);
+        let nonce = pow::solve(&context, minute, 8).expect("pow");
         PowProof { minute, nonce }
     }
 
@@ -457,15 +489,22 @@ mod tests {
         let mailbox = Mailbox::new(config());
         let tag = [0x5Au8; 32];
         let minute = pow::current_unix_minute();
-        let valid = proof(&tag, minute);
+        let valid = proof(&tag, b"genuine-share", minute);
 
         mailbox
             .put(tag, b"genuine-share".to_vec(), valid, minute)
             .expect("first put");
-        // Same tag, valid proof, different payload: must be refused so a
-        // corrupted share cannot replace the real one.
+        assert_eq!(
+            mailbox.put(tag, b"genuine-share".to_vec(), valid, minute),
+            Err(RelayError::SlotOccupied)
+        );
         assert_eq!(
             mailbox.put(tag, b"forged-share".to_vec(), valid, minute),
+            Err(RelayError::InvalidPow)
+        );
+        let forged = proof(&tag, b"forged-share", minute);
+        assert_eq!(
+            mailbox.put(tag, b"forged-share".to_vec(), forged, minute),
             Err(RelayError::SlotOccupied)
         );
         assert_eq!(mailbox.get(&tag).expect("get"), b"genuine-share");
@@ -476,7 +515,7 @@ mod tests {
         let mailbox = Mailbox::new(config());
         let tag = [0x11u8; 32];
         let minute = pow::current_unix_minute();
-        let valid = proof(&tag, minute);
+        let valid = proof(&tag, b"hello", minute);
 
         mailbox
             .put(tag, b"hello".to_vec(), valid, minute)
@@ -498,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn ttl_and_lru_eviction() {
+    fn ttl_expiry_never_evicts_an_active_slot() {
         let mailbox = Mailbox::new(MailboxConfig {
             capacity: 2,
             ttl: Duration::from_millis(50),
@@ -510,22 +549,89 @@ mod tests {
         let tag_c = [0xCCu8; 32];
 
         mailbox
-            .put(tag_a, b"a".to_vec(), proof(&tag_a, minute), minute)
+            .put(tag_a, b"a".to_vec(), proof(&tag_a, b"a", minute), minute)
             .expect("put a");
         mailbox
-            .put(tag_b, b"b".to_vec(), proof(&tag_b, minute), minute)
+            .put(tag_b, b"b".to_vec(), proof(&tag_b, b"b", minute), minute)
             .expect("put b");
-        assert_eq!(mailbox.get(&tag_a).expect("touch a"), b"a");
+        assert_eq!(mailbox.get(&tag_a).expect("get a"), b"a");
 
-        mailbox
-            .put(tag_c, b"c".to_vec(), proof(&tag_c, minute), minute)
-            .expect("put c");
-        assert_eq!(mailbox.len(), 2);
-        assert!(mailbox.get(&tag_b).is_err(), "LRU slot must be evicted");
+        assert_eq!(
+            mailbox.put(tag_c, b"c".to_vec(), proof(&tag_c, b"c", minute), minute),
+            Err(RelayError::CapacityExhausted)
+        );
         assert_eq!(mailbox.get(&tag_a).expect("a survives"), b"a");
+        assert_eq!(mailbox.get(&tag_b).expect("b survives"), b"b");
 
+        std::thread::sleep(Duration::from_millis(70));
+        mailbox
+            .put(tag_c, b"c".to_vec(), proof(&tag_c, b"c", minute), minute)
+            .expect("expired slots free capacity");
         mailbox.sweep(Instant::now() + Duration::from_secs(1));
         assert_eq!(mailbox.get(&tag_a), Err(RelayError::NotFound));
+    }
+
+    #[test]
+    fn remote_removal_and_malformed_reads_are_rejected() {
+        let mailbox = Mailbox::new(config());
+        let tag = [0x33u8; 32];
+        let minute = pow::current_unix_minute();
+        mailbox
+            .put(tag, b"keep".to_vec(), proof(&tag, b"keep", minute), minute)
+            .expect("put");
+
+        let remove = WireRequest {
+            op: 2,
+            tag,
+            proof: PowProof { minute, nonce: 0 },
+            payload: Vec::new(),
+        };
+        assert_eq!(apply(&mailbox, &remove, minute).status, STATUS_MALFORMED);
+        let mut malformed_get = WireRequest::get(tag);
+        malformed_get.payload = b"unexpected".to_vec();
+        assert_eq!(
+            apply(&mailbox, &malformed_get, minute).status,
+            STATUS_MALFORMED
+        );
+        assert_eq!(mailbox.get(&tag).expect("slot survives"), b"keep");
+    }
+
+    #[test]
+    fn missing_endpoint_configuration_fails_closed() {
+        let mailbox = Mailbox::default();
+        let tag = [0x55u8; 32];
+        let minute = pow::current_unix_minute();
+        let context = pow::context(OP_PUT, &tag, "", b"payload");
+        let proof = PowProof {
+            minute,
+            nonce: pow::solve(&context, minute, 8).expect("pow"),
+        };
+        assert_eq!(
+            mailbox.put(tag, b"payload".to_vec(), proof, minute),
+            Err(RelayError::InvalidPow)
+        );
+    }
+
+    #[test]
+    fn proof_is_bound_to_the_configured_endpoint() {
+        let mut other_config = config();
+        other_config.pow_endpoint = "127.0.0.1:7002".to_owned();
+        let mailbox = Mailbox::new(other_config);
+        let tag = [0x44u8; 32];
+        let minute = pow::current_unix_minute();
+        assert_eq!(
+            mailbox.put(tag, b"payload".to_vec(), proof(&tag, b"payload", minute), minute),
+            Err(RelayError::InvalidPow)
+        );
+    }
+
+    #[test]
+    fn request_budget_is_bounded() {
+        let budget = RequestBudget::default();
+        for _ in 0..MAX_REQUESTS_PER_MINUTE {
+            assert!(budget.accept());
+        }
+        assert!(!budget.accept());
     }
 
     #[test]

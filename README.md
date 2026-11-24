@@ -103,7 +103,7 @@ phantom-mem        9 tests   secret tiers, vault rotation/quota, Landlock/Seccom
 phantom-crypto    11 unit + 3 integration   SPAKE2, Shamir, ML-KEM handshake, SAS,
                                             1000-cell PQ ratchet with re-keying
 phantom-wasm-cdr   3 integration   PNG EXIF removal, ANSI/bidi text, CDR bomb <200ms
-phantom-mailboxd   3 unit          PoW, TTL/LRU, wire protocol
+phantom-mailboxd   8 unit          PoW binding, TTL, request budget, wire protocol v2
 phantom-net        2 + 3 + 1 integration   quorum chaos, CBR 4096B invariance,
                                           file CDR+vault, decoy session, TCP transport
 phantom-tripwire   5 unit          nusb graceful, USB diff <5ms, clipboard scrub
@@ -236,10 +236,18 @@ target/release/phantomroom --tor-host \
 target/release/phantomroom --tor-join --join 'PHANTOM1|...'
 ```
 
-The join string contains the room code and the three mailbox endpoints. The
-host must stay online while the joiner reconstructs the descriptor from at
+The join string contains the room code and the three distinct mailbox endpoints.
+The host must stay online while the joiner reconstructs the descriptor from at
 least two mailbox shares and connects to the onion service. The handshake,
 SAS, chat, files and panic cells are identical to Phase A.
+
+The mailbox uses wire protocol v2. Writes require proof-of-work bound to the
+operation, slot tag, advertised endpoint and complete payload. Slots cannot be
+overwritten or remotely deleted, and active slots are never evicted to make
+room. A non-loopback listener must set `PHANTOM_MAILBOX_POW_ENDPOINT` to the
+exact `HOST:PORT` (or `[IPv6]:PORT`) clients use; loopback listeners derive it
+from the bound socket automatically. Requests are limited globally and per
+connection, and oversized responses are rejected by clients before allocation.
 
 **Platform note:** the real Arti provider needs Linux `/dev/shm` for its
 RAM-backed state/cache. On Windows and macOS it fails closed instead of

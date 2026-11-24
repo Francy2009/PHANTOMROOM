@@ -5,18 +5,19 @@
 //! tunnel still goes through an Arti onion service. Endpoints ending in
 //! `.onion` are routed through Arti by [`RoutingTransportProvider`].
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use phantom_crypto::pow::PowProof;
 use phantom_mailboxd::{
-    WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_INVALID_POW, STATUS_NOT_FOUND,
-    STATUS_OK, STATUS_TOO_LARGE,
+    WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_CAPACITY, STATUS_INVALID_POW,
+    STATUS_NOT_FOUND, STATUS_OCCUPIED, STATUS_OK, STATUS_RATE_LIMITED, STATUS_TOO_LARGE,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::tor_engine::{ArtiTorProvider, MailboxEndpoint};
+use crate::tor_engine::{payloads_match, ArtiTorProvider, MailboxEndpoint, MAX_MAILBOX_PAYLOAD};
 use crate::{NetError, TransportProvider};
 
 /// TCP transport for a local or remote `phantom-mailboxd`.
@@ -43,9 +44,13 @@ impl TcpTransportProvider {
         if !is_loopback_host(&endpoint.onion) {
             return Err(NetError::Unreachable);
         }
+        let ip = endpoint
+            .onion
+            .parse::<IpAddr>()
+            .map_err(|_| NetError::Unreachable)?;
         let deadline = std::time::Duration::from_secs(crate::tor_engine::RENDEZVOUS_TIMEOUT_SECS);
         tokio::time::timeout(deadline, async {
-            let mut stream = TcpStream::connect((endpoint.onion.as_str(), endpoint.port))
+            let mut stream = TcpStream::connect((ip, endpoint.port))
                 .await
                 .map_err(|_| NetError::Unreachable)?;
             stream
@@ -61,6 +66,9 @@ impl TcpTransportProvider {
                 .map_err(|_| NetError::MalformedFrame)?;
             let length =
                 WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
+            if length > MAX_MAILBOX_PAYLOAD {
+                return Err(NetError::MailboxPayloadTooLarge);
+            }
             let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
             full.extend_from_slice(&header);
             if length > 0 {
@@ -87,15 +95,23 @@ impl TransportProvider for TcpTransportProvider {
         payload: Vec<u8>,
         proof: PowProof,
     ) -> Result<(), NetError> {
-        let response = self
-            .request(endpoint, &WireRequest::put(tag, payload, proof))
-            .await?;
+        let request = WireRequest::put(tag, payload, proof);
+        let response = self.request(endpoint, &request).await?;
         match response.status {
-            // An occupied slot means our earlier attempt already landed: the
-            // mailbox never overwrites, so this is a successful retry.
-            STATUS_OK | phantom_mailboxd::STATUS_OCCUPIED => Ok(()),
+            STATUS_OK => Ok(()),
+            STATUS_OCCUPIED => {
+                let stored = self.get(endpoint, tag).await?.ok_or(NetError::MalformedFrame)?;
+                if payloads_match(&request.payload, &stored) {
+                    Ok(())
+                } else {
+                    Err(NetError::MailboxRejected("occupied payload mismatch"))
+                }
+            }
             STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
             STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
+            STATUS_CAPACITY | STATUS_RATE_LIMITED => {
+                Err(NetError::MailboxRejected("mailbox unavailable"))
+            }
             _ => Err(NetError::MalformedFrame),
         }
     }
@@ -113,13 +129,6 @@ impl TransportProvider for TcpTransportProvider {
         }
     }
 
-    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError> {
-        let response = self.request(endpoint, &WireRequest::remove(tag)).await?;
-        match response.status {
-            STATUS_OK | STATUS_NOT_FOUND => Ok(()),
-            _ => Err(NetError::MalformedFrame),
-        }
-    }
 }
 
 /// Routes `.onion` endpoints through Arti and everything else through TCP.
@@ -167,13 +176,6 @@ impl TransportProvider for RoutingTransportProvider {
         }
     }
 
-    async fn remove(&self, endpoint: &MailboxEndpoint, tag: [u8; 32]) -> Result<(), NetError> {
-        if is_onion(endpoint) {
-            self.arti.remove(endpoint, tag).await
-        } else {
-            self.tcp.remove(endpoint, tag).await
-        }
-    }
 }
 
 fn is_onion(endpoint: &MailboxEndpoint) -> bool {
@@ -187,7 +189,7 @@ fn is_onion(endpoint: &MailboxEndpoint) -> bool {
 /// TCP socket.
 #[must_use]
 pub fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -199,7 +201,7 @@ mod tests {
     #[tokio::test]
     async fn non_loopback_endpoints_are_rejected_without_connecting() {
         let transport = TcpTransportProvider::new();
-        for host in ["example.com", "mailbox.onion", "10.0.0.1", "0.0.0.0"] {
+        for host in ["example.com", "localhost", "mailbox.onion", "10.0.0.1", "0.0.0.0"] {
             let endpoint = MailboxEndpoint::new(host, 7001);
             let result = transport
                 .get(&endpoint, [0u8; 32])
@@ -224,14 +226,32 @@ mod tests {
                     .is_err(),
                 "host {host}"
             );
-            assert!(transport.remove(&endpoint, [0u8; 32]).await.is_err());
         }
     }
 
     #[test]
     fn loopback_hosts_are_accepted() {
-        for host in ["127.0.0.1", "localhost", "::1"] {
+        for host in ["127.0.0.1", "127.0.0.2", "::1"] {
             assert!(is_loopback_host(host), "host {host}");
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_mailbox_responses_are_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut header = [0u8; RESPONSE_HEADER_LEN];
+            header[1..].copy_from_slice(&((MAX_MAILBOX_PAYLOAD + 1) as u16).to_le_bytes());
+            stream.write_all(&header).await.expect("write header");
+        });
+
+        let endpoint = MailboxEndpoint::new(address.ip().to_string(), address.port());
+        let result = TcpTransportProvider::new().get(&endpoint, [0u8; 32]).await;
+        assert!(matches!(result, Err(NetError::MailboxPayloadTooLarge)));
+        server.abort();
     }
 }

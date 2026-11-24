@@ -31,7 +31,7 @@ pub use isochronous::{
     TunnelSender, TunnelTasks, BALANCED_BYTES_PER_SEC, BURST_BYTES_PER_SEC, FILE_CHUNK_BYTES,
     STEALTH_BYTES_PER_SEC,
 };
-pub use quorum_rv::{QuorumConfig, QuorumRendezvous, RendezvousResult};
+pub use quorum_rv::{validate_mailbox_endpoints, QuorumConfig, QuorumRendezvous, RendezvousResult};
 pub use tcp_transport::{RoutingTransportProvider, TcpTransportProvider};
 pub use tor_engine::{
     is_valid_mailbox_host, ArtiTorProvider, MailboxEndpoint, MockFault, MockMemoryTorProvider,

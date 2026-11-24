@@ -26,7 +26,7 @@ use phantom_net::{
     is_valid_mailbox_host, ArtiTorProvider, DecoyPeerActor, FileTransfer, IsochronousTunnel,
     MailboxEndpoint, MetronomeGear, NetError, QuorumConfig, QuorumRendezvous,
     RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver, TunnelRole,
-    TunnelSender, MAX_FILE_BYTES,
+    TunnelSender, validate_mailbox_endpoints, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -143,10 +143,9 @@ impl FromStr for TorJoinInfo {
         if parts.next().is_some() {
             return Err(TorJoinError::Format);
         }
-        Ok(Self {
-            code,
-            mailboxes: [first, second, third],
-        })
+        let mailboxes = [first, second, third];
+        validate_mailbox_endpoints(&mailboxes).map_err(|_| TorJoinError::Mailbox)?;
+        Ok(Self { code, mailboxes })
     }
 }
 
@@ -1024,6 +1023,33 @@ fn is_bidi_control(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tor_join_rejects_duplicate_endpoints_and_hostnames() {
+        let code = RoomCode::generate();
+        let valid = format!(
+            "PHANTOM1|{}|127.0.0.1:7001|127.0.0.1:7002|127.0.0.1:7003",
+            code.as_string()
+        );
+        assert!(valid.parse::<TorJoinInfo>().is_ok());
+
+        let duplicate = format!(
+            "PHANTOM1|{}|127.0.0.1:7001|127.0.0.1:7001|127.0.0.1:7003",
+            code.as_string()
+        );
+        assert!(matches!(
+            duplicate.parse::<TorJoinInfo>(),
+            Err(TorJoinError::Mailbox)
+        ));
+        let hostname = format!(
+            "PHANTOM1|{}|localhost:7001|127.0.0.1:7002|127.0.0.1:7003",
+            code.as_string()
+        );
+        assert!(matches!(
+            hostname.parse::<TorJoinInfo>(),
+            Err(TorJoinError::Mailbox)
+        ));
+    }
 
     #[test]
     fn chat_sanitizer_strips_ansi_and_bidi() {
