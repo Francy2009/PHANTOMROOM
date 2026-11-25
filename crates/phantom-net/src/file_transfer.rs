@@ -17,7 +17,7 @@ use phantom_wasm_cdr::{CdrEngine, CdrKind};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::isochronous::{TunnelReceiver, TunnelSender, TunnelRole, FILE_CHUNK_BYTES};
+use crate::isochronous::{TunnelReceiver, TunnelRole, TunnelSender, FILE_CHUNK_BYTES};
 use crate::NetError;
 
 /// Maximum accepted file size (matches the CDR input budget).
@@ -195,14 +195,17 @@ impl FileTransfer {
                 CELL_FILE_REJECT if cell.stream_id == stream_id && cell.payload.is_empty() => {
                     return Err(NetError::QuotaExhausted);
                 }
-                CELL_FILE_REJECT
-                    if cell.stream_id == stream_id && cell.payload == REJECT_BUSY =>
-                {
+                CELL_FILE_REJECT if cell.stream_id == stream_id && cell.payload == REJECT_BUSY => {
                     return Err(NetError::TransferBusy);
                 }
                 CELL_FILE_OFFER if cell.stream_id == peer_stream(role) => {
-                    send_cell(sender, CELL_FILE_REJECT, cell.stream_id, REJECT_BUSY.to_vec())
-                        .await?;
+                    send_cell(
+                        sender,
+                        CELL_FILE_REJECT,
+                        cell.stream_id,
+                        REJECT_BUSY.to_vec(),
+                    )
+                    .await?;
                     return Err(NetError::TransferBusy);
                 }
                 CELL_FILE_ACCEPT | CELL_FILE_REJECT if cell.stream_id == stream_id => {
@@ -224,14 +227,17 @@ impl FileTransfer {
         loop {
             let cell = recv_with_timeout(receiver, FILE_CHUNK_TIMEOUT).await?;
             match cell.cell_type {
-                CELL_FILE_COMPLETE
-                    if cell.stream_id == stream_id && cell.payload.is_empty() =>
-                {
+                CELL_FILE_COMPLETE if cell.stream_id == stream_id && cell.payload.is_empty() => {
                     break;
                 }
                 CELL_FILE_OFFER if cell.stream_id == peer_stream(role) => {
-                    send_cell(sender, CELL_FILE_REJECT, cell.stream_id, REJECT_BUSY.to_vec())
-                        .await?;
+                    send_cell(
+                        sender,
+                        CELL_FILE_REJECT,
+                        cell.stream_id,
+                        REJECT_BUSY.to_vec(),
+                    )
+                    .await?;
                     return Err(NetError::TransferBusy);
                 }
                 CELL_PANIC_WIPE => {
@@ -545,7 +551,10 @@ mod tests {
         let panic = RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("panic");
         defer_panic(&mut deferred, panic);
         assert_eq!(deferred.len(), MAX_DEFERRED_CELLS + 1);
-        assert_eq!(deferred.front().map(|cell| cell.cell_type), Some(CELL_PANIC_WIPE));
+        assert_eq!(
+            deferred.front().map(|cell| cell.cell_type),
+            Some(CELL_PANIC_WIPE)
+        );
     }
 
     #[tokio::test]

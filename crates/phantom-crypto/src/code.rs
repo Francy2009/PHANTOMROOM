@@ -269,7 +269,10 @@ mod tests {
         let invalid_slot = code.as_string().replacen(&code.slot.to_string(), "0", 1);
         assert_eq!(RoomCode::parse(&invalid_slot), Err(CodeError::InvalidSlot));
         let non_canonical = format!(" {code}");
-        assert_eq!(RoomCode::parse(&non_canonical), Err(CodeError::NonCanonical));
+        assert_eq!(
+            RoomCode::parse(&non_canonical),
+            Err(CodeError::NonCanonical)
+        );
     }
 
     #[test]

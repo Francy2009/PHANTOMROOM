@@ -200,12 +200,7 @@ impl Mailbox {
         if self.config.pow_endpoint.is_empty() {
             return Err(RelayError::InvalidPow);
         }
-        let context = pow::context(
-            OP_PUT,
-            &tag,
-            &self.config.pow_endpoint,
-            payload.as_slice(),
-        );
+        let context = pow::context(OP_PUT, &tag, &self.config.pow_endpoint, payload.as_slice());
         pow::verify_fresh(
             &context,
             proof.minute,
@@ -231,7 +226,10 @@ impl Mailbox {
         let expires_at = now.checked_add(self.config.ttl).unwrap_or(now);
         slots.insert(
             tag,
-            Slot { payload, expires_at },
+            Slot {
+                payload,
+                expires_at,
+            },
         );
         Ok(())
     }
@@ -245,7 +243,10 @@ impl Mailbox {
             slots.remove(tag);
             return Err(RelayError::NotFound);
         }
-        slots.get(tag).map(|slot| slot.payload.clone()).ok_or(RelayError::NotFound)
+        slots
+            .get(tag)
+            .map(|slot| slot.payload.clone())
+            .ok_or(RelayError::NotFound)
     }
 
     /// Evicts every expired slot.
@@ -620,7 +621,12 @@ mod tests {
         let tag = [0x44u8; 32];
         let minute = pow::current_unix_minute();
         assert_eq!(
-            mailbox.put(tag, b"payload".to_vec(), proof(&tag, b"payload", minute), minute),
+            mailbox.put(
+                tag,
+                b"payload".to_vec(),
+                proof(&tag, b"payload", minute),
+                minute
+            ),
             Err(RelayError::InvalidPow)
         );
     }

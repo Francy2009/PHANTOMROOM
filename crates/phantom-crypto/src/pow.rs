@@ -183,7 +183,10 @@ mod tests {
             super::context(0, &slot_tag, "mailbox.onion:7001", b"other")
         );
 
-        assert_eq!(solve(&context, minute, 0), Err(PowError::InvalidDifficulty(0)));
+        assert_eq!(
+            solve(&context, minute, 0),
+            Err(PowError::InvalidDifficulty(0))
+        );
         assert_eq!(
             solve(&context, minute, MAX_DIFFICULTY_BITS + 1),
             Err(PowError::InvalidDifficulty(MAX_DIFFICULTY_BITS + 1))

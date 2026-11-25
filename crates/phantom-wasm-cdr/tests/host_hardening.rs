@@ -10,9 +10,8 @@
 mod limits;
 
 use limits::{
-    GUEST_RESULT_HEADER_LEN, HostBuffer, HostWorkingSet, MAX_GUEST_LINEAR_MEMORY_BYTES,
-    MAX_HOST_WORKING_SET_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, WorkingSetError,
-    WorkingSetLimits,
+    HostBuffer, HostWorkingSet, WorkingSetError, WorkingSetLimits, GUEST_RESULT_HEADER_LEN,
+    MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
 
 fn small_limits(total: usize) -> WorkingSetLimits {

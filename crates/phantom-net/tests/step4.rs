@@ -31,10 +31,7 @@ fn mailboxes(endpoints: &[MailboxEndpoint; QUORUM_SIZE]) -> [Arc<Mailbox>; QUORU
             max_payload: MAX_MAILBOX_PAYLOAD,
             difficulty_bits: DIFFICULTY,
             max_minute_skew: 2,
-            pow_endpoint: phantom_mailboxd::canonical_endpoint(
-                &endpoint.onion,
-                endpoint.port,
-            ),
+            pow_endpoint: phantom_mailboxd::canonical_endpoint(&endpoint.onion, endpoint.port),
         }))
     })
 }

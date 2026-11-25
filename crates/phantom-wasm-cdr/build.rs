@@ -68,7 +68,10 @@ mod tests {
         assert!(args.contains(&OsStr::new("build")));
         assert!(args.contains(&OsStr::new("--locked")));
         assert!(args.contains(&manifest.as_os_str()));
-        assert_eq!(command.get_current_dir(), Some(manifest.parent().expect("parent")));
+        assert_eq!(
+            command.get_current_dir(),
+            Some(manifest.parent().expect("parent"))
+        );
         assert!(args.contains(&OsStr::new("wasm32-unknown-unknown")));
         assert!(args.contains(&OsStr::new("--release")));
     }

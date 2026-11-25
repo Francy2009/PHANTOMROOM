@@ -178,7 +178,10 @@ struct ChainState {
 
 impl ChainState {
     fn new(chain_key: Zeroizing<[u8; 32]>) -> Self {
-        Self { chain_key, index: 0 }
+        Self {
+            chain_key,
+            index: 0,
+        }
     }
 
     fn message_key(&self) -> Zeroizing<[u8; 32]> {
@@ -242,9 +245,7 @@ impl RecvState {
             return Ok(candidate);
         }
         if let Some(previous) = &self.previous {
-            if let Some(candidate) =
-                try_chain_candidate(previous, ChainSelection::Previous, wire)
-            {
+            if let Some(candidate) = try_chain_candidate(previous, ChainSelection::Previous, wire) {
                 return Ok(candidate);
             }
         }
@@ -475,7 +476,10 @@ impl PqDoubleRatchet {
         if pending.response_wire != wire {
             return false;
         }
-        let pending = self.pending_activation.take().expect("pending re-key exists");
+        let pending = self
+            .pending_activation
+            .take()
+            .expect("pending re-key exists");
         self.apply_activation(pending.activation);
         true
     }
@@ -491,11 +495,9 @@ impl PqDoubleRatchet {
     }
 
     fn ensure_rekey_not_timed_out(&self) -> Result<(), RatchetError> {
-        if self
-            .pending_rekey
-            .as_ref()
-            .is_some_and(|pending| pending.started_at.elapsed() >= Duration::from_secs(REKEY_TIMEOUT_SECS))
-        {
+        if self.pending_rekey.as_ref().is_some_and(|pending| {
+            pending.started_at.elapsed() >= Duration::from_secs(REKEY_TIMEOUT_SECS)
+        }) {
             return Err(RatchetError::RekeyTimeout);
         }
         Ok(())
@@ -815,13 +817,28 @@ mod tests {
 
         let early = RatchetCell::new(CELL_CHAT_MSG, 0, b"early".to_vec()).expect("cell");
         let early_wire = joiner.encrypt(&early).expect("early encrypt").remove(0);
-        assert_eq!(host.decrypt(&early_wire).expect("old-chain early").cell.payload, b"early");
-        assert_eq!(host.decrypt(&response).expect("response").cell.cell_type, CELL_RATCHET_KEM_RESP);
+        assert_eq!(
+            host.decrypt(&early_wire)
+                .expect("old-chain early")
+                .cell
+                .payload,
+            b"early"
+        );
+        assert_eq!(
+            host.decrypt(&response).expect("response").cell.cell_type,
+            CELL_RATCHET_KEM_RESP
+        );
         assert!(joiner.control_sent(&response));
 
         let later = RatchetCell::new(CELL_CHAT_MSG, 0, b"later".to_vec()).expect("cell");
         let later_wire = joiner.encrypt(&later).expect("later encrypt").remove(0);
-        assert_eq!(host.decrypt(&later_wire).expect("new-chain later").cell.payload, b"later");
+        assert_eq!(
+            host.decrypt(&later_wire)
+                .expect("new-chain later")
+                .cell
+                .payload,
+            b"later"
+        );
     }
 
     #[test]

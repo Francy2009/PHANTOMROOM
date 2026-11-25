@@ -266,8 +266,7 @@ pub fn handshake_responder_respond(
     };
 
     let x_shared = Zeroizing::new(
-        pq::x25519_shared(x_secret, init.x25519_public)
-            .ok_or(HandshakeError::InvalidX25519Key)?,
+        pq::x25519_shared(x_secret, init.x25519_public).ok_or(HandshakeError::InvalidX25519Key)?,
     );
 
     let root_key = derive_root_key(k_pake, &x_shared, &mlkem_shared, init, &resp);
@@ -302,8 +301,7 @@ pub fn handshake_initiator_finish(
         pq::decapsulate(&mlkem_dk, &resp.mlkem_ct).ok_or(HandshakeError::InvalidKemKey)?,
     );
     let x_shared = Zeroizing::new(
-        pq::x25519_shared(x_secret, resp.x25519_public)
-            .ok_or(HandshakeError::InvalidX25519Key)?,
+        pq::x25519_shared(x_secret, resp.x25519_public).ok_or(HandshakeError::InvalidX25519Key)?,
     );
 
     let root_key = derive_root_key(&k_pake, &x_shared, &mlkem_shared, &init, resp);

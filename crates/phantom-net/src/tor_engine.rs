@@ -106,7 +106,6 @@ pub trait TransportProvider: Send + Sync {
         endpoint: &MailboxEndpoint,
         tag: [u8; 32],
     ) -> Result<Option<Vec<u8>>, NetError>;
-
 }
 
 /// Injectable mock faults.
@@ -240,7 +239,6 @@ impl TransportProvider for MockMemoryTorProvider {
             },
         }
     }
-
 }
 
 pub(crate) fn payloads_match(expected: &[u8], actual: &[u8]) -> bool {
@@ -540,7 +538,10 @@ impl TransportProvider for ArtiTorProvider {
         match response.status {
             STATUS_OK => Ok(()),
             STATUS_OCCUPIED => {
-                let stored = self.get(endpoint, tag).await?.ok_or(NetError::MalformedFrame)?;
+                let stored = self
+                    .get(endpoint, tag)
+                    .await?
+                    .ok_or(NetError::MalformedFrame)?;
                 if payloads_match(&request.payload, &stored) {
                     Ok(())
                 } else {
@@ -568,5 +569,4 @@ impl TransportProvider for ArtiTorProvider {
             _ => Err(NetError::MalformedFrame),
         }
     }
-
 }

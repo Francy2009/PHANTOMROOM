@@ -130,9 +130,7 @@ impl HostWorkingSet {
     /// Creates a working set with explicit limits, primarily for regression tests.
     pub(crate) fn with_limits(limits: WorkingSetLimits) -> Self {
         Self {
-            state: Rc::new(WorkingSetState {
-                used: Cell::new(0),
-            }),
+            state: Rc::new(WorkingSetState { used: Cell::new(0) }),
             limits,
         }
     }

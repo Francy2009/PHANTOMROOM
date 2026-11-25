@@ -24,10 +24,10 @@ use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
 use phantom_net::file_transfer::peer_stream;
 use phantom_net::{
-    is_valid_mailbox_host, ArtiTorProvider, DecoyPeerActor, FileTransfer, IsochronousTunnel,
-    MailboxEndpoint, MetronomeGear, NetError, QuorumConfig, QuorumRendezvous,
-    RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver, TunnelRole,
-    TunnelSender, validate_mailbox_endpoints, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
+    is_valid_mailbox_host, validate_mailbox_endpoints, ArtiTorProvider, DecoyPeerActor,
+    FileTransfer, IsochronousTunnel, MailboxEndpoint, MetronomeGear, NetError, QuorumConfig,
+    QuorumRendezvous, RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver,
+    TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -320,8 +320,7 @@ impl SessionHandle {
     ) -> Self {
         let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) =
-                host_on_task(listener, code, gear, event_tx.clone(), channels).await
+            if let Err(error) = host_on_task(listener, code, gear, event_tx.clone(), channels).await
             {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
@@ -928,9 +927,7 @@ async fn dispatcher(
                 } else {
                     "tunnel closed"
                 };
-                let _ = event_tx
-                    .send(SessionEvent::Closed(reason.to_owned()))
-                    .await;
+                let _ = event_tx.send(SessionEvent::Closed(reason.to_owned())).await;
                 break;
             }
             DispatcherEvent::Command(Some(command)) => {
@@ -1034,9 +1031,7 @@ async fn handle_incoming(
                     {
                         return;
                     }
-                    if tokio::time::timeout(FILE_PERSIST_TIMEOUT, persisted_rx)
-                        .await
-                        != Ok(Ok(()))
+                    if tokio::time::timeout(FILE_PERSIST_TIMEOUT, persisted_rx).await != Ok(Ok(()))
                     {
                         return;
                     }

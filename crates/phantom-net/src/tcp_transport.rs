@@ -100,7 +100,10 @@ impl TransportProvider for TcpTransportProvider {
         match response.status {
             STATUS_OK => Ok(()),
             STATUS_OCCUPIED => {
-                let stored = self.get(endpoint, tag).await?.ok_or(NetError::MalformedFrame)?;
+                let stored = self
+                    .get(endpoint, tag)
+                    .await?
+                    .ok_or(NetError::MalformedFrame)?;
                 if payloads_match(&request.payload, &stored) {
                     Ok(())
                 } else {
@@ -128,7 +131,6 @@ impl TransportProvider for TcpTransportProvider {
             _ => Err(NetError::MalformedFrame),
         }
     }
-
 }
 
 /// Routes `.onion` endpoints through Arti and everything else through TCP.
@@ -175,7 +177,6 @@ impl TransportProvider for RoutingTransportProvider {
             self.tcp.get(endpoint, tag).await
         }
     }
-
 }
 
 fn is_onion(endpoint: &MailboxEndpoint) -> bool {
@@ -201,7 +202,13 @@ mod tests {
     #[tokio::test]
     async fn non_loopback_endpoints_are_rejected_without_connecting() {
         let transport = TcpTransportProvider::new();
-        for host in ["example.com", "localhost", "mailbox.onion", "10.0.0.1", "0.0.0.0"] {
+        for host in [
+            "example.com",
+            "localhost",
+            "mailbox.onion",
+            "10.0.0.1",
+            "0.0.0.0",
+        ] {
             let endpoint = MailboxEndpoint::new(host, 7001);
             let result = transport
                 .get(&endpoint, [0u8; 32])

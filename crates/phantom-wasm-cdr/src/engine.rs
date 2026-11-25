@@ -12,9 +12,7 @@ use crate::cdr::{
     CdrError, CdrKind, FUEL_BUDGET, MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_IMAGE_DIMENSION,
     MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
-use crate::limits::{
-    GUEST_RESULT_HEADER_LEN, HostBuffer, HostWorkingSet, WorkingSetReservation,
-};
+use crate::limits::{HostBuffer, HostWorkingSet, WorkingSetReservation, GUEST_RESULT_HEADER_LEN};
 
 const GUEST_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cdr_guest.wasm"));
 const MAGIC: &[u8; 4] = b"CDR1";
@@ -122,11 +120,7 @@ struct GuestMemoryWipe<'a> {
 }
 
 impl<'a> GuestMemoryWipe<'a> {
-    fn new(
-        memory: Memory,
-        store: &'a mut Store<StoreLimits>,
-        working_set: HostWorkingSet,
-    ) -> Self {
+    fn new(memory: Memory, store: &'a mut Store<StoreLimits>, working_set: HostWorkingSet) -> Self {
         Self {
             memory,
             store,
@@ -476,7 +470,9 @@ mod tests {
     #[test]
     fn memory_guard_wipes_every_accessible_byte_on_drop() {
         let (_engine, mut store, _instance, memory) = memory_fixture();
-        memory.write(&mut store, 0, b"secret").expect("write first byte");
+        memory
+            .write(&mut store, 0, b"secret")
+            .expect("write first byte");
         memory
             .write(&mut store, 65_530, b"secret")
             .expect("write last bytes");
@@ -495,13 +491,13 @@ mod tests {
     #[test]
     fn memory_guard_wipes_on_an_early_error_return() {
         let (_engine, mut store, _instance, memory) = memory_fixture();
-        let result: Result<(), ()> = (|| {
+        let result: Result<(), ()> = {
             let mut guard = GuestMemoryWipe::new(memory, &mut store, HostWorkingSet::new());
             memory
                 .write(guard.store_mut(), 17, b"secret")
                 .expect("write guest secret");
             Err(())
-        })();
+        };
 
         assert_eq!(result, Err(()));
         assert!(memory.data(&store).iter().all(|byte| *byte == 0));

@@ -68,7 +68,7 @@ async fn wait_for_file(rx: &mut mpsc::Receiver<SessionEvent>) -> (String, CdrKin
                     name,
                     kind,
                     Arc::try_unwrap(payload).expect("unique payload"),
-                )
+                );
             }
             SessionEvent::Closed(reason) => panic!("session closed: {reason}"),
             _ => {}

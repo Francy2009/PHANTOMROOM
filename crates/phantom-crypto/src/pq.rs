@@ -41,10 +41,7 @@ pub(crate) fn x25519_shared(secret: EphemeralSecret, public: [u8; 32]) -> Option
     }
 }
 
-pub(crate) fn x25519_shared_bytes(
-    secret: &[u8; 32],
-    public: [u8; 32],
-) -> Option<[u8; 32]> {
+pub(crate) fn x25519_shared_bytes(secret: &[u8; 32], public: [u8; 32]) -> Option<[u8; 32]> {
     let secret = StaticSecret::from(*secret);
     let shared = secret.diffie_hellman(&PublicKey::from(public));
     let bytes = shared.to_bytes();
