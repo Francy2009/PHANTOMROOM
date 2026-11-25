@@ -18,7 +18,6 @@
 //! runtime uses a large, version-dependent syscall surface. The denylist still
 //! keeps already-open Wayland/X11 descriptors working.
 
-#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use crate::hardening::{KernelError, KernelResult};
@@ -164,15 +163,36 @@ fn apply_seccomp() -> KernelResult<bool> {
         SeccompRule, TargetArch,
     };
 
+    let target_arch: TargetArch = std::env::consts::ARCH
+        .try_into()
+        .map_err(|_| KernelError::Unavailable("unsupported seccomp architecture"))?;
+
+    // Seccomp cannot inspect flags behind the `clone3` argument pointer.
+    // Returning ENOSYS makes glibc retry thread creation through `clone`, whose
+    // CLONE_THREAD flag is inspected below. Install this filter first so any
+    // thread created during setup is already unable to use clone3; TSYNC then
+    // adds the remaining denylist to every thread.
+    let clone3_filter = SeccompFilter::new(
+        BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        target_arch,
+    )
+    .map_err(|_| KernelError::Rejected("seccomp clone3 filter"))?;
+    let clone3_program: BpfProgram = clone3_filter
+        .try_into()
+        .map_err(|_| KernelError::Rejected("seccomp clone3 compile"))?;
+    seccompiler::apply_filter_all_threads(&clone3_program)
+        .map_err(|_| KernelError::Rejected("seccomp clone3 TSYNC failed"))?;
+
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for &syscall in DENIED_SYSCALL_NUMBERS {
         rules.insert(syscall, Vec::new());
     }
 
     // `clone` is required to create threads (`CLONE_THREAD`). Block only the
-    // process-creating variant. `clone3` takes a pointer to its argument struct,
-    // so its flags cannot be inspected with seccomp; it remains available but
-    // `execve`/`execveat` are denied, so no new program can be executed.
+    // process-creating variant. `clone3` is denied with ENOSYS above so libc
+    // falls back to this inspectable syscall.
     let clone_thread = u64::from(libc::CLONE_THREAD as u32);
     let non_thread_clone = SeccompRule::new(vec![SeccompCondition::new(
         0,
@@ -184,9 +204,6 @@ fn apply_seccomp() -> KernelResult<bool> {
     .map_err(|_| KernelError::Rejected("seccomp clone rule"))?;
     rules.insert(libc::SYS_clone, vec![non_thread_clone]);
 
-    let target_arch: TargetArch = std::env::consts::ARCH
-        .try_into()
-        .map_err(|_| KernelError::Unavailable("unsupported seccomp architecture"))?;
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
@@ -205,7 +222,7 @@ fn apply_seccomp() -> KernelResult<bool> {
     Ok(true)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -262,5 +279,23 @@ mod tests {
             spawn.is_err(),
             "Seccomp allowed /bin/sh to execute under the cage"
         );
+
+        let args: libc::clone_args = unsafe { std::mem::zeroed() };
+        // SAFETY: the argument buffer is valid for the supplied size; Seccomp
+        // rejects the syscall before the kernel reads its contents.
+        let clone3 = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                &args,
+                std::mem::size_of::<libc::clone_args>(),
+            )
+        };
+        assert_eq!(clone3, -1, "Seccomp allowed clone3 under the cage");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOSYS),
+            "clone3 must return ENOSYS so thread creation falls back to clone"
+        );
+        assert_eq!(std::thread::spawn(|| 7).join().expect("thread join"), 7);
     }
 }

@@ -18,7 +18,7 @@ cage that removes file-write and process-creation primitives after boot.
 ```text
 +---------------------------- phantom-app (iced / tiny-skia CPU) ----------------------------+
 |  Boot -> Home (create/join) -> Room -> Verify (blocking SAS) -> Chat                      |
-|  one primary action per screen | focus-locked preview | USB toggle | panic wipe             |
+|  one primary action per screen | focus-locked preview | mandatory USB guard | panic wipe       |
 +---------------------------------------------+----------------------------------------------+
                                               |
 +---------------------------------------------v----------------------------------------------+
@@ -74,6 +74,8 @@ Cell types: `0x00 CHAFF`, `0x01 SAS_CONFIRM`, `0x02 CHAT_MSG`,
 
 ## Build
 
+Requires Rust 1.92 or newer.
+
 ```bash
 # Toolchain
 rustup target add wasm32-unknown-unknown
@@ -104,17 +106,21 @@ imports** (no WASI, filesystem, network, clock or environment access).
 ## Tests
 
 ```text
-phantom-mem        9 tests   secret tiers, vault rotation/quota, Landlock/Seccomp
-phantom-crypto    11 unit + 3 integration   SPAKE2, Shamir, ML-KEM handshake, SAS,
-                                            1000-cell PQ ratchet with re-keying
-phantom-wasm-cdr   3 integration   PNG EXIF removal, ANSI/bidi text, CDR bomb <200ms
+phantom-mem        13 tests   secret tiers, vault rotation/quota, Landlock/Seccomp
+phantom-crypto    20 unit + 3 integration   SPAKE2, Shamir, ML-KEM handshake, SAS,
+                                             1000-cell PQ ratchet with re-keying
+phantom-wasm-cdr   4 unit + 5 + 3 integration   memory wiping, host limits,
+                                                PNG EXIF removal, ANSI/bidi text,
+                                                CDR bomb <200ms
 phantom-mailboxd   8 unit          PoW binding, TTL, request budget, wire protocol v2
-phantom-net        2 + 3 + 1 integration   quorum chaos, CBR 4096B invariance,
-                                          file CDR+vault, decoy session, TCP transport
-phantom-tripwire   5 unit          nusb graceful, USB diff <5ms, clipboard scrub
-phantom-app        8 unit + 4 integration  flow, focus-lock, panic, real TCP
-                                          session (handshake/chat/file/panic),
-                                          Tor join-string parsing
+phantom-net        14 unit + 3 + 3 + 1 integration   quorum chaos, CBR 4096B invariance,
+                                                   file CDR+vault, decoy session,
+                                                   TCP transport (onion test ignored)
+phantom-tripwire   17 unit          fail-closed USB baseline, direct panic event,
+                                         clipboard scrub generations
+phantom-app        18 unit + 5 integration
+                                          flow, focus-lock, panic, real TCP session
+                                          (handshake/chat/file/panic), Tor parsing
 ```
 
 ---
@@ -140,12 +146,18 @@ phantom-app        8 unit + 4 integration  flow, focus-lock, panic, real TCP
   missed ticks, and a decoy room whose peer is local.
 - **Single/dual mailbox failure:** quorum rendezvous over three blind
   mailboxes; Shamir 2-of-3 tolerates one dead or Byzantine share.
-- **USB exfiltration / dead-man token removal:** 15 ms USB bus diff raises an
-  atomic panic trigger.
-- **Clipboard history leakage:** ephemeral copy with OS history exclusion and
-  automatic scrub after 20 s.
+- **USB exfiltration / dead-man token removal:** every session captures a
+  non-empty USB baseline before it starts. The bus is polled every 15 ms, and
+  insertion, removal or enumeration failure raises the atomic panic trigger.
+  On Linux every sysfs device entry is read strictly, so a device that cannot
+  be probed is an enumeration failure rather than an unchanged bus.
+  A direct event subscription wakes the panic path without waiting for the
+  250 ms UI heartbeat. Sessions are blocked if a baseline cannot be captured.
 - **Screenshots on Windows:** `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
-  is applied to the window handle through `phantom-mem`.
+  is applied to the window handle through `phantom-mem`. WER heap collection is
+  disabled and plaintext secret mappings are excluded from WER reports; vault
+  ciphertext is not registered per allocation, avoiding WER's registry limit.
+  Independently configured OS crash dumps are not covered.
 
 ### What it does **not** protect against
 
@@ -153,6 +165,15 @@ phantom-app        8 unit + 4 integration  flow, focus-lock, panic, real TCP
 - OS hibernation/swap files, crash dumps outside the process, or physical RAM
   freezing / DMA attacks.
 - A malicious peripheral present **before** the USB baseline is captured.
+- On non-Linux platforms the USB guard uses `nusb`'s native enumeration and
+  cannot prove per-device completeness; strict fail-closed sysfs validation is
+  currently Linux-only.
+- Clipboard history exclusion and native clipboard ownership are not
+  implemented. The scrubber only requests a clear after 20 seconds and avoids
+  letting an older scrub timer clear a newer copy made through the same handle;
+  an OS clipboard manager may retain sensitive text, and another application's
+  later clipboard content may be cleared by a backend without ownership
+  detection.
 - A compromised build toolchain, dependency supply chain, or signed release
   key.
 - Tor-level attacks (global adversary, traffic confirmation, malicious relays).
@@ -178,12 +199,12 @@ repository as a substitute for OS-level hardening.
 ## Prebuilt binary
 
 Every `v*` tag publishes a Cosign-signed x86_64 Linux binary on the
-[releases page](https://github.com/Francy2009/PHANTOMROOM-/releases):
+[releases page](https://github.com/Francy2009/PHANTOMROOM/releases):
 
 ```bash
 asset=PhantomRoom-3.0.4-x86_64-linux
-curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.4/$asset"
-curl -LO "https://github.com/Francy2009/PHANTOMROOM-/releases/download/v3.0.4/$asset.sha256"
+curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.4/$asset"
+curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.4/$asset.sha256"
 sha256sum -c "$asset.sha256"
 
 chmod +x "$asset"
@@ -196,7 +217,7 @@ The binary is a plain dynamically linked executable (glibc, X11/Wayland and
 font libraries must be installed) — no AppImage wrapper, no sandbox escape
 hatch. It still requires a Linux kernel with `/dev/shm` for real Tor mode.
 Verify the signature with `cosign verify-blob --bundle "$asset.sigstore.json"
---certificate-identity-regexp '^https://github.com/Francy2009/PHANTOMROOM-/'
+--certificate-identity-regexp '^https://github.com/Francy2009/PHANTOMROOM/'
 --certificate-oidc-issuer https://token.actions.githubusercontent.com "$asset"`.
 
 ## Running a real session
@@ -216,8 +237,10 @@ cargo run --release -p phantom-app -- --connect 127.0.0.1:9000 --code "1234-word
 You can also start the host/joiner from the **Local TCP session** section of the
 pairing screen. Both peers perform the real X25519 + ML-KEM-768 handshake, show
 the same six-emoji/six-digit SAS, and enter the workspace only after both
-confirm. Chat, file transfer (CDR + BLAKE3 + `RamVault`), gear changes, USB
-tripwire and `PANIC_WIPE` all travel over the isochronous 4096-byte tunnel.
+confirm. Chat, file transfer (CDR + BLAKE3 + `RamVault`), gear changes and
+`PANIC_WIPE` travel over the isochronous 4096-byte tunnel. The USB tripwire is
+local: a detected bus change triggers the local panic path, which sends
+`PANIC_WIPE` to the peer.
 
 ### Phase B — real Tor tunnel
 
@@ -262,9 +285,12 @@ runs the onion-service round-trip manually on a Linux host with network access.
 
 ## Reproducible releases
 
-`.github/workflows/reproducible-release.yml` runs formatting, Clippy, the full
-test suite, forbidden-dependency/unsafe audits, a release build and Sigstore
-Cosign keyless signing for tagged releases.
+`.github/workflows/reproducible-release.yml` audits both dependency lockfiles
+and runs formatting, Clippy, the full test suite, forbidden-dependency/unsafe
+audits, a release build and Sigstore Cosign keyless signing for tagged releases.
+The read-only validation job builds the binary; the privileged release job only
+downloads and verifies that artifact, then signs and publishes it without
+executing repository or dependency build scripts.
 
 Verify a release artifact:
 

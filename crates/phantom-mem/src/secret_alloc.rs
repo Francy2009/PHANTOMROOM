@@ -91,7 +91,7 @@ static ACTIVE_TIER: AtomicU8 = AtomicU8::new(MemorySecurityTier::GuardedHeap.as_
 
 /// Test-only switch used to exercise the Tier 3 fallback on kernels where
 /// `memfd_secret` is available (and would otherwise bypass `mlock`).
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static DISABLE_TIER1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Returns the tier used by the most recent successful [`SecretVec`]
@@ -171,6 +171,15 @@ unsafe impl Sync for SecretVec {}
 impl SecretVec {
     /// Allocates `len` zero-initialised secret bytes.
     pub fn new(len: usize) -> Result<Self, SecretAllocError> {
+        Self::new_with_wer_policy(len, true)
+    }
+
+    /// Allocates guarded storage for ciphertext without consuming a WER exclusion.
+    pub(crate) fn new_ciphertext(len: usize) -> Result<Self, SecretAllocError> {
+        Self::new_with_wer_policy(len, false)
+    }
+
+    fn new_with_wer_policy(len: usize, exclude_from_wer: bool) -> Result<Self, SecretAllocError> {
         if len > DEFAULT_MAX_SECRET_BYTES {
             return Err(SecretAllocError::TooLarge {
                 requested: len,
@@ -183,7 +192,7 @@ impl SecretVec {
                 len: 0,
             });
         }
-        let storage = allocate_storage(len)?;
+        let storage = allocate_storage(len, exclude_from_wer)?;
         ACTIVE_TIER.store(storage.tier().as_u8(), Ordering::Relaxed);
         Ok(Self { storage, len })
     }
@@ -330,10 +339,13 @@ impl Storage {
 struct Mapping {
     base: NonNull<u8>,
     data: NonNull<u8>,
+    #[cfg(unix)]
     mapped_len: usize,
     data_span: usize,
     tier: MemorySecurityTier,
     locked: bool,
+    #[cfg(windows)]
+    wer_excluded: bool,
 }
 
 #[cfg(any(unix, windows))]
@@ -365,11 +377,15 @@ impl Drop for Mapping {
 #[cfg(windows)]
 impl Drop for Mapping {
     fn drop(&mut self) {
+        use windows_sys::Win32::System::ErrorReporting::WerUnregisterExcludedMemoryBlock;
         use windows_sys::Win32::System::Memory::{VirtualFree, VirtualUnlock, MEM_RELEASE};
 
         self.zeroize();
         // SAFETY: the mapping is still live and was created with VirtualAlloc.
         unsafe {
+            if self.wer_excluded {
+                WerUnregisterExcludedMemoryBlock(self.data.as_ptr().cast());
+            }
             if self.locked {
                 VirtualUnlock(self.data.as_ptr().cast(), self.data_span);
             }
@@ -378,16 +394,17 @@ impl Drop for Mapping {
     }
 }
 
-fn allocate_storage(len: usize) -> Result<Storage, SecretAllocError> {
+fn allocate_storage(len: usize, exclude_from_wer: bool) -> Result<Storage, SecretAllocError> {
     #[cfg(any(unix, windows))]
     {
         if let Some(mapping) = allocate_tier1(len) {
             return Ok(Storage::Mapped(mapping));
         }
-        Ok(Storage::Mapped(allocate_guarded(len)?))
+        Ok(Storage::Mapped(allocate_guarded(len, exclude_from_wer)?))
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = exclude_from_wer;
         Ok(Storage::Heap(vec![0u8; len]))
     }
 }
@@ -473,7 +490,7 @@ fn guard_layout(len: usize, page: usize) -> Result<(usize, usize, usize), Secret
 }
 
 #[cfg(unix)]
-fn allocate_guarded(len: usize) -> Result<Mapping, SecretAllocError> {
+fn allocate_guarded(len: usize, _exclude_from_wer: bool) -> Result<Mapping, SecretAllocError> {
     let (data_span, guard, total) = guard_layout(len, page_size())?;
 
     // SAFETY: standard anonymous mmap; the result is checked against MAP_FAILED.
@@ -538,10 +555,10 @@ fn allocate_guarded(len: usize) -> Result<Mapping, SecretAllocError> {
 }
 
 #[cfg(windows)]
-fn allocate_guarded(len: usize) -> Result<Mapping, SecretAllocError> {
+fn allocate_guarded(len: usize, exclude_from_wer: bool) -> Result<Mapping, SecretAllocError> {
     use windows_sys::Win32::System::Memory::{
-        VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, MEM_COMMIT, MEM_RELEASE,
-        MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, VirtualUnlock, MEM_COMMIT,
+        MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
     };
 
     let (data_span, guard, total) = guard_layout(len, PAGE_SIZE_FALLBACK)?;
@@ -584,14 +601,38 @@ fn allocate_guarded(len: usize) -> Result<Mapping, SecretAllocError> {
     let data = NonNull::new(data_ptr).ok_or(SecretAllocError::AllocationFailed(
         "VirtualAlloc guard offset",
     ))?;
+    if exclude_from_wer {
+        let wer_size = u32::try_from(data_span)
+            .map_err(|_| SecretAllocError::AllocationFailed("WER memory block size"))?;
+        // Register before any secret is copied into the allocation. Failure is
+        // fatal rather than allowing the mapping into an otherwise collectable WER report.
+        let wer_status = unsafe {
+            windows_sys::Win32::System::ErrorReporting::WerRegisterExcludedMemoryBlock(
+                data_ptr.cast(),
+                wer_size,
+            )
+        };
+        if wer_status < 0 {
+            // SAFETY: `base_ptr` was allocated above and has not been registered.
+            unsafe {
+                if locked {
+                    VirtualUnlock(data_ptr.cast(), data_span);
+                }
+                VirtualFree(base_ptr, 0, MEM_RELEASE);
+            }
+            return Err(SecretAllocError::AllocationFailed(
+                "WerRegisterExcludedMemoryBlock",
+            ));
+        }
+    }
 
     Ok(Mapping {
         base,
         data,
-        mapped_len: total,
         data_span,
         tier,
         locked,
+        wer_excluded: exclude_from_wer,
     })
 }
 
@@ -654,6 +695,19 @@ mod tests {
         let err = SecretVec::new(DEFAULT_MAX_SECRET_BYTES + 1).unwrap_err();
         assert!(matches!(err, SecretAllocError::TooLarge { .. }));
         assert!(SecretVec::new(0).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ciphertext_allocations_do_not_exhaust_wer_exclusions() {
+        let ciphertext: Vec<_> = (0..513)
+            .map(|_| SecretVec::new_ciphertext(1))
+            .collect::<Result<_, _>>()
+            .expect("ciphertext must not consume WER registry slots");
+        let plaintext = SecretVec::new(1).expect("plaintext WER exclusion must remain available");
+
+        assert_eq!(ciphertext.len(), 513);
+        assert_eq!(plaintext.len(), 1);
     }
 
     #[test]

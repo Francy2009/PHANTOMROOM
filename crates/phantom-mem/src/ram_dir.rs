@@ -9,10 +9,10 @@
 //! * `create_dir_all` would happily reuse such a directory, and a silently
 //!   ignored `chmod` would leave it readable.
 //!
-//! [`RamDir::create`] therefore creates a fresh directory with a random
-//! suffix using `create_dir` (which fails when the path exists), applies
-//! `0700` and *fails closed* when either step fails, verifies the directory is
-//! really on `tmpfs`, and removes it on drop.
+//! [`RamDir::create`] validates the parent filesystem before writing anything,
+//! creates a fresh directory with a random suffix and an initial `0700` mode,
+//! fails closed if permissions cannot be restricted, rechecks the filesystem,
+//! and removes the directory on drop.
 
 use std::path::{Path, PathBuf};
 
@@ -60,10 +60,27 @@ impl RamDir {
     /// so an existing path (including a symlink or an attacker-owned
     /// directory) is never reused.
     pub fn create(parent: &Path, prefix: &str) -> Result<Self, RamDirError> {
+        if !parent.is_dir() {
+            return Err(RamDirError::Create {
+                parent: parent.display().to_string(),
+            });
+        }
+        #[cfg(target_os = "linux")]
+        ensure_ram_backed(parent)?;
+
         for _ in 0..ATTEMPTS {
             let path = parent.join(format!("{prefix}-{}", random_suffix()));
-            // `create_dir` (not `create_dir_all`): fails if it already exists.
-            match std::fs::create_dir(&path) {
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            // Exclusive creation rejects existing paths; the initial Unix mode
+            // is owner-only so there is no readable window before `chmod`.
+            match builder.create(&path) {
                 Ok(()) => {
                     let dir = Self { path };
                     dir.restrict_to_owner()?;
@@ -104,6 +121,17 @@ impl RamDir {
                     path: self.path.display().to_string(),
                 },
             )?;
+            let mode = std::fs::metadata(&self.path)
+                .map_err(|_| RamDirError::Permissions {
+                    path: self.path.display().to_string(),
+                })?
+                .permissions()
+                .mode();
+            if mode & 0o777 != 0o700 {
+                return Err(RamDirError::Permissions {
+                    path: self.path.display().to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -111,15 +139,19 @@ impl RamDir {
     /// Fails closed unless the filesystem really is RAM-backed.
     fn ensure_ram_backed(&self) -> Result<(), RamDirError> {
         #[cfg(target_os = "linux")]
-        {
-            if !is_tmpfs(&self.path) {
-                return Err(RamDirError::NotRamBacked {
-                    path: self.path.display().to_string(),
-                });
-            }
-        }
+        ensure_ram_backed(&self.path)?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_ram_backed(path: &Path) -> Result<(), RamDirError> {
+    if !is_tmpfs(path) {
+        return Err(RamDirError::NotRamBacked {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
 }
 
 impl Drop for RamDir {
@@ -198,13 +230,31 @@ mod tests {
         assert!(matches!(error, RamDirError::Create { .. }));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rejects_a_directory_that_is_not_ram_backed() {
-        // `/` is a real disk filesystem, so the check must refuse it.
-        let error = RamDir::create(Path::new("/tmp"), "phantomroom-test").unwrap_err();
+        let Some(parent) = ["/", "/home", "/var"]
+            .iter()
+            .map(Path::new)
+            .find(|path| path.is_dir() && !is_tmpfs(path))
+        else {
+            return;
+        };
+        let prefix = "phantomroom-nonram-check";
+        let error = RamDir::create(parent, prefix).unwrap_err();
         assert!(
             matches!(error, RamDirError::NotRamBacked { .. }),
             "unexpected error: {error:?}"
+        );
+        assert!(
+            std::fs::read_dir(parent)
+                .expect("read rejected parent")
+                .filter_map(Result::ok)
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{prefix}-"))),
+            "a rejected parent must not receive even a temporary directory"
         );
     }
 }

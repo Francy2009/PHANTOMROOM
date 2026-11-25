@@ -80,7 +80,7 @@ status=0
 for crate in "${CRATES[@]}"; do
   echo "--- dry-run $crate ---"
   log=$(mktemp)
-  if cargo publish -p "$crate" --dry-run 2>&1 | tee "$log"; then
+  if cargo publish --locked -p "$crate" --dry-run 2>&1 | tee "$log"; then
     echo "OK   $crate"
   elif grep -qE 'no matching package named `phantom-[a-z-]+` found' "$log"; then
     # Expected on a first release: the internal dep is not on crates.io yet.

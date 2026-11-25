@@ -305,7 +305,7 @@ fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> VaultResult<SecretVec> {
     let total = NONCE_LEN
         .checked_add(ciphertext.len())
         .ok_or(VaultError::Crypto)?;
-    let mut out = SecretVec::new(total)?;
+    let mut out = SecretVec::new_ciphertext(total)?;
     out[..NONCE_LEN].copy_from_slice(&nonce);
     out[NONCE_LEN..].copy_from_slice(&ciphertext);
     Ok(out)

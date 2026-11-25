@@ -21,15 +21,10 @@ exclude = ["wasm-guests/cdr-guest"]
 [workspace.package]
 version = "3.0.4"
 edition = "2021"
-rust-version = "1.86"
+rust-version = "1.92"
 license = "AGPL-3.0-or-later"
 authors = ["PHANTOMROOM Contributors"]
-repository = "https://github.com/Francy2009/PHANTOMROOM-"
-homepage = "https://github.com/Francy2009/PHANTOMROOM-"
-documentation = "https://github.com/Francy2009/PHANTOMROOM-#readme"
-description = "Zero-disk, zero-GPU, zero-JIT ephemeral communication bunker"
-keywords = ["privacy", "tor", "post-quantum", "ephemeral", "zero-trust"]
-categories = ["cryptography", "network-programming"]
+repository = "https://github.com/Francy2009/PHANTOMROOM"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -74,7 +69,6 @@ rustls = { version = "0.23", features = ["ring"] }
 # ---- Cryptography --------------------------------------------------------------
 spake2 = "0.4"
 x25519-dalek = { version = "3.0", features = ["zeroize", "static_secrets", "getrandom"] }
-ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 ml-kem = { version = "0.3", features = ["zeroize", "getrandom"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 blake3 = { version = "1.8", features = ["zeroize"] }
@@ -100,6 +94,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_SystemServices",

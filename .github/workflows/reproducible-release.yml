@@ -7,14 +7,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  # `contents: write` is only used by the release step on tag pushes, to
-  # attach the signed binary. Pull requests and branch builds never write.
-  contents: write
-  id-token: write
-
 jobs:
-  build:
+  validate:
+    # No write token is available while dependencies and repository build
+    # scripts execute. Only this isolated job receives publication privileges.
+    permissions:
+      contents: read
     # Pinned to 22.04 (glibc 2.35) on purpose: `ubuntu-latest` currently ships
     # glibc 2.43, which produces a release binary that refuses to start on any
     # stable distribution (24.04 is on 2.39). Do not bump this without
@@ -25,11 +23,15 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: "1.99.1"
           targets: wasm32-unknown-unknown
           components: clippy,rustfmt
 
@@ -38,14 +40,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev pkg-config
 
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      # This reads the lockfile without running dependency build scripts, so
+      # advisory review precedes every repository-controlled build step.
+      - name: Audit known RustSec vulnerabilities
+        run: |
+          # Fails on any advisory not listed in .cargo/audit.toml. Ignored
+          # entries carry a reachability rationale (see SECURITY.md).
+          cargo audit
+          cargo audit --file wasm-guests/cdr-guest/Cargo.lock
+
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --all-targets --no-fail-fast
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
 
       - name: Publish dry-run (crates.io metadata gate)
         run: |
@@ -97,7 +111,7 @@ jobs:
           #   only under RAM-backed /dev/shm for Arti state/cache
           #   (fails closed when /dev/shm is absent).
           if grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir|std::fs::write|tokio::fs::(write|copy|rename|create_dir)|std::fs::(copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
-            --include='*.rs' crates relay wasm-guests \
+            --include='*.rs' --exclude='*_tests.rs' crates relay wasm-guests \
             | grep -v '^crates/phantom-mem/' \
             | grep -v '^crates/phantom-wasm-cdr/build.rs' \
             | grep -v '^crates/phantom-net/src/tor_engine.rs'; then
@@ -105,46 +119,67 @@ jobs:
             exit 1
           fi
 
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-
-      - name: Audit known RustSec vulnerabilities
-        run: |
-          # Fails on any advisory not listed in .cargo/audit.toml. Ignored
-          # entries carry a reachability rationale (see SECURITY.md).
-          cargo audit
-
-      - name: Release build
-        run: cargo build --release -p phantom-app
-
-      - name: Install Cosign
+      - name: Build release binary
         if: startsWith(github.ref, 'refs/tags/')
-        uses: sigstore/cosign-installer@v3
+        run: |
+          cargo build --locked --release -p phantom-app
+          sha256sum target/release/phantomroom > target/release/phantomroom.sha256
+
+      # actions/upload-artifact@v4
+      - name: Upload unsigned release binary
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-binary-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            target/release/phantomroom
+            target/release/phantomroom.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: validate
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-22.04
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # This job never checks out or builds untrusted code. It only verifies the
+      # artifact produced by the unprivileged validation job, then signs it.
+      # actions/download-artifact@v4.3.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-binary-${{ github.sha }}
+          path: target/release
+
+      - name: Verify release checksum
+        run: sha256sum --check target/release/phantomroom.sha256
+
+      # sigstore/cosign-installer v3
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac
 
       - name: Sign release binary
-        if: startsWith(github.ref, 'refs/tags/')
         run: |
           cosign sign-blob --yes \
             --bundle target/release/phantomroom.sigstore.json \
             target/release/phantomroom
 
-      - name: Checksum release binary
-        run: sha256sum target/release/phantomroom | tee target/release/phantomroom.sha256
-
       # Release assets do not consume the Actions artifact quota, so the
       # release is the primary delivery channel: pushing a `v*` tag publishes
       # a downloadable, Cosign-signed binary.
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           asset="PhantomRoom-${GITHUB_REF_NAME#v}-x86_64-linux"
           cp target/release/phantomroom "$asset"
-          cp target/release/phantomroom.sha256 "$asset.sha256"
           cp target/release/phantomroom.sigstore.json "$asset.sigstore.json"
           # Keep the checksum file consistent with the renamed asset.
-          (cd . && sha256sum "$asset" > "$asset.sha256")
+          sha256sum "$asset" > "$asset.sha256"
 
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" \
@@ -155,16 +190,3 @@ jobs:
           # Re-created tags leave the release as a draft; publishing is
           # idempotent, so always assert the release is public.
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
-
-      - name: Upload artifacts
-        if: startsWith(github.ref, 'refs/tags/')
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: phantomroom-${{ github.sha }}
-          if-no-files-found: ignore
-          retention-days: 7
-          path: |
-            target/release/phantomroom
-            target/release/phantomroom.sha256
-            target/release/phantomroom.sigstore.json

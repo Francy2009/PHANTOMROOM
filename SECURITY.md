@@ -13,7 +13,7 @@ Please **do not open a public issue** for a security problem.
 
 Use GitHub's private vulnerability reporting for this repository:
 
-<https://github.com/Francy2009/PHANTOMROOM-/security/advisories/new>
+<https://github.com/Francy2009/PHANTOMROOM/security/advisories/new>
 
 Include:
 
@@ -59,17 +59,20 @@ Only what the code cannot enforce itself:
 
 ## Dependency advisories
 
-`cargo audit` runs on every CI build and fails on any advisory that is not
-listed in [`.cargo/audit.toml`](.cargo/audit.toml). Four advisories are
-tracked there because the fix is upstream and not yet released; each entry
-records why it is not reachable here:
+`cargo audit` runs on both the workspace and standalone CDR guest lockfiles in
+every CI build and fails on any advisory that is not listed in
+[`.cargo/audit.toml`](.cargo/audit.toml). Three advisories are tracked there
+because the fix is upstream and not yet released; each entry records why it is
+not reachable here:
 
 | Advisory | Crate | Why it does not apply |
 | --- | --- | --- |
-| RUSTSEC-2024-0398 | `sharks` | Biased Shamir coefficients matter only when the same secret is shared 500-1500 times. We share a fresh AEAD ciphertext once per session and never re-share it. |
-| RUSTSEC-2026-0459 | `libsqlite3-sys` (via arti) | Needs an attacker-written database + `-wal` pair. Arti's cache lives in a private `/dev/shm/phantomroom-arti-<pid>` directory (mode 0700), recreated empty on every start. |
+| RUSTSEC-2026-0459 | `libsqlite3-sys` (via arti) | Needs an attacker-written database + `-wal` pair. Arti's cache lives in a private, freshly created mode-0700 directory under `/dev/shm`. |
 | RUSTSEC-2023-0071 | `rsa` (via arti's ssh-key fork) | Marvin attack requires an RSA decryption oracle. We only generate ed25519 onion keys in an in-RAM keystore and never parse untrusted RSA/SSH keys. |
 | RUSTSEC-2026-0387 | `crypto-bigint` (via arti's ssh-key fork) | Timing variability affects secret ECDSA arithmetic. No secret ECDSA keys are handled; onion identity is ed25519. |
+
+`RUSTSEC-2024-0398` (`sharks`) was fixed in-tree: the dependency was removed and
+Shamir sharing now uses uniform coefficients over GF(256).
 
 Unmaintained or yanked transitive crates (currently `bincode`, `chrono`,
 `humantime`, `paste`, `ttf-parser`) are reported as warnings in every run

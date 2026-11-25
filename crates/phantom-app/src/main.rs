@@ -49,15 +49,8 @@ fn main() -> iced::Result {
         return Ok(());
     }
     if let Err(error) = apply_early_hardening() {
-        // Early hardening (dumpable flag, core dumps) must not fail silently
-        // on Linux: continuing would leave secrets dumpable.
-        #[cfg(target_os = "linux")]
-        {
-            eprintln!("phantomroom: early hardening failed: {error} — refusing to run");
-            std::process::exit(1);
-        }
-        #[cfg(not(target_os = "linux"))]
-        eprintln!("phantomroom: early hardening warning: {error}");
+        eprintln!("phantomroom: early hardening failed: {error} — refusing to run");
+        std::process::exit(1);
     }
     report_memory_tier();
     engage_kernel_cage();

@@ -48,7 +48,7 @@ ignore = [
 ]
 
 # Unmaintained/yanked crates are reported but do not fail the build. The
-# current ones (bincode, chrono, humantime, paste, ttf-parser, wasmi 2.x) are
-# all transitive dependencies of arti and iced; they are tracked in
-# SECURITY.md rather than ignored, so they stay visible in every CI run.
+# current ones (bincode, chrono, humantime, paste, ttf-parser) are all
+# transitive dependencies of arti and iced; they are tracked in SECURITY.md
+# rather than ignored, so they stay visible in every CI run.
 informational_warnings = ["unmaintained", "yanked"]

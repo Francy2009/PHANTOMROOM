@@ -15,10 +15,7 @@ workspace = true
 [dependencies]
 phantom-mem.workspace = true
 wasmi.workspace = true
-blake3.workspace = true
 zeroize.workspace = true
-postcard.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

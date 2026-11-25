@@ -2,8 +2,10 @@
 //!
 //! [`apply_early_hardening`] is called before any secret is allocated. On Linux
 //! it clears `PR_SET_DUMPABLE` and `RLIMIT_CORE`; on macOS it uses
-//! `PT_DENY_ATTACH`; on Windows it disables the WER fault dialog so a crash
-//! cannot spill secrets into a crash report.
+//! `PT_DENY_ATTACH`; on Windows it suppresses the fault dialog and WER heap
+//! collection. Plaintext secret mappings are separately excluded from WER
+//! reports, but independently configured OS crash dumps remain outside this
+//! guarantee.
 
 /// Kernel hardening/confinement failures.
 #[derive(Debug, thiserror::Error)]
@@ -16,6 +18,9 @@ pub enum KernelError {
     Unavailable(&'static str),
     #[error("kernel cage rejected: {0}")]
     Rejected(&'static str),
+    #[cfg(windows)]
+    #[error("Windows Error Reporting failed with HRESULT 0x{code:08x}")]
+    Wer { code: i32 },
 }
 
 /// Result alias used by the kernel hardening API.
@@ -102,10 +107,18 @@ mod platform {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX,
     };
+    use windows_sys::Win32::System::ErrorReporting::{
+        WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP,
+    };
 
-    use super::KernelResult;
+    use super::{KernelError, KernelResult};
 
     pub(super) fn apply_early_hardening() -> KernelResult<()> {
+        // SAFETY: `WerSetFlags` configures only the current process.
+        let status = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+        if status < 0 {
+            return Err(KernelError::Wer { code: status });
+        }
         // SAFETY: `SetErrorMode` is a process-wide scalar setter.
         unsafe {
             SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
