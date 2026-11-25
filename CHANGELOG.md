@@ -2,6 +2,37 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.0.5] — 2026-11-25
+
+Follow-up security audit and hardening release. Both peers must run this version
+for the authenticated handshake and ratchet changes; re-create existing rooms
+when upgrading from an older release.
+
+### Security fixes
+- Room codes use full-entropy generation with redacted debug output, and tunnel
+  authentication is bound to the SPAKE2 transcript and confirmed SAS.
+- The post-quantum ratchet enforces message ordering and key consumption,
+  preventing replay and preserving forward secrecy after out-of-order delivery.
+- Mailbox writes bind proof-of-work to the complete authorized operation, and
+  request budgets plus slot limits prevent remote resource exhaustion.
+- Session teardown, file offers, chunk acknowledgement, timeouts and panic paths
+  now fail closed without leaving senders or vault entries stalled.
+- CDR execution has bounded host/guest working sets and wipes accessible guest
+  memory plus sensitive host buffers on every exit path.
+- USB tripwire activation is mandatory before sessions, enumeration failures
+  fire the panic trigger directly, and clipboard scrub generations prevent an
+  old timer from clearing a newer copy.
+
+### Platform and supply-chain hardening
+- Linux secret directories are atomically created as private tmpfs directories;
+  Seccomp preserves thread creation while denying process creation.
+- Windows Error Reporting excludes plaintext secret mappings without consuming
+  its finite registry on vault ciphertext allocations.
+- Dependency advisories, host and guest lockfiles, forbidden GPU/WebView/JIT
+  dependencies, unsafe confinement and runtime disk writes are audited in CI.
+- Release validation is read-only; the privileged job only verifies, signs and
+  publishes the prebuilt artifact with Cosign.
+
 ## [3.0.4] — 2026-11-21
 
 Security release from an external audit plus a UI rewrite. Protocol changes:

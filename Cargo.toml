@@ -19,7 +19,7 @@ members = [
 exclude = ["wasm-guests/cdr-guest"]
 
 [workspace.package]
-version = "3.0.4"
+version = "3.0.5"
 edition = "2021"
 rust-version = "1.92"
 license = "AGPL-3.0-or-later"
@@ -117,12 +117,12 @@ serde = { version = "1.0", default-features = false, features = [
 ] }
 
 # ---- Internal crates (version is required for `cargo publish`) ------------------
-phantom-mem = { path = "crates/phantom-mem", version = "3.0.4" }
-phantom-crypto = { path = "crates/phantom-crypto", version = "3.0.4" }
-phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.0.4" }
-phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.0.4" }
-phantom-net = { path = "crates/phantom-net", version = "3.0.4" }
-phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.0.4" }
+phantom-mem = { path = "crates/phantom-mem", version = "3.0.5" }
+phantom-crypto = { path = "crates/phantom-crypto", version = "3.0.5" }
+phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.0.5" }
+phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.0.5" }
+phantom-net = { path = "crates/phantom-net", version = "3.0.5" }
+phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.0.5" }
 
 [profile.release]
 opt-level = 3

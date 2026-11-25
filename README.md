@@ -202,9 +202,9 @@ Every `v*` tag publishes a Cosign-signed x86_64 Linux binary on the
 [releases page](https://github.com/Francy2009/PHANTOMROOM/releases):
 
 ```bash
-asset=PhantomRoom-3.0.4-x86_64-linux
-curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.4/$asset"
-curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.4/$asset.sha256"
+asset=PhantomRoom-3.0.5-x86_64-linux
+curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.5/$asset"
+curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.5/$asset.sha256"
 sha256sum -c "$asset.sha256"
 
 chmod +x "$asset"
