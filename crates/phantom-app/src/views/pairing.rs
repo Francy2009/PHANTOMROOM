@@ -54,6 +54,9 @@ fn home_body(state: &AppState) -> Element<'_, Message> {
             state.pairing_error().unwrap_or_default()
         )));
     }
+    if state.session_status() != "no session" {
+        body = body.push(hint(state.session_status()));
+    }
 
     body = body.push(
         checkbox(state.advanced())
@@ -79,12 +82,15 @@ fn advanced_body(state: &AppState) -> Element<'_, Message> {
                 "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003",
                 state.mailboxes_input(),
             )
-            .on_input(Message::MailboxesInputChanged),
+            .on_input(Message::MailboxesInputChanged)
+            .secure(true),
         );
     } else {
         body = body.push(hint("Local demo address (no Tor, same machine or LAN):"));
         body = body.push(
-            text_input("127.0.0.1:9000", state.listen_addr()).on_input(Message::ListenAddrChanged),
+            text_input("127.0.0.1:9000", state.listen_addr())
+                .on_input(Message::ListenAddrChanged)
+                .secure(true),
         );
     }
 
@@ -113,8 +119,9 @@ fn room_body(state: &AppState) -> Element<'_, Message> {
                 "word-word-word-word-word-word-word-word-word-word",
                 state.join_input(),
             )
-                .on_input(Message::JoinInputChanged)
-                .on_submit(Message::SubmitJoin),
+            .on_input(Message::JoinInputChanged)
+            .on_submit(Message::SubmitJoin)
+            .secure(true),
             primary_button("Join", Message::SubmitJoin),
             hint(state.session_status()),
         ]

@@ -5,17 +5,17 @@
 //! Any change to the set — insertion or removal — is a panic event.
 
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use blake3::Hasher;
+use tokio::sync::Notify;
 
 /// Polling interval for the USB bus watcher.
 pub const USB_POLL_INTERVAL: Duration = Duration::from_millis(15);
-
-/// Maximum tolerated detection latency before the trigger fires.
-pub const PANIC_LATENCY_BUDGET: Duration = Duration::from_millis(30);
 
 /// Stable fingerprint of one USB device.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,9 +53,13 @@ impl UsbDeviceKey {
 }
 
 /// Atomic panic signal shared by the tripwire and the UI.
+///
+/// Waiting subscribers are notified directly when the trigger fires; they do
+/// not need to poll the atomic flag on the UI heartbeat.
 #[derive(Debug, Default)]
 pub struct PanicTrigger {
     fired: AtomicBool,
+    event: Notify,
 }
 
 impl PanicTrigger {
@@ -64,18 +68,36 @@ impl PanicTrigger {
     pub const fn new() -> Self {
         Self {
             fired: AtomicBool::new(false),
+            event: Notify::const_new(),
         }
     }
 
-    /// Raises the trigger.
+    /// Raises the trigger and wakes every waiting subscriber.
     pub fn fire(&self) {
         self.fired.store(true, Ordering::SeqCst);
+        self.event.notify_waiters();
     }
 
     /// Returns `true` once the trigger has fired.
     #[must_use]
     pub fn is_fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the trigger fires without polling.
+    ///
+    /// This returns immediately if the trigger has already fired. Registering
+    /// the notification before checking the flag avoids a lost-wakeup race.
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.event.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_fired() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Clears the trigger (used when re-arming Bunker Mode).
@@ -107,10 +129,19 @@ pub trait UsbDeviceSource: Send + Sync {
     fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, UsbGuardError>;
 }
 
-/// Real `nusb` device source.
+/// Real USB device source.
+///
+/// Linux reads sysfs strictly so an entry that `nusb` would silently omit is an
+/// enumeration error rather than an unchanged bus. Other platforms use `nusb`.
 pub struct NusbDeviceSource;
 
 impl UsbDeviceSource for NusbDeviceSource {
+    #[cfg(target_os = "linux")]
+    fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
+        linux_sysfs_snapshot()
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
         use nusb::MaybeFuture;
 
@@ -131,6 +162,90 @@ impl UsbDeviceSource for NusbDeviceSource {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_sysfs_snapshot() -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
+    linux_sysfs_snapshot_at(Path::new("/sys/bus/usb/devices"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_sysfs_snapshot_at(root: &Path) -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
+    let entries = std::fs::read_dir(root)
+        .map_err(|error| UsbGuardError::BusUnavailable(error.to_string()))?;
+    let mut devices = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| UsbGuardError::Enumeration(error.to_string()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| UsbGuardError::Enumeration("non-UTF-8 sysfs device name".to_owned()))?;
+        if name.starts_with("usb") || name.contains(':') {
+            continue;
+        }
+        if !is_device_entry(&name) {
+            return Err(UsbGuardError::Enumeration(format!(
+                "unexpected sysfs entry {name}"
+            )));
+        }
+
+        let path = entry.path();
+        let bus_id = format!("{:03}", read_decimal::<u8>(&path, "busnum")?);
+        let device_address = read_decimal::<u8>(&path, "devnum")?;
+        let vendor_id = read_hex_u16(&path, "idVendor")?;
+        let product_id = read_hex_u16(&path, "idProduct")?;
+        let serial_number = match path.join("serial").try_exists() {
+            Ok(true) => Some(read_attribute(&path, "serial")?),
+            Ok(false) => None,
+            Err(error) => {
+                return Err(UsbGuardError::Enumeration(format!(
+                    "cannot inspect {}: {error}",
+                    path.join("serial").display()
+                )));
+            }
+        };
+        devices.push(UsbDeviceKey::new(
+            bus_id,
+            device_address,
+            vendor_id,
+            product_id,
+            serial_number,
+        ));
+    }
+    devices.sort();
+    Ok(devices)
+}
+
+#[cfg(target_os = "linux")]
+fn is_device_entry(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+}
+
+#[cfg(target_os = "linux")]
+fn read_attribute(path: &Path, attribute: &str) -> Result<String, UsbGuardError> {
+    let path = path.join(attribute);
+    std::fs::read_to_string(&path)
+        // Sysfs appends one newline; other whitespace can be part of a USB serial.
+        .map(|value| value.strip_suffix('\n').unwrap_or(&value).to_owned())
+        .map_err(|error| UsbGuardError::Enumeration(format!("{}: {error}", path.display())))
+}
+
+#[cfg(target_os = "linux")]
+fn read_decimal<T: std::str::FromStr>(path: &Path, attribute: &str) -> Result<T, UsbGuardError> {
+    read_attribute(path, attribute)?.parse().map_err(|_| {
+        UsbGuardError::Enumeration(format!("invalid {}", path.join(attribute).display()))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_hex_u16(path: &Path, attribute: &str) -> Result<u16, UsbGuardError> {
+    let value = read_attribute(path, attribute)?;
+    u16::from_str_radix(value.strip_prefix("0x").unwrap_or(&value), 16).map_err(|_| {
+        UsbGuardError::Enumeration(format!("invalid {}", path.join(attribute).display()))
+    })
+}
+
 /// Armed USB tripwire.
 pub struct UsbGuard {
     baseline: Vec<UsbDeviceKey>,
@@ -139,23 +254,42 @@ pub struct UsbGuard {
 }
 
 impl UsbGuard {
-    /// Arms the tripwire with a known device set.
-    #[must_use]
-    pub fn arm(devices: Vec<UsbDeviceKey>, trigger: Arc<PanicTrigger>) -> Self {
+    /// Arms the tripwire with a known, non-empty device set.
+    ///
+    /// An empty baseline is rejected and fires the trigger: treating a failed
+    /// or inaccessible bus as "no devices" would make the guard fail open.
+    pub fn arm(
+        devices: Vec<UsbDeviceKey>,
+        trigger: Arc<PanicTrigger>,
+    ) -> Result<Self, UsbGuardError> {
+        if devices.is_empty() {
+            trigger.fire();
+            return Err(UsbGuardError::EmptyBaseline);
+        }
         let digest = baseline_digest(&devices);
-        Self {
+        Ok(Self {
             baseline: devices,
             baseline_digest: digest,
             trigger,
-        }
+        })
     }
 
-    /// Arms the tripwire from a live device source.
+    /// Captures a live baseline before arming the tripwire.
+    ///
+    /// Enumeration failure fires the supplied trigger and is returned to the
+    /// caller so no session can be enabled without a valid baseline.
     pub fn from_source(
         source: &dyn UsbDeviceSource,
         trigger: Arc<PanicTrigger>,
     ) -> Result<Self, UsbGuardError> {
-        Ok(Self::arm(source.snapshot()?, trigger))
+        let devices = match source.snapshot() {
+            Ok(devices) => devices,
+            Err(error) => {
+                trigger.fire();
+                return Err(error);
+            }
+        };
+        Self::arm(devices, trigger)
     }
 
     /// Baseline digest captured at arming time.
@@ -186,6 +320,9 @@ impl UsbGuard {
     }
 
     /// Polls the source until a change is detected, then returns.
+    ///
+    /// Any enumeration or polling-task failure fires the trigger before the
+    /// error is returned, so loss of visibility always fails closed.
     pub async fn run(
         self,
         source: Arc<dyn UsbDeviceSource>,
@@ -195,9 +332,18 @@ impl UsbGuard {
         loop {
             ticker.tick().await;
             let source = Arc::clone(&source);
-            let devices = tokio::task::spawn_blocking(move || source.snapshot())
-                .await
-                .map_err(|_| UsbGuardError::Enumeration("usb poll task".to_owned()))??;
+            let snapshot = tokio::task::spawn_blocking(move || source.snapshot()).await;
+            let devices = match snapshot {
+                Ok(Ok(devices)) => devices,
+                Ok(Err(error)) => {
+                    self.trigger.fire();
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.trigger.fire();
+                    return Err(UsbGuardError::Enumeration("usb poll task".to_owned()));
+                }
+            };
             if !self.check(&devices).is_empty() {
                 return Ok(());
             }
@@ -243,81 +389,11 @@ pub enum UsbGuardError {
     /// Device enumeration failed.
     #[error("USB device enumeration failed: {0}")]
     Enumeration(String),
+    /// Enumeration returned no devices, so no trustworthy baseline exists.
+    #[error("USB baseline is empty; refusing to arm")]
+    EmptyBaseline,
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use super::*;
-
-    fn baseline() -> Vec<UsbDeviceKey> {
-        vec![
-            UsbDeviceKey::new("1", 2, 0x1111, 0x2222, Some("token-a".to_owned())),
-            UsbDeviceKey::new("1", 3, 0x3333, 0x4444, None),
-            UsbDeviceKey::new("2", 2, 0x5555, 0x6666, Some("token-b".to_owned())),
-            UsbDeviceKey::new("2", 3, 0x7777, 0x8888, None),
-        ]
-    }
-
-    #[test]
-    fn nusb_enumeration_is_graceful() {
-        use nusb::MaybeFuture;
-
-        match nusb::list_devices().wait() {
-            Ok(devices) => {
-                let _ = devices.count();
-            }
-            Err(_) => {
-                // Container without /dev/bus/usb: graceful skip.
-            }
-        }
-    }
-
-    #[test]
-    fn insertion_fires_trigger_under_five_milliseconds() {
-        let baseline = baseline();
-        let trigger = Arc::new(PanicTrigger::new());
-        let guard = UsbGuard::arm(baseline.clone(), Arc::clone(&trigger));
-
-        let mut current = baseline;
-        current.push(UsbDeviceKey::new(
-            "3",
-            4,
-            0xDEAD,
-            0xBEEF,
-            Some("Cellebrite".to_owned()),
-        ));
-
-        let start = Instant::now();
-        let diff = guard.check(&current);
-        let elapsed = start.elapsed();
-
-        assert_eq!(diff.inserted.len(), 1);
-        assert!(diff.removed.is_empty());
-        assert!(trigger.is_fired());
-        assert!(
-            elapsed < Duration::from_millis(5),
-            "trigger latency {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn removal_fires_trigger() {
-        let baseline = baseline();
-        let trigger = Arc::new(PanicTrigger::new());
-        let guard = UsbGuard::arm(baseline.clone(), Arc::clone(&trigger));
-        let current = baseline[1..].to_vec();
-
-        let diff = guard.check(&current);
-        assert_eq!(diff.removed.len(), 1);
-        assert!(trigger.is_fired());
-    }
-
-    #[test]
-    fn baseline_digest_is_order_independent() {
-        let mut reversed = baseline();
-        reversed.reverse();
-        assert_eq!(baseline_digest(&baseline()), baseline_digest(&reversed));
-    }
-}
+#[path = "usb_guard_tests.rs"]
+mod tests;

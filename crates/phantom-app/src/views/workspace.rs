@@ -1,15 +1,15 @@
 //! Chat workspace: transcript, one message box, files and the panic button.
 //!
 //! Only four things are visible: the conversation, the message box, the file
-//! list and "Panic wipe". Traffic gear and the USB tripwire live under
-//! "Options" so the screen stays readable.
+//! list and "Panic wipe". Traffic gear lives under "Options"; the mandatory
+//! USB tripwire status stays beside the panic control.
 
-use iced::widget::{button, checkbox, column, row, rule, scrollable, text, text_input};
+use iced::widget::{button, column, row, rule, scrollable, text, text_input};
 use iced::{Element, Length};
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
 
-use super::{card, fixed_button, footer, hint, primary_button, secondary_button};
+use super::{card, fixed_button, footer, hint, primary_button, secondary_button, status_line};
 use crate::app::Message;
 use crate::app_state::AppState;
 
@@ -43,6 +43,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 text_input("Message…", state.chat_input())
                     .on_input(Message::ChatInputChanged)
                     .on_submit(Message::SendChat)
+                    .secure(true)
                     .width(Length::Fill),
                 fixed_button("Send", Message::SendChat, 90.0),
             ]
@@ -97,9 +98,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     files_body = files_body.push(rule::horizontal(1)).push(preview);
 
     let panic = row![
-        checkbox(state.tripwire_armed())
-            .label("Wipe if a USB device is plugged in")
-            .on_toggle(Message::TripwireToggled),
+        status_line(
+            "USB tripwire",
+            state.tripwire_armed(),
+            if state.tripwire_armed() {
+                "armed automatically before this session"
+            } else {
+                "unavailable — new sessions are blocked"
+            },
+        ),
         primary_button("PANIC WIPE", Message::Panic),
     ]
     .spacing(12)

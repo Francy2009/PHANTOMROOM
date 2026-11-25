@@ -1,18 +1,24 @@
 //! `iced` application glue.
 
 use std::fs::OpenOptions;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iced::futures::StreamExt;
 use iced::widget::container;
 use iced::{Element, Length, Subscription, Task, Theme};
 use phantom_mem::{engage_zero_disk_cage, SecretVec};
 use phantom_net::{
     is_valid_mailbox_host, validate_mailbox_endpoints, MailboxEndpoint, MetronomeGear,
 };
-use phantom_tripwire::{NusbDeviceSource, PanicTrigger, UsbGuard, USB_POLL_INTERVAL};
+#[cfg(test)]
+use phantom_tripwire::UsbDeviceKey;
+use phantom_tripwire::{
+    NusbDeviceSource, PanicTrigger, UsbDeviceSource, UsbGuard, USB_POLL_INTERVAL,
+};
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
 use zeroize::Zeroizing;
 
@@ -72,8 +78,12 @@ pub enum Message {
     SendChat,
     /// Change the metronome gear.
     SetGear(MetronomeGear),
-    /// Toggle the USB tripwire.
+    /// Toggle the USB tripwire before a session.
+    ///
+    /// Disarming is refused while a session is active.
     TripwireToggled(bool),
+    /// The USB tripwire fired or lost bus visibility.
+    TripwireFired,
     /// Open a focus-locked preview.
     OpenPreview(u64),
     /// Close the focus-locked preview.
@@ -155,6 +165,28 @@ impl CliOptions {
     }
 }
 
+/// Identity and event source for one direct Iced tripwire subscription.
+#[derive(Clone)]
+struct TripwireSubscription(Arc<PanicTrigger>);
+
+impl Hash for TripwireSubscription {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+fn tripwire_events(
+    subscription: &TripwireSubscription,
+) -> impl iced::futures::Stream<Item = Message> + 'static {
+    let trigger = Arc::clone(&subscription.0);
+    iced::futures::stream::once(async move { trigger.wait().await })
+        .map(|()| Message::TripwireFired)
+}
+
+fn tripwire_subscription(trigger: TripwireSubscription) -> Subscription<Message> {
+    Subscription::run_with(trigger, tripwire_events)
+}
+
 /// Application state.
 pub struct PhantomApp {
     state: AppState,
@@ -162,7 +194,7 @@ pub struct PhantomApp {
     session_rx: Option<tokio::sync::mpsc::Receiver<SessionEvent>>,
     pending_start: Option<CliMode>,
     tripwire_task: Option<tokio::task::JoinHandle<()>>,
-    tripwire_rx: Option<tokio::sync::mpsc::Receiver<Result<(), String>>>,
+    tripwire_trigger: Option<Arc<PanicTrigger>>,
     load_epoch: u64,
 }
 
@@ -204,7 +236,7 @@ impl PhantomApp {
                 session_rx: None,
                 pending_start: options.mode,
                 tripwire_task: None,
-                tripwire_rx: None,
+                tripwire_trigger: None,
                 load_epoch: 0,
             },
             Task::perform(bootstrap(), Message::BootCompleted),
@@ -326,12 +358,16 @@ impl PhantomApp {
             }
             Message::TripwireToggled(armed) => {
                 if armed {
-                    self.arm_tripwire();
+                    let _ = self.ensure_tripwire_armed();
+                } else if self.state.session_active() {
+                    self.state
+                        .set_session_status("USB tripwire is required during a session");
                 } else {
                     self.disarm_tripwire();
                 }
                 Task::none()
             }
+            Message::TripwireFired => self.panic(),
             Message::OpenPreview(id) => {
                 self.state.open_file_preview(id);
                 Task::none()
@@ -344,7 +380,7 @@ impl PhantomApp {
             Message::Tick => {
                 self.state.update(AppEvent::Tick);
                 self.drain_session();
-                self.drain_tripwire()
+                Task::none()
             }
             Message::FileDropped(path) => self.load_file(path),
             Message::FileLoaded { epoch, result } => {
@@ -424,13 +460,19 @@ impl PhantomApp {
             .into()
     }
 
-    /// Subscriptions for window, keyboard and metronome events.
+    /// Subscriptions for window, keyboard, metronome and direct panic events.
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subscriptions = vec![
             iced::window::events().map(|(id, event)| Message::WindowEvent(id, event)),
             iced::keyboard::listen().map(Message::Keyboard),
             iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
-        ])
+        ];
+        if let Some(trigger) = &self.tripwire_trigger {
+            subscriptions.push(tripwire_subscription(TripwireSubscription(Arc::clone(
+                trigger,
+            ))));
+        }
+        Subscription::batch(subscriptions)
     }
 
     fn handle_window_event(
@@ -521,6 +563,7 @@ impl PhantomApp {
             session.abort();
         }
         self.session_rx = None;
+        self.disarm_tripwire();
         self.state.reset_room();
     }
 
@@ -538,26 +581,33 @@ impl PhantomApp {
             return;
         }
         self.state.set_joining(false);
+        let mailboxes = if self.state.use_tor() {
+            let Some(mailboxes) = parse_mailboxes(self.state.mailboxes_input()) else {
+                self.state
+                    .set_session_status("need exactly three mailbox endpoints");
+                return;
+            };
+            Some(mailboxes)
+        } else {
+            None
+        };
+        if !self.ensure_tripwire_armed() {
+            return;
+        }
         self.state.generate_code();
         let Some(code) = self.state.room_code().copied() else {
             return;
         };
         let gear = self.state.gear();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
-        if self.state.use_tor() {
-            let Some(mailboxes) = parse_mailboxes(self.state.mailboxes_input()) else {
-                self.state
-                    .set_session_status("need exactly three mailbox endpoints");
-                return;
-            };
-            self.invalidate_file_loads();
+        self.invalidate_file_loads();
+        if let Some(mailboxes) = mailboxes {
             self.session = Some(SessionHandle::tor_host(mailboxes, gear, event_tx));
             self.state.set_session_status("starting Tor…");
         } else {
             let address = self.state.listen_addr().to_owned();
             self.state
                 .set_session_status(format!("waiting on {address}"));
-            self.invalidate_file_loads();
             self.session = Some(SessionHandle::host(address, code, gear, event_tx));
         }
         self.session_rx = Some(event_rx);
@@ -581,6 +631,9 @@ impl PhantomApp {
         let Some(code) = self.state.room_code().copied() else {
             return;
         };
+        if !self.ensure_tripwire_armed() {
+            return;
+        }
         let gear = self.state.gear();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
         match mailboxes {
@@ -622,6 +675,9 @@ impl PhantomApp {
         let Some(code) = self.state.decoy_code().copied() else {
             return;
         };
+        if !self.ensure_tripwire_armed() {
+            return;
+        }
         let gear = self.state.gear();
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
         self.invalidate_file_loads();
@@ -739,31 +795,44 @@ impl PhantomApp {
         }
     }
 
-    fn arm_tripwire(&mut self) {
+    fn arm_tripwire(&mut self) -> bool {
+        self.arm_tripwire_with(Arc::new(NusbDeviceSource))
+    }
+
+    fn arm_tripwire_with(&mut self, source: Arc<dyn UsbDeviceSource>) -> bool {
         self.disarm_tripwire();
         let trigger = Arc::new(PanicTrigger::new());
-        match UsbGuard::from_source(&NusbDeviceSource, trigger) {
+        match UsbGuard::from_source(source.as_ref(), Arc::clone(&trigger)) {
             Ok(guard) => {
-                let (event_tx, event_rx) = tokio::sync::mpsc::channel(4);
                 let handle = tokio::spawn(async move {
-                    let result = guard
-                        .run(Arc::new(NusbDeviceSource), USB_POLL_INTERVAL)
-                        .await
-                        .map_err(|error| error.to_string());
-                    let _ = event_tx.send(result).await;
+                    if let Err(error) = guard.run(source, USB_POLL_INTERVAL).await {
+                        // The guard has already fired the trigger. Keep a
+                        // diagnostic without delaying the direct panic event.
+                        eprintln!("phantomroom: USB tripwire failed closed: {error}");
+                    }
                 });
                 self.tripwire_task = Some(handle);
-                self.tripwire_rx = Some(event_rx);
+                self.tripwire_trigger = Some(trigger);
                 self.state.set_tripwire_armed(true);
                 self.state.set_session_status("USB tripwire armed");
+                true
             }
             Err(error) => {
-                self.state.set_tripwire_armed(false);
-                self.state.add_chat(
-                    ChatParty::System,
-                    format!("USB tripwire unavailable: {error}"),
-                );
+                let message =
+                    format!("USB tripwire unavailable: {error}; refusing to start a session");
+                self.state.set_session_status(message.clone());
+                self.state.add_chat(ChatParty::System, message);
+                false
             }
+        }
+    }
+
+    fn ensure_tripwire_armed(&mut self) -> bool {
+        match &self.tripwire_trigger {
+            Some(trigger) if !trigger.is_fired() => true,
+            // Never replace a fired trigger while its panic event is pending.
+            Some(_) => false,
+            None => self.arm_tripwire(),
         }
     }
 
@@ -771,32 +840,8 @@ impl PhantomApp {
         if let Some(task) = self.tripwire_task.take() {
             task.abort();
         }
-        self.tripwire_rx = None;
+        self.tripwire_trigger = None;
         self.state.set_tripwire_armed(false);
-    }
-
-    fn drain_tripwire(&mut self) -> Task<Message> {
-        let Some(mut events) = self.tripwire_rx.take() else {
-            return Task::none();
-        };
-        match events.try_recv() {
-            Ok(Ok(())) => {
-                self.state.set_tripwire_armed(false);
-                self.state.add_chat(ChatParty::System, "USB tripwire fired");
-                self.panic()
-            }
-            Ok(Err(error)) => {
-                self.state.set_tripwire_armed(false);
-                self.state
-                    .add_chat(ChatParty::System, format!("USB tripwire error: {error}"));
-                Task::none()
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                self.tripwire_rx = Some(events);
-                Task::none()
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Task::none(),
-        }
     }
 
     fn panic(&mut self) -> Task<Message> {
@@ -878,7 +923,9 @@ async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_owned());
         let mut bytes = Zeroizing::new(Vec::with_capacity(
-            usize::try_from(metadata.len()).unwrap_or(MAX_INPUT_BYTES).min(MAX_INPUT_BYTES),
+            usize::try_from(metadata.len())
+                .unwrap_or(MAX_INPUT_BYTES)
+                .min(MAX_INPUT_BYTES),
         ));
         (&mut file)
             .take(MAX_INPUT_BYTES as u64 + 1)
@@ -926,3 +973,7 @@ fn apply_anti_screenshot(window: &dyn iced::window::Window) -> bool {
 pub fn theme(_state: &PhantomApp) -> Theme {
     Theme::Dark
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

@@ -2,11 +2,12 @@
 //!
 //! Physical and clipboard tripwires:
 //!
-//! * [`usb_guard`] — BLAKE3 baseline of the USB bus, polled every 15 ms while
-//!   Bunker Mode is active; any insertion or removal raises the atomic
-//!   [`PanicTrigger`] in well under 30 ms.
-//! * [`clipboard`] — ephemeral copy with OS history exclusion and automatic
-//!   overwrite after 20 seconds.
+//! * [`usb_guard`] — non-empty BLAKE3 baseline of the USB bus, polled every
+//!   15 ms while Bunker Mode is active; insertion, removal or enumeration
+//!   failure raises the atomic [`PanicTrigger`] and directly notifies waiting
+//!   subscribers without the UI heartbeat.
+//! * [`clipboard`] — ephemeral copy with a timed clear request after 20 seconds.
+//!   Native clipboard-history exclusion and OS ownership are not implemented.
 
 pub mod clipboard;
 pub mod usb_guard;
@@ -17,5 +18,5 @@ pub use clipboard::{
 };
 pub use usb_guard::{
     baseline_digest, NusbDeviceSource, PanicTrigger, UsbDeviceKey, UsbDeviceSource, UsbDiff,
-    UsbGuard, UsbGuardError, PANIC_LATENCY_BUDGET, USB_POLL_INTERVAL,
+    UsbGuard, UsbGuardError, USB_POLL_INTERVAL,
 };
