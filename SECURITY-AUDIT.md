@@ -2,7 +2,6 @@
 
 - **Date:** 2026-12-19
 - **Baseline:** 3.0.5 (commit `2734bc5`)
-- **Maintainer ORCID:** <https://orcid.org/0009-0009-9561-725X>
 - **Scope:** every crate of the workspace (`phantom-mem`, `phantom-crypto`,
   `phantom-net`, `phantom-wasm-cdr`, `phantom-tripwire`, `phantom-app`,
   `phantom-mailboxd`), the CDR guest, CI and release workflow, documentation.
