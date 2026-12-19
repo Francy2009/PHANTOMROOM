@@ -96,6 +96,20 @@ pub const KDF_CONTEXT_REKEY_TRANSCRIPT: &str = "phantomroom 2026 ratchet rekey t
 /// Maximum out-of-order message keys retained per receive chain.
 pub const MAX_SKIPPED_MESSAGE_KEYS: usize = 32;
 
+/// Number of later cells a skipped message key may wait for its cell.
+///
+/// The transports (TCP, Tor streams) are reliable and ordered, so the only
+/// legitimate reordering comes from the local scheduler (a re-key response or
+/// an urgent cell overtaking an already encrypted cell) and spans one or two
+/// positions. A skipped key that is still unused after this many newer cells
+/// on the same chain means a cell was removed from the stream: an active
+/// network attacker silently deleting traffic. The ratchet then fails with
+/// [`RatchetError::CellLossDetected`] instead of hiding the gap.
+///
+/// The same bound limits how long the previous receive chain survives a
+/// re-key, so its keys do not linger in memory (forward secrecy).
+pub const REORDER_GRACE_CELLS: u64 = 8;
+
 /// Maximum time allowed for a re-key response.
 pub const REKEY_TIMEOUT_SECS: u64 = 30;
 
@@ -201,7 +215,8 @@ impl ChainState {
 
 struct RecvChain {
     state: ChainState,
-    skipped: VecDeque<Zeroizing<[u8; 32]>>,
+    /// `(chain index, message key)` of cells not yet received.
+    skipped: VecDeque<(u64, Zeroizing<[u8; 32]>)>,
 }
 
 impl RecvChain {
@@ -210,6 +225,13 @@ impl RecvChain {
             state,
             skipped: VecDeque::new(),
         }
+    }
+
+    /// `true` when a skipped key has waited longer than the reorder grace.
+    fn has_stale_skipped(&self) -> bool {
+        self.skipped
+            .iter()
+            .any(|(index, _)| index.saturating_add(REORDER_GRACE_CELLS) < self.state.index)
     }
 }
 
@@ -223,13 +245,15 @@ struct RecvCandidate {
     plaintext: Zeroizing<[u8; CELL_CIPHERTEXT_LEN]>,
     selection: ChainSelection,
     next: Option<ChainState>,
-    skipped: Vec<Zeroizing<[u8; 32]>>,
+    skipped: Vec<(u64, Zeroizing<[u8; 32]>)>,
     existing_skipped: Option<usize>,
 }
 
 struct RecvState {
     primary: RecvChain,
     previous: Option<RecvChain>,
+    /// Sticky flag: a cell was provably removed from the stream.
+    loss_detected: bool,
 }
 
 impl RecvState {
@@ -237,6 +261,7 @@ impl RecvState {
         Self {
             primary: RecvChain::new(primary),
             previous: None,
+            loss_detected: false,
         }
     }
 
@@ -265,10 +290,37 @@ impl RecvState {
             }
             chain.skipped.extend(candidate.skipped);
         }
+        self.enforce_ordering();
+    }
+
+    /// Detects deleted cells and retires the previous chain.
+    fn enforce_ordering(&mut self) {
+        if self.primary.has_stale_skipped() {
+            self.loss_detected = true;
+        }
+        if let Some(previous) = &self.previous {
+            if previous.has_stale_skipped() {
+                self.loss_detected = true;
+            }
+            // Once the peer has clearly moved to the new chain, every old-chain
+            // cell must already have arrived on an ordered transport. Drop the
+            // old keys; any still missing cell was deleted in transit.
+            if self.primary.state.index >= REORDER_GRACE_CELLS {
+                if !previous.skipped.is_empty() {
+                    self.loss_detected = true;
+                }
+                self.previous = None;
+            }
+        }
     }
 
     fn switch_to(&mut self, new_primary: ChainState) {
         let old = std::mem::replace(&mut self.primary, RecvChain::new(new_primary));
+        if let Some(previous) = self.previous.take() {
+            if !previous.skipped.is_empty() {
+                self.loss_detected = true;
+            }
+        }
         self.previous = Some(old);
     }
 }
@@ -278,7 +330,7 @@ fn try_chain_candidate(
     selection: ChainSelection,
     wire: &[u8],
 ) -> Option<RecvCandidate> {
-    for (index, key) in chain.skipped.iter().enumerate() {
+    for (index, (_, key)) in chain.skipped.iter().enumerate() {
         if let Ok(plaintext) = decrypt_wire(key, wire) {
             return Some(RecvCandidate {
                 plaintext: Zeroizing::new(plaintext),
@@ -290,10 +342,17 @@ fn try_chain_candidate(
         }
     }
 
-    let mut message_key = chain.state.message_key();
-    let mut next = chain.state.advance();
+    // Look ahead only as far as there is room to remember every skipped key:
+    // a gap that cannot be tracked would hide deleted cells.
+    let capacity = MAX_SKIPPED_MESSAGE_KEYS.saturating_sub(chain.skipped.len());
+    let mut current = ChainState {
+        chain_key: Zeroizing::new(*chain.state.chain_key),
+        index: chain.state.index,
+    };
     let mut skipped = Vec::new();
-    for offset in 0..=MAX_SKIPPED_MESSAGE_KEYS {
+    for _ in 0..=capacity {
+        let message_key = current.message_key();
+        let next = current.advance();
         if let Ok(plaintext) = decrypt_wire(&message_key, wire) {
             return Some(RecvCandidate {
                 plaintext: Zeroizing::new(plaintext),
@@ -303,15 +362,8 @@ fn try_chain_candidate(
                 existing_skipped: None,
             });
         }
-        if offset == MAX_SKIPPED_MESSAGE_KEYS {
-            break;
-        }
-        if chain.skipped.len() + skipped.len() < MAX_SKIPPED_MESSAGE_KEYS {
-            skipped.push(Zeroizing::new(*message_key));
-        }
-        let following = next.advance();
-        message_key = next.message_key();
-        next = following;
+        skipped.push((current.index, message_key));
+        current = next;
     }
     None
 }
@@ -423,6 +475,9 @@ impl PqDoubleRatchet {
     /// caller transmits the response and invokes [`Self::control_sent`].
     pub fn decrypt(&mut self, wire: &[u8]) -> Result<DecryptOutcome, RatchetError> {
         self.ensure_rekey_not_timed_out()?;
+        if self.recv.loss_detected {
+            return Err(RatchetError::CellLossDetected);
+        }
         if wire.len() != CELL_WIRE_LEN {
             return Err(RatchetError::InvalidCellLength {
                 expected: CELL_WIRE_LEN,
@@ -457,6 +512,9 @@ impl PqDoubleRatchet {
         }
 
         self.recv.commit(candidate);
+        if self.recv.loss_detected {
+            return Err(RatchetError::CellLossDetected);
+        }
         if let Some(pending) = pending_activation {
             self.pending_activation = Some(pending);
         }
@@ -738,6 +796,19 @@ pub enum RatchetError {
     RekeyTimeout,
     #[error("re-key response is awaiting transmission")]
     RekeyInProgress,
+    #[error("a cell was removed from the stream (active attack or corruption)")]
+    CellLossDetected,
+}
+
+impl RatchetError {
+    /// `true` for failures after which the session must be torn down.
+    ///
+    /// A single unauthenticated cell is dropped and tolerated; a proven gap in
+    /// the authenticated stream, or a broken re-key, is not recoverable.
+    #[must_use]
+    pub const fn is_fatal(&self) -> bool {
+        matches!(self, Self::CellLossDetected | Self::RekeyTimeout)
+    }
 }
 
 #[cfg(test)]
@@ -862,6 +933,57 @@ mod tests {
             attacker.decrypt(&current_wire),
             Err(RatchetError::AuthenticationFailed)
         );
+    }
+
+    #[test]
+    fn a_deleted_cell_is_detected_after_the_reorder_grace() {
+        let root = [0x36u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, b"x".to_vec()).expect("cell");
+        let wires: Vec<Vec<u8>> = (0..(REORDER_GRACE_CELLS + 4))
+            .map(|_| host.encrypt(&cell).expect("encrypt").remove(0))
+            .collect();
+        // The attacker deletes cell 1 from the ordered stream.
+        joiner.decrypt(&wires[0]).expect("cell 0");
+        let mut detected = false;
+        for wire in &wires[2..] {
+            match joiner.decrypt(wire) {
+                Ok(_) => {}
+                Err(RatchetError::CellLossDetected) => {
+                    detected = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error {other:?}"),
+            }
+        }
+        assert!(detected, "silent deletion must be detected");
+        // The failure is sticky.
+        assert_eq!(
+            joiner.decrypt(wires.last().expect("wire")),
+            Err(RatchetError::CellLossDetected)
+        );
+    }
+
+    #[test]
+    fn previous_chain_is_retired_after_the_reorder_grace() {
+        let root = [0x37u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        host.cells_since_rekey = REKEY_INTERVAL_CELLS;
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, b"rekey".to_vec()).expect("cell");
+        let wires = host.encrypt(&cell).expect("encrypt");
+        let init = joiner.decrypt(&wires[0]).expect("init");
+        joiner.decrypt(&wires[1]).expect("data");
+        let response = init.outgoing[0].clone();
+        host.decrypt(&response).expect("response");
+        assert!(joiner.control_sent(&response));
+        assert!(joiner.recv.previous.is_some());
+        for _ in 0..REORDER_GRACE_CELLS {
+            let wire = host.encrypt(&cell).expect("encrypt").remove(0);
+            joiner.decrypt(&wire).expect("new-chain cell");
+        }
+        assert!(joiner.recv.previous.is_none(), "old keys must not linger");
     }
 
     #[test]

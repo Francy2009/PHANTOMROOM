@@ -512,15 +512,27 @@ async fn tor_host_task(
     let onion = service.wait_for_address().await?;
     let transport: Arc<dyn TransportProvider> =
         Arc::new(RoutingTransportProvider::new(Arc::clone(&provider)));
-    let rendezvous =
-        QuorumRendezvous::new(mailboxes.clone(), transport, &code, QuorumConfig::default());
-    let rendezvous_result = rendezvous.host(&onion).await?;
+    let rendezvous = QuorumRendezvous::new(
+        mailboxes.clone(),
+        transport,
+        &code,
+        QuorumConfig::live_session(),
+    );
+    // Publish the join bundle *before* the rendezvous. The rendezvous waits for
+    // the joiner's PAKE message, and the joiner can only send it once it has
+    // the bundle: emitting the bundle afterwards deadlocked every Tor session.
     let _ = event_tx
         .send(SessionEvent::TorHostReady {
             code,
             mailboxes,
             onion: onion.clone(),
         })
+        .await;
+    let rendezvous_result = rendezvous.host(&onion).await?;
+    let _ = event_tx
+        .send(SessionEvent::Notice(
+            "joiner reached the rendezvous; waiting for its onion connection".to_owned(),
+        ))
         .await;
 
     // Accept loop: a connection that fails the authenticated handshake must
@@ -575,11 +587,12 @@ async fn tor_join_task(
         join.mailboxes,
         transport,
         &join.code,
-        QuorumConfig::default(),
+        QuorumConfig::live_session(),
     );
     let result = rendezvous.joiner().await?;
     // Install the deterministic client-auth key so the restricted-discovery
-    // tunnel onion service accepts us, then connect.
+    // tunnel onion service accepts us, then connect. The key is derived from
+    // the room code, the same input the host used when it launched the service.
     let endpoint = MailboxEndpoint::new(result.descriptor.as_str(), 80);
     provider.install_client_auth(&endpoint, &result.client_auth.secret)?;
     let stream = provider
@@ -891,7 +904,7 @@ async fn dispatcher(
             security_alerted = true;
             let _ = event_tx
                 .send(SessionEvent::SecurityAlert(
-                    "unauthenticated cell flood detected".to_owned(),
+                    "tunnel integrity violation (invalid-cell flood or deleted cell)".to_owned(),
                 ))
                 .await;
         }
@@ -918,12 +931,13 @@ async fn dispatcher(
                     security_alerted = true;
                     let _ = event_tx
                         .send(SessionEvent::SecurityAlert(
-                            "unauthenticated cell flood detected".to_owned(),
+                            "tunnel integrity violation (invalid-cell flood or deleted cell)"
+                                .to_owned(),
                         ))
                         .await;
                 }
                 let reason = if flooded || security_alerted {
-                    "tunnel closed after invalid-cell flood"
+                    "tunnel closed after an integrity violation"
                 } else {
                     "tunnel closed"
                 };
@@ -1073,12 +1087,20 @@ async fn handle_control_command(
                     .await;
                 return;
             }
-            if let Ok(cell) = RatchetCell::new(CELL_CHAT_MSG, 0, text.into_bytes()) {
-                if sender.send(cell).await.is_err() {
-                    let _ = event_tx
-                        .send(SessionEvent::Closed("tunnel closed".to_owned()))
-                        .await;
-                }
+            let Ok(cell) = RatchetCell::new(CELL_CHAT_MSG, 0, text.into_bytes()) else {
+                // Never drop a message silently: the sender must know it was
+                // not delivered.
+                let _ = event_tx
+                    .send(SessionEvent::Notice(
+                        "chat message exceeds one cell; not sent".to_owned(),
+                    ))
+                    .await;
+                return;
+            };
+            if sender.send(cell).await.is_err() {
+                let _ = event_tx
+                    .send(SessionEvent::Closed("tunnel closed".to_owned()))
+                    .await;
             }
         }
         SessionCommand::SetGear(gear) => {
@@ -1150,8 +1172,12 @@ async fn handle_file_command(
 /// Maximum number of characters retained from one peer chat cell.
 pub const MAX_CHAT_CHARS: usize = 4096;
 
-/// Strips terminal escape sequences, bidi controls and non-printable control
-/// characters from a peer chat cell before it reaches the UI.
+/// Strips terminal escape sequences, bidi/format controls and non-printable
+/// control characters from a peer chat cell before it reaches the terminal.
+///
+/// Carriage return is removed as well: on a terminal `\r` returns the cursor
+/// to column 0, so a peer could overwrite the visible prefix of its own line
+/// and impersonate local status output.
 pub fn sanitize_chat_text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len().min(MAX_CHAT_CHARS));
@@ -1192,10 +1218,7 @@ pub fn sanitize_chat_text(bytes: &[u8]) -> String {
             continue;
         }
         if is_bidi_control(character)
-            || (character.is_control()
-                && character != '\n'
-                && character != '\r'
-                && character != '\t')
+            || (character.is_control() && character != '\n' && character != '\t')
         {
             continue;
         }
@@ -1208,11 +1231,19 @@ pub fn sanitize_chat_text(bytes: &[u8]) -> String {
 fn is_bidi_control(character: char) -> bool {
     matches!(
         character,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -1346,8 +1377,12 @@ mod tests {
 
     #[test]
     fn chat_sanitizer_preserves_plain_text_and_newlines() {
-        let input = "line one\nline two\ttabbed\r\n";
+        let input = "line one\nline two\ttabbed\n";
         assert_eq!(sanitize_chat_text(input.as_bytes()), input);
+        assert_eq!(
+            sanitize_chat_text("fake\r[system] trusted".as_bytes()),
+            "fake[system] trusted"
+        );
     }
 
     /// The decoy room must be a real session: same handshake, same SAS gate,

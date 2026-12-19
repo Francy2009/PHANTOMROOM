@@ -1,122 +1,165 @@
-//! PHANTOMROOM GUI entry point.
+//! PHANTOMROOM terminal entry point.
 //!
-//! Secure boot: early hardening → `RamVault`/`SecretVec` → `iced` CPU window
-//! (tiny-skia) → Arti bootstrap → Landlock/Seccomp cage.
+//! Secure boot: argument parsing → early hardening (non-dumpable, no core) →
+//! secret-memory tier check → Landlock/Seccomp cage → secret prompt → async
+//! runtime → interactive session.
 
-use phantom_app::app::{theme, PhantomApp};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use phantom_app::cli::{self, Command, Mode, RunOptions};
+use phantom_app::terminal::{self, Outcome};
 use phantom_mem::apply_early_hardening;
+use zeroize::Zeroizing;
 
-/// Engages the kernel cage before the GUI/async runtimes spawn worker threads.
-///
-/// Landlock and Seccomp are per-thread at install time; applying them on the
-/// main thread first means every thread created afterwards inherits the
-/// confinement. `/dev/shm` stays writable because it is RAM-backed and is used
-/// by Arti state and Wayland shared memory.
-///
-/// Fail-closed on Linux: if the cage cannot be fully enforced the process
-/// refuses to start rather than running unconfined. On other platforms the
-/// cage is unavailable by design, so startup continues with a warning.
-fn engage_kernel_cage() {
-    #[cfg(target_os = "linux")]
-    let result = {
-        let shm = std::path::Path::new("/dev/shm");
-        if shm.exists() {
-            phantom_mem::engage_zero_disk_cage_with_allowlist(&[shm])
-        } else {
-            phantom_mem::engage_zero_disk_cage()
+fn main() -> ExitCode {
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("phantomroom: {error}\nTry `phantomroom --help`.");
+            return ExitCode::from(2);
         }
     };
-    #[cfg(not(target_os = "linux"))]
-    let result = phantom_mem::engage_zero_disk_cage();
-
-    #[cfg(target_os = "linux")]
-    if let Err(error) = result {
-        eprintln!("phantomroom: kernel cage not engaged: {error} — refusing to run unconfined");
-        std::process::exit(1);
-    }
-    #[cfg(not(target_os = "linux"))]
-    if let Err(error) = result {
-        eprintln!("phantomroom: kernel cage unavailable on this platform: {error}");
+    match command {
+        Command::Help => {
+            println!("{}", cli::usage());
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            println!("phantomroom {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Run(options) => run(options),
     }
 }
 
-fn main() -> iced::Result {
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--help" || arg == "-h")
-    {
-        print_usage();
-        return Ok(());
-    }
+fn run(mut options: RunOptions) -> ExitCode {
     if let Err(error) = apply_early_hardening() {
         eprintln!("phantomroom: early hardening failed: {error} — refusing to run");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
-    report_memory_tier();
-    engage_kernel_cage();
-    iced::application(PhantomApp::boot, PhantomApp::update, PhantomApp::view)
-        .title(|_: &PhantomApp| "PHANTOMROOM".to_owned())
-        .theme(theme)
-        .subscription(PhantomApp::subscription)
-        .window_size(iced::Size::new(1100.0, 760.0))
-        .run()
+    if !memory_tier_acceptable(options.require_locked_secrets) {
+        return ExitCode::FAILURE;
+    }
+    if !engage_kernel_cage(&options.mode) {
+        return ExitCode::FAILURE;
+    }
+    let secret = match read_secret(&mut options) {
+        Ok(secret) => secret,
+        Err(message) => {
+            eprintln!("phantomroom: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("phantomroom: cannot start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(terminal::run(options, secret));
+    // The stdin reader blocks in a read(2) that only returns on the next line;
+    // do not wait for it.
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    match outcome {
+        Outcome::Quit => ExitCode::SUCCESS,
+        Outcome::Closed => ExitCode::FAILURE,
+    }
+}
+
+/// Reads the room code or join bundle for the joining modes.
+fn read_secret(options: &mut RunOptions) -> Result<Option<Zeroizing<String>>, String> {
+    let prompt = match options.mode {
+        Mode::Join { .. } => "Room code (input hidden): ",
+        Mode::TorJoin => "PHANTOM1 join bundle (input hidden): ",
+        _ => return Ok(None),
+    };
+    if let Some(argument) = options.secret_arg.take() {
+        eprintln!(
+            "phantomroom: WARNING — the secret was passed on the command line; it is visible \
+             to other local users (ps, /proc) and may be stored in your shell history"
+        );
+        return Ok(Some(Zeroizing::new(argument)));
+    }
+    let secret = terminal::prompt_secret(prompt).map_err(|error| error.to_string())?;
+    if secret.is_empty() {
+        return Err("no secret entered".to_owned());
+    }
+    Ok(Some(secret))
+}
+
+/// Engages Landlock + Seccomp before any worker thread exists.
+///
+/// Every thread created later (Tokio workers, the blocking pool, CDR threads)
+/// inherits the confinement. Only Tor mode keeps `/dev/shm` writable, for the
+/// private RAM-backed Arti state directory; local TCP and decoy sessions run
+/// with no writable path at all.
+///
+/// Fail-closed on Linux: a partial cage refuses to start.
+fn engage_kernel_cage(mode: &Mode) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let shm = std::path::Path::new("/dev/shm");
+        let result = if mode.uses_tor() {
+            if !shm.is_dir() {
+                eprintln!("phantomroom: Tor mode needs a RAM-backed /dev/shm — refusing to run");
+                return false;
+            }
+            phantom_mem::engage_zero_disk_cage_with_allowlist(&[shm])
+        } else {
+            phantom_mem::engage_zero_disk_cage()
+        };
+        match result {
+            Ok(report) if report.fully_enforced() => true,
+            Ok(_) => {
+                eprintln!("phantomroom: kernel cage only partially enforced — refusing to run");
+                false
+            }
+            Err(error) => {
+                eprintln!(
+                    "phantomroom: kernel cage not engaged: {error} — refusing to run unconfined"
+                );
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mode;
+        if let Err(error) = phantom_mem::engage_zero_disk_cage() {
+            eprintln!("phantomroom: WARNING — kernel cage unavailable on this platform: {error}");
+        }
+        true
+    }
 }
 
 /// Reports (and optionally refuses) a downgraded secret-memory tier.
 ///
-/// `phantom-mem` degrades from `memfd_secret` to a guarded `mlock`ed mapping and
-/// finally to an unlocked heap. The last tier is excluded from core dumps but
-/// can still be paged to swap or written to hibernation, so chat, keys and
-/// decrypted files may reach disk. That must never happen silently:
-///
-/// * the tier is printed on stderr and shown on the boot screen;
-/// * `--require-locked-secrets` turns the downgrade into a hard failure for
-///   high-threat users who would rather not run than run swapped.
-///
 /// The probe allocates one vault quota, not a token amount: with a small
 /// `RLIMIT_MEMLOCK` a tiny probe succeeds while the real vault silently
 /// downgrades. `raise_memlock_limit` first lifts the soft limit to the hard one.
-fn report_memory_tier() {
+fn memory_tier_acceptable(require_locked: bool) -> bool {
     use phantom_mem::{MemorySecurityTier, DEFAULT_VAULT_QUOTA_BYTES};
 
     phantom_mem::raise_memlock_limit();
     let tier = phantom_mem::probe_memory_tier(DEFAULT_VAULT_QUOTA_BYTES);
     if tier.at_least(MemorySecurityTier::MlockedGuarded) {
-        return;
+        return true;
     }
-
     eprintln!(
-        "phantomroom: WARNING — secrets cannot be locked in RAM (tier: {}); \
-         chat, keys and decrypted files may be paged to swap or hibernation",
+        "phantomroom: WARNING — secrets cannot be locked in RAM (tier: {}); chat, keys and \
+         files may be paged to swap or hibernation",
         tier.as_str()
     );
     eprintln!("phantomroom: raise RLIMIT_MEMLOCK (ulimit -l) to at least the vault quota");
-
-    if std::env::args().any(|arg| arg == "--require-locked-secrets") {
+    if require_locked {
         eprintln!("phantomroom: --require-locked-secrets is set — refusing to run");
-        std::process::exit(1);
+        return false;
     }
-}
-
-fn print_usage() {
-    println!(
-        "PHANTOMROOM {}\n\
-         \n\
-         Usage:\n\
-           phantomroom                                   local demo UI\n\
-           phantomroom --listen ADDR                     local TCP host\n\
-           phantomroom --connect ADDR [--code CODE]      local TCP joiner\n\
-           phantomroom --tor-host --mailbox HOST:PORT (x3)  Tor host\n\
-           phantomroom --tor-join --join 'PHANTOM1|...'  Tor joiner\n\
-         \n\
-         Options:\n\
-           --code CODE       room code for the local joiner\n\
-           --mailbox ADDR    blind mailbox endpoint (repeat three times)\n\
-           --join STRING     host join bundle (Tor joiner)\n\
-         \n\
-         Safety:\n\
-           --require-locked-secrets  refuse to run unless secrets are mlocked\n\
-           -h, --help        show this help",
-        env!("CARGO_PKG_VERSION")
-    );
+    true
 }

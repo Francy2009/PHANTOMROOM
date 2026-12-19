@@ -22,27 +22,54 @@ use std::path::Path;
 
 use crate::hardening::{KernelError, KernelResult};
 
-/// Linux syscalls blocked by the Seccomp-BPF filter.
+/// Linux syscalls blocked by the Seccomp-BPF filter on every architecture.
 #[cfg(target_os = "linux")]
 pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_execve,
     libc::SYS_execveat,
-    libc::SYS_fork,
-    libc::SYS_vfork,
     libc::SYS_ptrace,
     libc::SYS_kexec_load,
     libc::SYS_kexec_file_load,
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
-    // Namespace / mount manipulation.
+    // Cross-process descriptor/memory inspection.
+    libc::SYS_pidfd_getfd,
+    libc::SYS_process_madvise,
+    libc::SYS_kcmp,
+    libc::SYS_migrate_pages,
+    libc::SYS_move_pages,
+    // Namespace / mount manipulation, including the new mount API.
     libc::SYS_unshare,
     libc::SYS_setns,
     libc::SYS_mount,
     libc::SYS_umount2,
     libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_move_mount,
+    libc::SYS_open_tree,
+    libc::SYS_mount_setattr,
     // File-handle and kernel-program access.
     libc::SYS_open_by_handle_at,
+    libc::SYS_name_to_handle_at,
     libc::SYS_bpf,
+    // Kernel modules and machine-wide state.
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_reboot,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_acct,
+    libc::SYS_quotactl,
+    libc::SYS_sethostname,
+    libc::SYS_setdomainname,
+    libc::SYS_syslog,
+    // Common kernel-exploitation primitive (race widening).
+    libc::SYS_userfaultfd,
     // Asynchronous I/O that can bypass the intended syscall surface.
     libc::SYS_io_uring_setup,
     libc::SYS_io_uring_enter,
@@ -53,6 +80,21 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_request_key,
     libc::SYS_perf_event_open,
 ];
+
+/// Architecture-specific syscalls blocked in addition to
+/// [`DENIED_SYSCALL_NUMBERS`] (they do not exist on every architecture).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const DENIED_ARCH_SYSCALL_NUMBERS: &[i64] = &[
+    libc::SYS_fork,
+    libc::SYS_vfork,
+    libc::SYS_iopl,
+    libc::SYS_ioperm,
+];
+
+/// Architecture-specific syscalls blocked in addition to
+/// [`DENIED_SYSCALL_NUMBERS`] (none on this architecture).
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+pub const DENIED_ARCH_SYSCALL_NUMBERS: &[i64] = &[];
 
 /// Outcome of [`engage_zero_disk_cage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +228,10 @@ fn apply_seccomp() -> KernelResult<bool> {
         .map_err(|_| KernelError::Rejected("seccomp clone3 TSYNC failed"))?;
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for &syscall in DENIED_SYSCALL_NUMBERS {
+    for &syscall in DENIED_SYSCALL_NUMBERS
+        .iter()
+        .chain(DENIED_ARCH_SYSCALL_NUMBERS)
+    {
         rules.insert(syscall, Vec::new());
     }
 
@@ -296,6 +341,9 @@ mod tests {
             Some(libc::ENOSYS),
             "clone3 must return ENOSYS so thread creation falls back to clone"
         );
+        // SAFETY: plain syscall with a flags argument; Seccomp rejects it.
+        let uffd = unsafe { libc::syscall(libc::SYS_userfaultfd, 0) };
+        assert_eq!(uffd, -1, "Seccomp allowed userfaultfd under the cage");
         assert_eq!(std::thread::spawn(|| 7).join().expect("thread join"), 7);
     }
 }

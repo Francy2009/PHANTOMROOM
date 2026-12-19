@@ -20,9 +20,9 @@ ignore = [
     #
     # Not reachable: SQLite is only used by `tor-dirmgr` for Arti's directory
     # cache, and Arti runs with a per-process state directory created by
-    # `phantom-net` at `/dev/shm/phantomroom-arti-<pid>` with mode 0700. No
+    # `phantom-net` at `/dev/shm/phantomroom-arti-<random>` with mode 0700. No
     # other principal can write a database or `-wal` pair there, and the
-    # directory is recreated (empty) on every start. Blocked on arti 0.49
+    # directory is created fresh (exclusive create, empty) on every start. Blocked on arti 0.49
     # pulling rusqlite 0.41; no newer arti release exists yet.
     "RUSTSEC-2026-0459",
 
@@ -45,10 +45,23 @@ ignore = [
     # ECDSA keys — onion service identity is ed25519 and stays in RAM.
     # Blocked on arti upgrading the ssh-key fork to crypto-bigint 0.7.6.
     "RUSTSEC-2026-0387",
+
+    # curve25519-dalek 4.1.3: wrong results from scalar multiplication in the
+    # AVX-512 IFMA vector backend.
+    #
+    # Not reachable: 4.1.3 arrives only through `spake2 0.4.0` (no stable
+    # release depends on curve25519-dalek 5.x yet; 0.5.0-pre.0 is a
+    # pre-release). In 4.1.3 the whole vector backend is behind
+    # `cfg(all(curve25519_dalek_backend = "simd", nightly))`, and the `nightly`
+    # cfg is only emitted by its build script on a nightly rustc. Builds and
+    # releases use the pinned stable toolchain, so only the portable 64-bit
+    # serial backend is compiled. The 5.x copy used by arti/x25519 is on the
+    # patched 5.1.0. Remove this entry when spake2 ships a 5.x-based release.
+    "RUSTSEC-2026-0620",
 ]
 
 # Unmaintained/yanked crates are reported but do not fail the build. The
-# current ones (bincode, chrono, humantime, paste, ttf-parser) are all
-# transitive dependencies of arti and iced; they are tracked in SECURITY.md
+# current ones (bincode, chrono, humantime, paste) are all transitive
+# dependencies of arti (the GUI and its ttf-parser are gone since 3.1.0); they are tracked in SECURITY.md
 # rather than ignored, so they stay visible in every CI run.
 informational_warnings = ["unmaintained", "yanked"]

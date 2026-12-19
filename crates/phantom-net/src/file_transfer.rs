@@ -231,6 +231,9 @@ impl FileTransfer {
                     break;
                 }
                 CELL_FILE_OFFER if cell.stream_id == peer_stream(role) => {
+                    // Our file is already on the wire: refuse the peer's offer
+                    // but keep waiting for our acknowledgement instead of
+                    // reporting a delivered file as failed.
                     send_cell(
                         sender,
                         CELL_FILE_REJECT,
@@ -238,7 +241,6 @@ impl FileTransfer {
                         REJECT_BUSY.to_vec(),
                     )
                     .await?;
-                    return Err(NetError::TransferBusy);
                 }
                 CELL_PANIC_WIPE => {
                     defer_panic(deferred, cell);

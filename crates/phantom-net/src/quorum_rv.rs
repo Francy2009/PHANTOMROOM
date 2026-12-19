@@ -49,6 +49,24 @@ pub struct QuorumConfig {
     pub retry_delay: Duration,
 }
 
+impl QuorumConfig {
+    /// Policy for real sessions where the two people act minutes apart.
+    ///
+    /// The host publishes its PAKE message and then waits for the joiner, who
+    /// only receives the join bundle out of band at that moment. Polling for
+    /// about 100 seconds keeps the wait inside the mailbox slot TTL (120 s)
+    /// while still giving a human time to paste the bundle. The joiner uses the
+    /// same window to wait for the shares the host publishes after its PoW.
+    #[must_use]
+    pub const fn live_session() -> Self {
+        Self {
+            difficulty_bits: DEFAULT_DIFFICULTY_BITS,
+            retries: 50,
+            retry_delay: Duration::from_secs(2),
+        }
+    }
+}
+
 impl Default for QuorumConfig {
     fn default() -> Self {
         Self {
@@ -66,6 +84,12 @@ pub struct RendezvousResult {
     /// SPAKE2-derived tunnel authentication key.
     pub k_pake: Zeroizing<[u8; 32]>,
     /// Deterministic Tor v3 client-auth keypair.
+    ///
+    /// Derived from the room code's PAKE secret, exactly like the key the host
+    /// installs when it launches its restricted-discovery onion service. The
+    /// host launches the service *before* the rendezvous, so it cannot use the
+    /// SPAKE2 output here: deriving the joiner key from `k_pake` produced a key
+    /// the service never authorised and the joiner could not discover it.
     pub client_auth: TorClientAuth,
 }
 
@@ -122,7 +146,7 @@ impl QuorumRendezvous {
             return Err(NetError::QuorumNotReached(published));
         }
 
-        let client_auth = derive_tor_client_auth(&k_pake);
+        let client_auth = derive_tor_client_auth(&self.pake_secret);
         Ok(RendezvousResult {
             descriptor: Zeroizing::new(descriptor.to_owned()),
             k_pake,
@@ -150,7 +174,7 @@ impl QuorumRendezvous {
             }
             match shamir::recover_descriptor(&shares, &k_pake) {
                 Ok(descriptor) => {
-                    let client_auth = derive_tor_client_auth(&k_pake);
+                    let client_auth = derive_tor_client_auth(&self.pake_secret);
                     return Ok(RendezvousResult {
                         descriptor,
                         k_pake,

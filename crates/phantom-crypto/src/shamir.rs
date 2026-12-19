@@ -44,18 +44,18 @@ const AAD_DESCRIPTOR: &[u8] = b"phantomroom-descriptor-v1";
 /// polynomial, which is irreducible.
 const GF_POLY: u8 = 0x1b;
 
-/// Multiplies two GF(256) elements (Russian peasant, constant 8 rounds).
+/// Multiplies two GF(256) elements in constant time.
+///
+/// Eight fixed rounds with mask arithmetic instead of data-dependent
+/// branches: both operands can be secret (share bytes, polynomial slopes), so
+/// branching on their bits would leak them through timing and branch
+/// prediction.
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product = 0u8;
     for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let high = a & 0x80;
-        a <<= 1;
-        if high != 0 {
-            a ^= GF_POLY;
-        }
+        product ^= a & 0u8.wrapping_sub(b & 1);
+        let carry = 0u8.wrapping_sub(a >> 7);
+        a = (a << 1) ^ (GF_POLY & carry);
         b >>= 1;
     }
     product

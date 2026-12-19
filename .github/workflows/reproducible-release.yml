@@ -35,11 +35,6 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy,rustfmt
 
-      - name: Install windowing build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev pkg-config
-
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.23.0 --locked
 
@@ -79,9 +74,9 @@ jobs:
             --manifest-path wasm-guests/cdr-guest/Cargo.toml \
             --target wasm32-unknown-unknown --release
 
-      - name: Audit forbidden GPU/WebView/JIT dependencies
+      - name: Audit forbidden GUI/GPU/WebView/JIT dependencies
         run: |
-          if grep -nE '^name = "(wgpu|wry|tauri|webkit2gtk|cranelift|wasmtime)"' \
+          if grep -nE '^name = "(wgpu|wry|tauri|webkit2gtk|cranelift|wasmtime|iced|winit|softbuffer|tiny-skia|egui|gtk|x11rb|wayland-client)"' \
             Cargo.lock wasm-guests/cdr-guest/Cargo.lock; then
             echo "forbidden dependency detected"
             exit 1

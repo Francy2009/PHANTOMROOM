@@ -717,6 +717,21 @@ mod tests {
         assert_eq!(secret.as_slice(), source);
     }
 
+    /// `true` when the effective capability set contains `CAP_IPC_LOCK`.
+    #[cfg(target_os = "linux")]
+    fn mlock_bypasses_rlimit() -> bool {
+        const CAP_IPC_LOCK: u32 = 14;
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("CapEff:"))
+                    .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            })
+            .is_some_and(|caps| caps & (1 << CAP_IPC_LOCK) != 0)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn secret_vec_falls_back_to_guarded_heap_when_mlock_denied() {
@@ -738,8 +753,14 @@ mod tests {
             let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
             assert_eq!(rc, 0, "setrlimit: {}", std::io::Error::last_os_error());
 
-            let secret = SecretVec::new(4096).expect("allocation must still succeed");
-            assert_eq!(secret.tier(), MemorySecurityTier::GuardedHeap);
+            // A process with CAP_IPC_LOCK (e.g. root in a container) ignores
+            // RLIMIT_MEMLOCK, so the downgrade cannot be provoked there.
+            let probe = SecretVec::new(4096).expect("allocation must still succeed");
+            if probe.tier() == MemorySecurityTier::MlockedGuarded && mlock_bypasses_rlimit() {
+                eprintln!("skipping: mlock ignores RLIMIT_MEMLOCK (CAP_IPC_LOCK)");
+                return;
+            }
+            assert_eq!(probe.tier(), MemorySecurityTier::GuardedHeap);
             return;
         }
 

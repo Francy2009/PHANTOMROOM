@@ -1,22 +1,20 @@
 //! # phantom-app
 //!
-//! CPU-only `iced` front-end (tiny-skia software renderer). The crate is split
-//! into a library so the state machine (`AppState`, scrambled keypad,
-//! focus-locked preview) can be tested without opening a window.
+//! Terminal-only front-end of PHANTOMROOM. There is no GUI, no window system
+//! and no renderer: the binary is a line-oriented command-line program.
+//!
+//! * [`cli`] — strict argument parsing;
+//! * [`session`] — handshake, SAS gate, isochronous tunnel and file flow;
+//! * [`terminal`] — the interactive loop (chat, files, vault, panic wipe).
 
-pub mod app;
-pub mod app_state;
+pub mod cli;
 pub mod session;
-pub mod views;
+pub mod terminal;
 
-pub use app::{Message, PhantomApp};
-pub use app_state::{
-    AppEvent, AppState, BootReport, ChatLine, ChatParty, FileEntry, PreviewBuffer, Screen,
-    MAX_CHAT_LINES,
-};
+pub use cli::{Command, Mode, RunOptions};
 pub use session::{
     SessionCommand, SessionError, SessionEvent, SessionHandle, TorJoinError, TorJoinInfo,
 };
 
-/// Product name shown in the window title.
+/// Product name.
 pub const APP_NAME: &str = "PHANTOMROOM";

@@ -537,6 +537,12 @@ async fn recv_loop<R>(
                     return;
                 }
             }
+            Err(error) if error.is_fatal() => {
+                // A proven gap in the authenticated stream (deleted cell) or a
+                // stalled re-key: report it and tear the tunnel down.
+                let _ = security.send(());
+                break;
+            }
             Err(_) => {
                 // Replayed, corrupted or unauthenticated cell: drop it and keep
                 // the session alive, but bound the flood so an attacker cannot

@@ -180,7 +180,8 @@ fn checksum_word(slot: u16, words: &[u16]) -> u16 {
     for word in words {
         hasher.update(&word.to_le_bytes());
     }
-    let limit = (u32::MAX as usize + 1) / WORDLIST_SIZE * WORDLIST_SIZE;
+    // Computed in u64 so the bound does not overflow on 32-bit targets.
+    let limit = (1u64 << 32) / WORDLIST_SIZE as u64 * WORDLIST_SIZE as u64;
     loop {
         let hash = hasher.finalize();
         let value = u32::from_le_bytes([
@@ -188,9 +189,9 @@ fn checksum_word(slot: u16, words: &[u16]) -> u16 {
             hash.as_bytes()[1],
             hash.as_bytes()[2],
             hash.as_bytes()[3],
-        ]) as usize;
-        if value < limit {
-            return (value % WORDLIST_SIZE) as u16;
+        ]);
+        if u64::from(value) < limit {
+            return (value as usize % WORDLIST_SIZE) as u16;
         }
         hasher.update(b"rejection");
     }

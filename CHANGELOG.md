@@ -2,6 +2,58 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.1.0] — 2026-12-19
+
+Terminal-only release plus a full security, cryptography and protocol audit
+(see [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md)). Both peers must run this
+version: the ratchet now rejects streams with deleted cells and the Tor
+rendezvous derives the client-auth key differently.
+
+### Breaking changes
+- The `iced` GUI is removed. `phantomroom` is a command-line program with the
+  subcommands `host`, `join`, `tor-host`, `tor-join` and `decoy`; the old
+  `--listen`/`--connect`/`--tor-host`/`--tor-join` flags still work.
+- Unknown arguments are rejected instead of ignored.
+- Without a USB bus the session refuses to start unless `--no-usb-guard` is
+  passed explicitly.
+
+### Security fixes
+- Tor mode works end to end again: the joiner installed a client-auth key
+  derived from the SPAKE2 output while the host's restricted-discovery service
+  authorised the code-derived key, and the host published the join bundle only
+  after a rendezvous that needed the joiner (deadlock, 80 ms wait window).
+- The PQ ratchet detects cells silently deleted by an active attacker (reorder
+  grace of 8 cells, sticky `CellLossDetected`, tunnel closed) and retires the
+  previous receive chain after a re-key instead of keeping its keys.
+- Room codes and `PHANTOM1` bundles are read from stdin with echo disabled
+  rather than from `argv` (process table, shell history).
+- Outgoing images are sanitised by the sandboxed CDR and re-encoded as
+  metadata-free PNG before sending, so the sender's EXIF/GPS no longer reaches
+  the peer.
+- Peer text is stripped of carriage returns and more Unicode format controls
+  and printed with a fixed per-line prefix, preventing terminal line spoofing.
+- Over-long chat messages are reported instead of silently dropped.
+- GF(256) multiplication in the Shamir dealer is constant time.
+- Seccomp additionally denies `userfaultfd`, the new mount API, `pidfd_getfd`,
+  `process_madvise`, `kcmp`, module loading, `iopl`/`ioperm`, `chroot`,
+  `reboot`, `swapon` and related calls; local and decoy sessions run with no
+  writable path at all (only Tor keeps `/dev/shm`).
+- Ctrl+C, SIGTERM and SIGHUP trigger the panic wipe, which also clears the
+  terminal scrollback.
+- Dependency advisories: `serde_json` 1.0.157 (RUSTSEC-2026-0649/0650/0659),
+  `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620), yanked `serde` and
+  `pin-project-lite` updated. The 4.1.3 copy under `spake2` is documented as
+  unreachable (its AVX-512 backend is compiled only on nightly rustc).
+
+### Other changes
+- A file whose transfer collides with a peer offer is no longer reported as
+  failed after it was delivered.
+- The room-code checksum no longer overflows on 32-bit targets; the Seccomp
+  denylist builds on non-x86_64 Linux.
+- About 150 GUI crates left the lockfile (`iced`, `winit`, Wayland/X11,
+  font stack, `ttf-parser`); CI no longer installs windowing libraries and
+  rejects GUI toolkits as forbidden dependencies.
+
 ## [3.0.5] — 2026-11-25
 
 Follow-up security audit and hardening release. Both peers must run this version

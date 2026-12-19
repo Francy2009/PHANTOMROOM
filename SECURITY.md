@@ -32,13 +32,15 @@ addresses or personal data in the report.
 
 In scope: memory isolation, zero-disk behaviour, CDR sandbox escapes, cell
 format/ratchet, handshake/SAS, quorum rendezvous, Tor transport, file
-transfer, panic wipe and UI focus-lock.
+transfer, panic wipe, terminal output sanitisation and secret handling on the
+command line.
 
 Out of scope: compromised firmware/kernel/hypervisor, physical DMA/RAM
 freezing, Tor-level attacks, compromised build toolchain or dependencies,
 and user confirmation of a wrong SAS.
 
-See the threat model in [`README.md`](README.md) for the honest scope.
+See the threat model in [`README.md`](README.md) for the honest scope and
+[`SECURITY-AUDIT.md`](SECURITY-AUDIT.md) for the latest audit.
 
 ## Assumptions
 
@@ -56,6 +58,11 @@ Only what the code cannot enforce itself:
    secret tier prints a warning (use `--require-locked-secrets` to refuse).
 5. **Local TCP mode is not anonymous.** It is a demo: it shows the peer address
    and resolves hostnames through the system resolver.
+6. **The terminal is trusted.** The terminal emulator, multiplexer or SSH
+   client displaying the session can keep its own scrollback or logs. The
+   panic wipe and `/clear` ask it to drop the scrollback, nothing more.
+7. **Secrets are typed, not passed as arguments.** `--code`/`--join` exist for
+   scripting but expose the secret to `ps` and shell history.
 
 ## Dependency advisories
 
@@ -70,13 +77,15 @@ not reachable here:
 | RUSTSEC-2026-0459 | `libsqlite3-sys` (via arti) | Needs an attacker-written database + `-wal` pair. Arti's cache lives in a private, freshly created mode-0700 directory under `/dev/shm`. |
 | RUSTSEC-2023-0071 | `rsa` (via arti's ssh-key fork) | Marvin attack requires an RSA decryption oracle. We only generate ed25519 onion keys in an in-RAM keystore and never parse untrusted RSA/SSH keys. |
 | RUSTSEC-2026-0387 | `crypto-bigint` (via arti's ssh-key fork) | Timing variability affects secret ECDSA arithmetic. No secret ECDSA keys are handled; onion identity is ed25519. |
+| RUSTSEC-2026-0620 | `curve25519-dalek` 4.1.3 (via `spake2` 0.4.0) | The faulty AVX-512 backend is compiled only on a nightly rustc; builds use the pinned stable toolchain (portable serial backend). The 5.x copy is on patched 5.1.0. |
 
 `RUSTSEC-2024-0398` (`sharks`) was fixed in-tree: the dependency was removed and
 Shamir sharing now uses uniform coefficients over GF(256).
 
 Unmaintained or yanked transitive crates (currently `bincode`, `chrono`,
-`humantime`, `paste`, `ttf-parser`) are reported as warnings in every run
-instead of being silenced, so they stay visible.
+`humantime`, `paste`, all through arti) are reported as warnings in every run
+instead of being silenced, so they stay visible. Removing the GUI in 3.1.0
+dropped about 150 crates from the lockfile, `ttf-parser` among them.
 
 The CDR host pins `wasmi` and its companion crates to non-yanked 2.0.3.
 `wasmi` 2.0.0 through 2.0.2 are yanked, including the originally proposed

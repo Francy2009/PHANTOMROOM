@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "CPU-only iced GUI (tiny-skia), scrambled keypad, focus-locked preview"
+description = "Terminal-only front-end: session orchestration, blocking SAS, vault and panic wipe"
 
 [lints]
 workspace = true
@@ -17,18 +17,15 @@ phantom-crypto.workspace = true
 phantom-wasm-cdr.workspace = true
 phantom-net.workspace = true
 phantom-tripwire.workspace = true
-iced.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 rand.workspace = true
 postcard.workspace = true
-
-# iced's CPU-only renderer still needs a windowing backend on Linux. These
-# features select winit's X11/Wayland surfaces and the matching softbuffer
-# backends; they never enable wgpu or a webview.
-[target.'cfg(target_os = "linux")'.dependencies]
-iced = { workspace = true, features = ["x11", "wayland"] }
+# Pure-Rust PNG *encoder*, used only on pixels the sandboxed CDR has already
+# decoded: outgoing images are re-encoded so the sender's EXIF/GPS/XMP never
+# leaves the machine.
+png = { version = "0.18", default-features = false }
 
 [[bin]]
 name = "phantomroom"

@@ -1,4 +1,4 @@
-# PHANTOMROOM (APEX v3.0) — hardened, zero-disk, zero-GPU, zero-JIT workspace.
+# PHANTOMROOM (APEX v3.1) — hardened, zero-disk, terminal-only, zero-JIT workspace.
 #
 # Security invariant: `unsafe_code` is forbidden workspace-wide. The single
 # exception is `phantom-mem`, which opts out in its own Cargo.toml because it is
@@ -19,7 +19,7 @@ members = [
 exclude = ["wasm-guests/cdr-guest"]
 
 [workspace.package]
-version = "3.0.5"
+version = "3.1.0"
 edition = "2021"
 rust-version = "1.92"
 license = "AGPL-3.0-or-later"
@@ -40,6 +40,8 @@ tokio = { version = "1.54", features = [
     "time",
     "net",
     "io-util",
+    "io-std",
+    "signal",
 ] }
 futures = "0.3"
 async-trait = "0.1"
@@ -102,13 +104,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# ---- GUI (CPU-only tiny-skia renderer, never wgpu/webview) ----------------------
-iced = { version = "0.14", default-features = false, features = [
-    "tiny-skia",
-    "tokio",
-    "advanced",
-] }
-
 # ---- Serialization -------------------------------------------------------------
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = [
@@ -117,12 +112,12 @@ serde = { version = "1.0", default-features = false, features = [
 ] }
 
 # ---- Internal crates (version is required for `cargo publish`) ------------------
-phantom-mem = { path = "crates/phantom-mem", version = "3.0.5" }
-phantom-crypto = { path = "crates/phantom-crypto", version = "3.0.5" }
-phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.0.5" }
-phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.0.5" }
-phantom-net = { path = "crates/phantom-net", version = "3.0.5" }
-phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.0.5" }
+phantom-mem = { path = "crates/phantom-mem", version = "3.1.0" }
+phantom-crypto = { path = "crates/phantom-crypto", version = "3.1.0" }
+phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.1.0" }
+phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.1.0" }
+phantom-net = { path = "crates/phantom-net", version = "3.1.0" }
+phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.1.0" }
 
 [profile.release]
 opt-level = 3
