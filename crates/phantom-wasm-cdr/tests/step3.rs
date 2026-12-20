@@ -84,6 +84,28 @@ fn png_exif_metadata_is_removed_and_pixels_survive() {
     );
 }
 
+/// Regression: with the tail-call interpreter loop, unoptimised builds pushed
+/// one native frame per executed Wasm instruction and overflowed the 32 MiB
+/// host stack on any realistic image. `auto-dispatch` must select the portable
+/// loop in such builds.
+#[test]
+fn realistic_image_does_not_exhaust_the_host_stack() {
+    let width = 256u32;
+    let height = 256u32;
+    let rgba: Vec<u8> = (0..width * height)
+        .flat_map(|index| {
+            let x = (index % width) as u8;
+            let y = (index / width) as u8;
+            [x, y, x ^ y, 255]
+        })
+        .collect();
+    let png = encode_png(&rgba, width, height);
+
+    let output = CdrEngine::sanitize(&png, CdrKind::Png).expect("sanitize 256x256 png");
+    assert_eq!((output.width, output.height), (width, height));
+    assert_eq!(output.payload.as_slice(), rgba.as_slice());
+}
+
 #[test]
 fn text_ansi_and_bidi_controls_are_removed() {
     let input = "hello \x1b]0;exploit\x07world \x1b[31mred\x1b[0m \u{202E}trojan";

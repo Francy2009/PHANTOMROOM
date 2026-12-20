@@ -80,7 +80,12 @@ zeroize = { version = "1.9", features = ["derive"] }
 
 # ---- Wasm sandbox --------------------------------------------------------------
 # wasmi 2.0.2 was yanked; 2.0.3 is the non-yanked patch with the same API.
+# `auto-dispatch` keeps the tail-call interpreter loop only for optimised builds
+# on targets with reliable sibling calls and falls back to the portable loop
+# otherwise. Without it, unoptimised (debug/test) builds grow the native stack
+# by one frame per executed Wasm instruction and overflow on real images.
 wasmi = { version = "=2.0.3", default-features = false, features = [
+    "auto-dispatch",
     "std",
     "deterministic",
     "validate",
