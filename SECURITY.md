@@ -37,7 +37,13 @@ command line.
 
 Out of scope: compromised firmware/kernel/hypervisor, physical DMA/RAM
 freezing, Tor-level attacks, compromised build toolchain or dependencies,
-and user confirmation of a wrong SAS.
+user confirmation of a wrong SAS, and binaries built with the test-only
+`test-network` feature (it replaces the Tor directory authorities on
+purpose and is never part of a release).
+
+Also useful to report: a property claimed by the [ProVerif model](formal/)
+that the Rust code does not actually have, or a crash found with the
+[fuzz targets](fuzz/).
 
 See the threat model in [`README.md`](README.md) for the honest scope and
 [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md) for the latest audit.
@@ -63,6 +69,12 @@ Only what the code cannot enforce itself:
    panic wipe and `/clear` ask it to drop the scrollback, nothing more.
 7. **Secrets are typed, not passed as arguments.** `--code`/`--join` exist for
    scripting but expose the secret to `ps` and shell history.
+8. **The room code keeps its full length.** The public mailbox slot tag is a
+   hash of the code, so a mailbox operator can test guesses offline; the
+   129.6-bit entropy is what makes that useless (see `formal/`).
+9. **The kernel supports the cage.** Landlock and Seccomp are mandatory;
+   Landlock network rules need Linux 6.7+ and IPC scoping 6.12+. Run
+   `phantomroom doctor` to see what a given machine enforces.
 
 ## Dependency advisories
 

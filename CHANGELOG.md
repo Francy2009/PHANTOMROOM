@@ -2,6 +2,53 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [3.2.0] — 2026-12-20
+
+Hardening and assurance release. Wire-compatible with 3.1.0: the handshake,
+ratchet and rendezvous formats are unchanged.
+
+### Added
+- `phantomroom doctor`: checks in a throw-away child process what this
+  machine can really enforce (Landlock file and network rules, Seccomp
+  allowlist, `memfd_secret`/`mlock`, swap, RAM-backed `/dev/shm`,
+  `ptrace_scope`, USB bus, terminal multiplexers and SSH) and explains each
+  result; exit code 0 only when the machine is ready.
+- Static `x86_64-linux-musl` and `aarch64-linux` release binaries next to
+  the x86_64 glibc one, all Cosign-signed. SQLite (Arti's directory cache)
+  is now compiled in, so no build needs a system `libsqlite3`.
+- Formal model of the handshake in ProVerif (`formal/`, checked in CI):
+  root-key secrecy and injective agreement under forward secrecy (room code
+  leaked afterwards) and with either X25519 or ML-KEM-768 broken; no
+  offline guessing oracle in the handshake.
+- Twelve cargo-fuzz targets (`fuzz/`) for every parser that reads peer or
+  user input, run weekly in CI, and six `proptest` properties for the PQ
+  ratchet.
+- End-to-end Tor test over a private Chutney network (`tests/chutney/`,
+  weekly in CI) behind the test-only `test-network` feature, which is absent
+  from release builds.
+- Italian README (`README.it.md`).
+
+### Security
+- Seccomp is now an allowlist (about 140 syscalls on x86_64; others fail
+  with `ENOSYS`), with `prctl` and `ioctl` restricted by argument
+  (`TIOCSTI`/`TIOCLINUX` refused). The 3.1.0 denylist stays on top so
+  dangerous calls fail with `EPERM` even if the allowlist is widened, and
+  the allowlist refuses `seccomp(2)` so no later filter can be stacked.
+- Landlock network rules (Linux 6.7+): local host may only listen on its
+  port, joiner may only connect to the host's port, decoy may do neither,
+  Tor mode may only connect out. Landlock scoping (Linux 6.12+) blocks
+  abstract Unix sockets and signals to other processes.
+- Room codes and `PHANTOM1` bundles are read from standard input straight
+  into locked (`memfd_secret`/`mlock`) memory with a raw `read(2)` loop,
+  instead of through the 8 KiB Std/Tokio stdin buffer that was never wiped.
+
+### Fixed
+- `/send` of a modest image (64×48 PNG) overflowed the stack in debug
+  builds: wasmi's tail-call dispatch needs optimisations, so the
+  `auto-dispatch` feature is enabled.
+- The musl build failed in `phantom-mem`'s tmpfs check (`statfs.f_type`
+  is unsigned on musl).
+
 ## [3.1.0] — 2026-12-19
 
 Terminal-only release plus a full security, cryptography and protocol audit

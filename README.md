@@ -2,6 +2,8 @@
 
 **A private room for two people that exists only while you are in it.**
 
+🇮🇹 [Leggi in italiano](README.it.md)
+
 PHANTOMROOM is a terminal program that lets two people talk and exchange files
 over an end-to-end encrypted, post-quantum tunnel, on a local network or
 through Tor. When the room closes there is nothing left to find: no history,
@@ -18,10 +20,11 @@ no logs, no files on disk.
 peer │ ciao, mi senti?
 ```
 
-> **Status:** version 3.1.0, terminal-only. Local TCP and Tor sessions work
-> end to end; tests and Clippy are green. This is **security research
-> software**, not a replacement for a hardened operating system. The latest
-> audit is in [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md).
+> **Status:** version 3.2.0, terminal-only. Local TCP and Tor sessions work
+> end to end; tests and Clippy are green; the handshake has a machine-checked
+> [formal model](formal/) and the parsers are continuously fuzzed. This is
+> **security research software**, not a replacement for a hardened operating
+> system. The latest audit is in [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md).
 
 ---
 
@@ -104,7 +107,21 @@ cargo build --release -p phantom-app
 
 Or download a signed binary: see [Prebuilt binary](#prebuilt-binary-and-releases).
 
-### 2. Open a room (local network)
+### 2. Check your machine
+
+```bash
+phantomroom doctor
+```
+
+`doctor` tests, in a throw-away child process, what this computer can really
+enforce: whether the kernel cage blocks file writes, program launches and
+unlisted syscalls, whether keys can be locked in RAM, whether swap or
+`/dev/shm` could leak Tor state, whether the USB dead-man switch can work and
+whether your terminal could keep a copy of the screen. Each line is `ok`,
+`warn` or `FAIL` with a plain explanation; the exit code is 0 only when the
+machine is ready.
+
+### 3. Open a room (local network)
 
 On the first computer:
 
@@ -124,7 +141,7 @@ phantomroom host --listen 0.0.0.0:9000
 [*] listening on 0.0.0.0:9000
 ```
 
-### 3. Join it
+### 4. Join it
 
 On the second computer (replace the address with the host's):
 
@@ -141,7 +158,7 @@ Room code (input hidden):
 The code is typed while the screen hides it, so it never ends up in the shell
 history or in the list of running processes.
 
-### 4. Compare the safety code
+### 5. Compare the safety code
 
 Both screens now show the same line:
 
@@ -160,7 +177,7 @@ Read it to each other. If it matches, both type `/confirm`:
 [*] both sides confirmed the SAS: the room is open
 ```
 
-### 5. Talk and send files
+### 6. Talk and send files
 
 ```text
 ciao, mi senti?
@@ -190,6 +207,7 @@ fake a line that looks like it came from the program.
 | `phantomroom tor-host --mailbox H:P` ×3 | Create a room reachable only through Tor |
 | `phantomroom tor-join` | Join a Tor room; asks for the `PHANTOM1` join bundle |
 | `phantomroom decoy` | Open a fake room with a local fake peer: realistic traffic, nothing leaves the machine |
+| `phantomroom doctor` | Check what this machine can protect (cage, locked memory, swap, USB, terminal) |
 | `phantomroom --help` / `--version` | Help and version |
 
 | Option | Meaning |
@@ -440,9 +458,16 @@ attacker ever found a bug in PHANTOMROOM, they would end up in a room with no
 doors.
 
 **Under the hood.** Landlock removes every writable path (only Tor mode keeps
-`/dev/shm`); Seccomp denies `execve`, process creation, `ptrace`, mounts,
-module loading, `userfaultfd`, `io_uring` and dozens of other syscalls. Core
-dumps and debugger attachment are disabled. Keys live in `memfd_secret` or
+`/dev/shm`). On Linux 6.7+ it also limits TCP: a local host may only listen on
+its own port, a joiner may only connect to the host's port, the decoy room may
+do neither, and Tor mode may only connect out. On Linux 6.12+ it also cuts
+off abstract Unix sockets and signals to other processes. Seccomp then works
+as an **allowlist**: only the roughly 140 syscalls the program actually needs
+are permitted (anything else fails with `ENOSYS`), `prctl` and `ioctl` are
+restricted to harmless operations (no `TIOCSTI` keystroke injection), and a
+denylist on top makes `execve`, process creation, `ptrace`, mounts, module
+loading, `userfaultfd` and `io_uring` fail with `EPERM` even if the allowlist
+were ever widened. Core dumps and debugger attachment are disabled. Keys live in `memfd_secret` or
 `mlock`ed memory with guard pages, so they are never swapped to disk, and are
 zeroized after use. Only one crate (`phantom-mem`) contains `unsafe` code;
 every other crate forbids it.
@@ -525,7 +550,13 @@ to the outside world ever runs with full privileges.
 - Every byte the peer controls (chat, file names, text files) is stripped of
   ANSI/OSC/CSI escapes, control characters, carriage returns and bidi/zero-width
   characters before it reaches your terminal, and carries the `peer │` prefix.
-- Every secret is zeroized after use.
+- Every secret is zeroized after use. Room codes and bundles are read from
+  standard input straight into locked memory, never into a normal buffer.
+- The handshake is checked by a [ProVerif model](formal/) in CI; twelve
+  [fuzz targets](fuzz/) attack every parser weekly; property tests hammer
+  the ratchet with random reordering, loss, bit flips and replays.
+- A [real Tor session](tests/chutney/) runs weekly over a private Tor test
+  network built with Chutney.
 - `cargo audit` runs on both lockfiles in CI; the few advisories that cannot
   be fixed upstream are listed with a written justification in
   [`SECURITY.md`](SECURITY.md).
@@ -560,7 +591,8 @@ Honesty matters more than marketing. Here is the real scope.
 - **Your terminal and its tools:** your terminal emulator, `tmux`/`screen`,
   an SSH client or a session recorder may keep their own copy of the screen.
   `/clear` asks the terminal to forget, but cannot erase what another program
-  already copied. Standard input buffers (8 KiB) are not zeroized.
+  already copied. Secrets are read from standard input into locked memory,
+  but the kernel's own terminal line buffer is outside the program's reach.
 - **The operating system's memory handling:** hibernation, swap, crash dumps
   outside the process, physical RAM freezing or DMA attacks.
 - **A peer you should not trust**, or a safety code confirmed without
@@ -592,6 +624,11 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
+# Fuzzing (nightly + cargo-fuzz), formal model (ProVerif 2.05), live Tor test
+cargo +nightly fuzz run ratchet_cell --fuzz-dir fuzz
+formal/check.sh
+CHUTNEY_PATH=/path/to/chutney tests/chutney/run.sh
+
 # Terminal program and mailbox relay
 cargo build --release -p phantom-app -p phantom-mailboxd
 # target/release/phantomroom
@@ -606,28 +643,42 @@ imports**: no WASI, files, network, clock or environment.
 
 | Crate | Tests | Covers |
 | --- | --- | --- |
-| `phantom-mem` | 14 unit + subprocess | secret memory tiers, vault rotation and quota, Landlock/Seccomp, hidden terminal input |
-| `phantom-crypto` | 22 unit + 3 integration | SPAKE2, Shamir, ML-KEM handshake, safety code, ratchet reordering, deleted-cell detection, old-chain retirement |
+| `phantom-mem` | 21 unit + subprocess | secret memory tiers, vault rotation and quota, Landlock fs/net, Seccomp allowlist, cage probe, locked stdin reader |
+| `phantom-crypto` | 22 unit + 3 integration + 6 property | SPAKE2, Shamir, ML-KEM handshake, safety code, ratchet reordering, deleted-cell detection, old-chain retirement; random conversations, losses, bit flips, replays |
 | `phantom-wasm-cdr` | 4 unit + 8 integration | memory wiping, host limits, EXIF removal, ANSI/bidi text, decompression bomb < 200 ms |
 | `phantom-mailboxd` | 8 unit + 2 integration | proof-of-work binding, TTL, request budget, wire protocol v2 |
 | `phantom-net` | 14 unit + 7 integration | quorum chaos, constant 4096-byte cells, file transfer, decoy session, TCP (live Tor test is manual) |
 | `phantom-tripwire` | 17 unit | fail-closed USB baseline, panic event, clipboard scrubbing |
-| `phantom-app` | 16 unit + 5 integration | strict CLI parsing, escape stripping, safety-code rendering, PNG metadata stripping, real TCP session |
+| `phantom-app` | 20 unit + 5 integration | strict CLI parsing, `doctor`, escape stripping, safety-code rendering, PNG metadata stripping, real TCP session |
 
-Live Tor is not exercised by CI. On a Linux host with network access:
+On top of the unit tests:
+
+| Tool | Where | What |
+| --- | --- | --- |
+| cargo-fuzz (libFuzzer) | [`fuzz/`](fuzz/) | 12 targets: ratchet and tunnel cells, mailbox protocol, room codes, join bundles, Shamir, chat sanitiser, CDR, CLI, terminal input |
+| ProVerif | [`formal/`](formal/) | secrecy, authentication, forward secrecy, hybrid PQ security and offline-guessing resistance of the handshake |
+| Chutney | [`tests/chutney/`](tests/chutney/) | a full `tor-host`/`tor-join` session over a private Tor network |
+
+Against the real Tor network, on a Linux host with network access:
 `cargo test -p phantom-net --test step9 -- --ignored`.
 
 ---
 
 ## Prebuilt binary and releases
 
-Every `v*` tag publishes a Cosign-signed x86_64 Linux binary on the
+Every `v*` tag publishes Cosign-signed Linux binaries on the
 [releases page](https://github.com/Francy2009/PHANTOMROOM/releases). Releases
 up to 3.0.5 contain the old GUI; 3.1.0 and later are terminal-only.
 
+| Asset (from 3.2.0) | For |
+| --- | --- |
+| `PhantomRoom-VERSION-x86_64-linux` | x86_64, glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora…) |
+| `PhantomRoom-VERSION-x86_64-linux-musl` | x86_64, fully static: runs on any distribution, including Alpine and Tails |
+| `PhantomRoom-VERSION-aarch64-linux` | 64-bit ARM: Raspberry Pi OS 64-bit, ARM servers and laptops |
+
 ```bash
-version=3.1.0   # pick a published tag
-asset=PhantomRoom-$version-x86_64-linux
+version=3.2.0   # pick a published tag
+asset=PhantomRoom-$version-x86_64-linux-musl   # or -x86_64-linux, -aarch64-linux
 curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v$version/$asset"
 curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v$version/$asset.sha256"
 sha256sum -c "$asset.sha256"
@@ -636,9 +687,9 @@ chmod +x "$asset"
 ./"$asset" --help
 ```
 
-The binary needs only glibc (no X11, Wayland or font libraries), a Linux
-kernel with Landlock and Seccomp (the cage is mandatory) and `/dev/shm` for
-Tor mode. Verify the signature with:
+The binaries need no X11, Wayland, font or SQLite libraries (the musl one
+needs nothing at all), a Linux kernel with Landlock and Seccomp (the cage is
+mandatory) and `/dev/shm` for Tor mode. Run `phantomroom doctor` first. Verify the signature with:
 
 ```bash
 cosign verify-blob --bundle "$asset.sigstore.json" \
@@ -648,7 +699,8 @@ cosign verify-blob --bundle "$asset.sigstore.json" \
 
 `.github/workflows/reproducible-release.yml` audits both dependency lockfiles
 and runs formatting, Clippy, the full test suite, forbidden-dependency and
-`unsafe` audits, a release build and keyless Sigstore signing. The privileged
+`unsafe` audits, three release builds (checking that the musl one is really
+static) and keyless Sigstore signing. The privileged
 release job only downloads and verifies the artifact built by the read-only
 job, then signs and publishes it without running any build script.
 
@@ -679,7 +731,9 @@ any kind. You are responsible for how you use it.
 
 - [`CHANGELOG.md`](CHANGELOG.md) — release history and known limitations.
 - [`SECURITY.md`](SECURITY.md) — private vulnerability reporting and scope.
-- [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md) — findings and fixes of the 3.1.0 audit.
+- [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md) — findings and fixes of the 3.1.0 audit,
+  with the 3.2.0 follow-up.
+- [`formal/`](formal/) — the ProVerif model of the handshake and what it proves.
 
 ## License
 

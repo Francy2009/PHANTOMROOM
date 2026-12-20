@@ -241,6 +241,18 @@ transitive dependencies of arti and stay visible in every CI run.
   file, guest memory wiped on every exit path.
 - Release: read-only validation job, privileged job only verifies and signs.
 
+## 3.2.0 follow-up (2026-12-20)
+
+| Item | Status |
+| --- | --- |
+| Residual risk 4 — stdin buffer not zeroized | **Fixed.** Secrets are read with raw `read(2)` into a 16 KiB locked `SecretVec` (`SecretLineReader`); only an exact-size zeroizing string leaves it. The kernel's tty line buffer remains out of reach. |
+| Residual risk 8 — Seccomp denylist, no Landlock network rules | **Fixed.** Seccomp allowlist with argument filters for `prctl`/`ioctl`, denylist kept underneath; Landlock TCP bind/connect rules per mode (ABI ≥ 4) and IPC scoping (ABI ≥ 6). Verified with `strace` across every mode (glibc and musl builds): the only refused call is glibc's `clone3`, deliberately answered with `ENOSYS` so libc falls back to `clone`. |
+| wasmi stack overflow in debug builds | **Fixed** (`auto-dispatch`), regression test with a 256×256 PNG. |
+| Formal verification | ProVerif model in `formal/`: secrecy, injective agreement, forward secrecy, hybrid PQ security and resistance to offline guessing all hold in the symbolic model. |
+| New finding: slot tag is an offline guessing oracle (Info) | The public mailbox slot tag is `BLAKE3-KDF(code)`, so a mailbox operator can test guesses offline (`formal/guessing_slot_tag.pv`). Not exploitable with 129.6-bit codes; documented as residual risk 10 so the code is never shortened on the assumption that SPAKE2 protects it. |
+| Fuzzing and property tests | 12 libFuzzer targets ran 60 s each with AddressSanitizer (≈ 90 M executions) and the CDR target 120 s without sanitizer: no crash, no assertion failure. Six ratchet properties pass. |
+| Live Tor | Chutney end-to-end test added to CI; it could not be run inside the audit container (no access to the Chutney repository), so its first real run is the CI one. |
+
 ## Residual risks (documented, not fixed)
 
 1. **Mailbox availability.** The global request budget (4096/min) and the
@@ -253,18 +265,22 @@ transitive dependencies of arti and stay visible in every CI run.
 3. **Trial-decryption cost.** An injected invalid cell costs up to ~130 AEAD
    trial decryptions; sustained floods are cut after 64 consecutive invalid
    cells.
-4. **Terminal and stdin buffers.** Std/Tokio keep an 8 KiB stdin buffer that
-   is not zeroized, and the terminal emulator, multiplexer or SSH client may
-   keep scrollback or logs. `/clear` and the panic wipe only ask the terminal
-   to drop its scrollback.
+4. **Terminal buffers.** *(stdin buffer fixed in 3.2.0)* The terminal
+   emulator, multiplexer or SSH client may keep scrollback or logs, and the
+   kernel tty line buffer is outside the process. `/clear` and the panic wipe
+   only ask the terminal to drop its scrollback.
 5. **Copies of the room code.** `RoomCode` is `Copy` and its string form is
    allocated on demand; copies are not all zeroized.
 6. **Receive buffer.** The file being received is held in a zeroizing `Vec`
    (not an `mlock`ed `SecretVec`) until the CDR finishes.
 7. **Remote abort.** A peer can always force the local panic wipe; this is the
    intended dead-man behaviour.
-8. **Seccomp is a denylist** and Landlock network rules are not used.
+8. ~~**Seccomp is a denylist** and Landlock network rules are not used.~~
+   Fixed in 3.2.0. Landlock network rules need Linux 6.7+; on older kernels
+   the file-system cage still applies and `phantomroom doctor` says so.
 9. **Local TCP mode is not anonymous** (peer IP, system resolver).
+10. **Slot tag allows offline guessing.** See the 3.2.0 follow-up: the code's
+    strength rests on its 129.6-bit entropy, not on SPAKE2.
 
 ## Verification
 
