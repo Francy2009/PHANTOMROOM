@@ -349,6 +349,8 @@ impl ArtiTorProvider {
             .kind(tor_config::ExplicitOrAuto::Explicit(
                 tor_keymgr::config::ArtiKeystoreKind::Ephemeral,
             ));
+        #[cfg(feature = "test-network")]
+        test_network::apply(&mut builder)?;
         let config = builder
             .build()
             .map_err(|_| NetError::TransportInit("arti configuration"))?;
@@ -567,6 +569,141 @@ impl TransportProvider for ArtiTorProvider {
             STATUS_OK => Ok(Some(response.payload)),
             STATUS_NOT_FOUND => Ok(None),
             _ => Err(NetError::MalformedFrame),
+        }
+    }
+}
+
+/// Private Tor test networks (Chutney), compiled only with the
+/// `test-network` feature.
+#[cfg(feature = "test-network")]
+mod test_network {
+    use arti_client::config::TorClientConfigBuilder;
+
+    use crate::NetError;
+
+    /// Environment variable naming the `arti.toml` Chutney writes into its
+    /// `net/nodes` directory.
+    pub const ENV: &str = "PHANTOMROOM_TEST_TOR_NETWORK";
+
+    /// Copies the test network's authorities, fallbacks, path rules and
+    /// address filter into `builder`. Storage and keystore settings from the
+    /// file are ignored: state stays in `/dev/shm` and keys stay in memory.
+    pub fn apply(builder: &mut TorClientConfigBuilder) -> Result<(), NetError> {
+        let Some(path) = std::env::var_os(ENV) else {
+            return Ok(());
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| NetError::TransportInit("test network config unreadable"))?;
+        apply_toml(builder, &text)?;
+        eprintln!(
+            "WARNING: test build — Tor directory replaced by {} (NOT anonymous)",
+            std::path::Path::new(&path).display()
+        );
+        Ok(())
+    }
+
+    fn apply_toml(builder: &mut TorClientConfigBuilder, text: &str) -> Result<(), NetError> {
+        let invalid = |_| NetError::TransportInit("test network config invalid");
+        let mut table: toml::Table = toml::from_str(text).map_err(invalid)?;
+        normalise_authorities(&mut table);
+        let mut parsed: TorClientConfigBuilder =
+            toml::Value::Table(table).try_into().map_err(invalid)?;
+        *builder.tor_network() = parsed.tor_network().clone();
+        *builder.path_rules() = parsed.path_rules().clone();
+        *builder.address_filter() = parsed.address_filter().clone();
+        Ok(())
+    }
+
+    /// Chutney releases older than Arti's proposal-330 authority format
+    /// write `authorities = [{name = "..", v3ident = ".."}, ..]`; current
+    /// Arti reads `[tor_network.authorities] v3idents = [..]`. Accept both.
+    fn normalise_authorities(table: &mut toml::Table) {
+        let Some(toml::Value::Table(network)) = table.get_mut("tor_network") else {
+            return;
+        };
+        let Some(toml::Value::Array(entries)) = network.get("authorities") else {
+            return;
+        };
+        let v3idents: Vec<toml::Value> = entries
+            .iter()
+            .filter_map(|entry| entry.get("v3ident").cloned())
+            .collect();
+        let mut contacts = toml::Table::new();
+        contacts.insert("v3idents".to_owned(), toml::Value::Array(v3idents));
+        network.insert("authorities".to_owned(), toml::Value::Table(contacts));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The exact shape `chutney configure` writes to `net/nodes/arti.toml`.
+        const CHUTNEY_ARTI_TOML: &str = r#"[storage]
+cache_dir = "/somewhere/else/arti/cache"
+state_dir = "/somewhere/else/arti/state"
+
+[path_rules]
+ipv4_subnet_family_prefix = 33
+ipv6_subnet_family_prefix = 129
+
+[address_filter]
+allow_local_addrs = true
+
+[tor_network]
+fallback_caches = [
+    {rsa_identity = "6E1B5E6C3A3F0C2E7D46E2E5DB1C3C9C2A1F0B11", ed_identity = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", orports = ["127.0.0.1:5000"]},
+    {rsa_identity = "7F2C6F7D4B401D3F8E57F3F6EC2D4DAD3B201C22", ed_identity = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8", orports = ["127.0.0.1:5001"]},
+]
+authorities = [
+    {name = "test000a", v3ident = "1A2B3C4D5E6F708192A3B4C5D6E7F80912A3B4C5"},
+    {name = "test001a", v3ident = "2B3C4D5E6F708192A3B4C5D6E7F80912A3B4C5D6"},
+]"#;
+
+        fn base_builder() -> TorClientConfigBuilder {
+            TorClientConfigBuilder::from_directories("/dev/shm/x/state", "/dev/shm/x/cache")
+        }
+
+        #[test]
+        fn chutney_config_replaces_network_but_not_storage() {
+            let mut builder = base_builder();
+            apply_toml(&mut builder, CHUTNEY_ARTI_TOML).expect("chutney arti.toml parses");
+            let config = builder.build().expect("config builds");
+            let default = base_builder().build().expect("default builds");
+            assert_ne!(config, default, "network settings must change");
+
+            // Storage stays where PhantomRoom put it.
+            let mut storage_only = base_builder();
+            *storage_only.tor_network() = builder.tor_network().clone();
+            *storage_only.path_rules() = builder.path_rules().clone();
+            *storage_only.address_filter() = builder.address_filter().clone();
+            assert_eq!(storage_only.build().expect("builds"), config);
+        }
+
+        #[test]
+        fn current_authority_format_is_accepted() {
+            let text = CHUTNEY_ARTI_TOML.replace(
+                r#"authorities = [
+    {name = "test000a", v3ident = "1A2B3C4D5E6F708192A3B4C5D6E7F80912A3B4C5"},
+    {name = "test001a", v3ident = "2B3C4D5E6F708192A3B4C5D6E7F80912A3B4C5D6"},
+]"#,
+                r#"[tor_network.authorities]
+v3idents = ["1A2B3C4D5E6F708192A3B4C5D6E7F80912A3B4C5", "2B3C4D5E6F708192A3B4C5D6E7F80912A3B4C5D6"]"#,
+            );
+            assert_ne!(text, CHUTNEY_ARTI_TOML);
+            let mut legacy = base_builder();
+            apply_toml(&mut legacy, CHUTNEY_ARTI_TOML).expect("legacy format");
+            let mut current = base_builder();
+            apply_toml(&mut current, &text).expect("current format");
+            assert_eq!(
+                legacy.build().expect("builds"),
+                current.build().expect("builds")
+            );
+        }
+
+        #[test]
+        fn garbage_is_rejected() {
+            let mut builder = base_builder();
+            assert!(apply_toml(&mut builder, "[tor_network]\nfallback_caches = 7").is_err());
         }
     }
 }

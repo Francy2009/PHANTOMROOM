@@ -1,0 +1,38 @@
+# Chutney network for the PhantomRoom end-to-end Tor test.
+#
+# Three directory authorities, five exit-capable relays, and three onion
+# services that front the three blind mailboxes (phantom-mailboxd on
+# 127.0.0.1:7101-7103).  PhantomRoom itself runs Arti as a client and as an
+# onion service on top of this network.
+#
+# Needs PHANTOMROOM_CHUTNEY_TEMPLATES (this folder) in the environment so
+# the mailbox template can be found next to Chutney's own templates.
+import os
+from pathlib import Path
+
+templates = [
+    Path(os.environ["CHUTNEY_PATH"], "torrc_templates"),
+    Path(os.environ["PHANTOMROOM_CHUTNEY_TEMPLATES"]),
+]
+
+Authority = Node(tag="a", authority=1, relay=1, torrc="authority.tmpl")
+Relay = Node(tag="r", relay=1, exit=1, torrc="relay.tmpl")
+
+
+def mailbox(port):
+    return Node(
+        tag="m",
+        hs=1,
+        torrc="phantom-mailbox.tmpl",
+        torrc_template_path=templates,
+        mailbox_port=port,
+    )
+
+
+NODES = (
+    Authority.getN(3)
+    + Relay.getN(5)
+    + [mailbox(7101), mailbox(7102), mailbox(7103)]
+)
+
+ConfigureNodes(NODES)

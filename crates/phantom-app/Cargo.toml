@@ -30,3 +30,7 @@ png = { version = "0.18", default-features = false }
 [[bin]]
 name = "phantomroom"
 path = "src/main.rs"
+
+[features]
+# Test-only: join a private Chutney Tor network (see tests/chutney/).
+test-network = ["phantom-net/test-network"]

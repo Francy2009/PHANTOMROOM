@@ -38,6 +38,13 @@ rand.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+toml = { version = "1", optional = true, default-features = false, features = ["parse", "serde"] }
+
+[features]
+# Lets Arti join a private Tor test network (Chutney) named by the
+# PHANTOMROOM_TEST_TOR_NETWORK environment variable. Never enable this in a
+# build you give to people: it replaces the real directory authorities.
+test-network = ["dep:toml"]
 
 [dev-dependencies]
 png = "0.18"

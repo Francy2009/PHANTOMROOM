@@ -1,0 +1,59 @@
+name: tor-test-network
+
+# Runs a real tor-host / tor-join session over a private Tor network built
+# with Chutney (tests/chutney/).  Slow (several minutes), so it runs on a
+# schedule, on demand, and when the Tor code changes.
+on:
+  schedule:
+    - cron: "41 4 * * 3"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/phantom-net/**"
+      - "crates/phantom-app/src/session.rs"
+      - "tests/chutney/**"
+      - ".github/workflows/chutney.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  chutney:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Install tor
+        run: sudo apt-get update && sudo apt-get install -y tor
+
+      - name: Fetch Chutney
+        run: |
+          git clone --depth 1 https://gitlab.torproject.org/tpo/core/chutney.git "$RUNNER_TEMP/chutney"
+          git -C "$RUNNER_TEMP/chutney" log -1 --format='chutney %H %ci'
+
+      - name: Tor session over the test network
+        env:
+          CHUTNEY_PATH: ${{ runner.temp }}/chutney
+        run: tests/chutney/run.sh
+
+      # actions/upload-artifact@v4
+      - name: Keep the Tor logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: chutney-logs
+          path: ${{ runner.temp }}/chutney/net/nodes/*/*.log
+          if-no-files-found: ignore
