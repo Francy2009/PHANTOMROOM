@@ -181,8 +181,14 @@ fn is_tmpfs(path: &Path) -> bool {
         return false;
     }
     // SAFETY: `statfs` succeeded, so the buffer is fully initialised.
-    let fstype = unsafe { buffer.assume_init() }.f_type;
-    fstype == libc::TMPFS_MAGIC
+    // `f_type` is signed on glibc and unsigned on musl (and the libc crate's
+    // TMPFS_MAGIC follows neither consistently); compare as i64, the magic
+    // number fits in 32 bits.
+    #[allow(clippy::unnecessary_cast, clippy::cast_possible_wrap)]
+    let fstype = unsafe { buffer.assume_init() }.f_type as i64;
+    #[allow(clippy::unnecessary_cast)]
+    let tmpfs = libc::TMPFS_MAGIC as i64;
+    fstype == tmpfs
 }
 
 #[cfg(test)]

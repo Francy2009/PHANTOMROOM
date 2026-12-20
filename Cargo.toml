@@ -59,6 +59,9 @@ arti-client = { version = "0.48", default-features = false, features = [
     "restricted-discovery",
     "tokio",
     "rustls",
+    # Compile SQLite (Arti's directory cache) into the binary: no runtime
+    # libsqlite3 dependency, and the musl build is fully static.
+    "static-sqlite",
 ] }
 tor-rtcompat = { version = "0.48", features = ["tokio", "rustls"] }
 tor-hsservice = "0.48"

@@ -32,7 +32,7 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.99.1"
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu
           components: clippy,rustfmt
 
       - name: Install cargo-audit
@@ -114,23 +114,44 @@ jobs:
             exit 1
           fi
 
-      - name: Build release binary
+      - name: Build release binaries
         if: startsWith(github.ref, 'refs/tags/')
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+          # x86_64 glibc (22.04 runner: needs glibc >= 2.35 at most)
           cargo build --locked --release -p phantom-app
-          sha256sum target/release/phantomroom > target/release/phantomroom.sha256
+          # x86_64 fully static (musl): runs on any x86_64 Linux
+          cargo build --locked --release -p phantom-app --target x86_64-unknown-linux-musl
+          # aarch64 glibc (Raspberry Pi OS 64-bit, ARM servers and laptops)
+          cargo build --locked --release -p phantom-app --target aarch64-unknown-linux-gnu
+
+          mkdir -p dist
+          cp target/release/phantomroom dist/phantomroom-x86_64-linux
+          cp target/x86_64-unknown-linux-musl/release/phantomroom dist/phantomroom-x86_64-linux-musl
+          cp target/aarch64-unknown-linux-gnu/release/phantomroom dist/phantomroom-aarch64-linux
+
+          # The musl build must not depend on any shared library.
+          if readelf -d dist/phantomroom-x86_64-linux-musl | grep -q NEEDED; then
+            echo "musl binary is not static"; exit 1
+          fi
+          file dist/*
+          dist/phantomroom-x86_64-linux-musl --version
+          (cd dist && sha256sum phantomroom-* > SHA256SUMS)
 
       # actions/upload-artifact@v4
-      - name: Upload unsigned release binary
+      - name: Upload unsigned release binaries
         if: startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-binary-${{ github.sha }}
           if-no-files-found: error
           retention-days: 7
-          path: |
-            target/release/phantomroom
-            target/release/phantomroom.sha256
+          path: dist/
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -148,40 +169,39 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: release-binary-${{ github.sha }}
-          path: target/release
+          path: dist
 
-      - name: Verify release checksum
-        run: sha256sum --check target/release/phantomroom.sha256
+      - name: Verify release checksums
+        run: cd dist && sha256sum --check SHA256SUMS
 
       # sigstore/cosign-installer v3
       - name: Install Cosign
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac
 
-      - name: Sign release binary
-        run: |
-          cosign sign-blob --yes \
-            --bundle target/release/phantomroom.sigstore.json \
-            target/release/phantomroom
-
       # Release assets do not consume the Actions artifact quota, so the
       # release is the primary delivery channel: pushing a `v*` tag publishes
-      # a downloadable, Cosign-signed binary.
-      - name: Publish GitHub release
+      # downloadable, Cosign-signed binaries.
+      - name: Sign and publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          asset="PhantomRoom-${GITHUB_REF_NAME#v}-x86_64-linux"
-          cp target/release/phantomroom "$asset"
-          cp target/release/phantomroom.sigstore.json "$asset.sigstore.json"
-          # Keep the checksum file consistent with the renamed asset.
-          sha256sum "$asset" > "$asset.sha256"
+          version="${GITHUB_REF_NAME#v}"
+          assets=()
+          for flavour in x86_64-linux x86_64-linux-musl aarch64-linux; do
+            asset="PhantomRoom-${version}-${flavour}"
+            cp "dist/phantomroom-${flavour}" "$asset"
+            chmod +x "$asset"
+            cosign sign-blob --yes --bundle "$asset.sigstore.json" "$asset"
+            # One checksum file per asset, consistent with the renamed file.
+            sha256sum "$asset" > "$asset.sha256"
+            assets+=("$asset" "$asset.sha256" "$asset.sigstore.json")
+          done
 
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" \
                  --title "PHANTOMROOM ${GITHUB_REF_NAME}" \
                  --generate-notes
-          gh release upload "$GITHUB_REF_NAME" \
-            "$asset" "$asset.sha256" "$asset.sigstore.json" --clobber
+          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           # Re-created tags leave the release as a draft; publishing is
           # idempotent, so always assert the release is public.
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
