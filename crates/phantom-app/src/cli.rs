@@ -25,6 +25,8 @@ pub enum Command {
     Help,
     /// Print the version and exit.
     Version,
+    /// Report which protections this machine can enforce.
+    Doctor,
     /// Run an interactive session.
     Run(RunOptions),
 }
@@ -119,7 +121,14 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut args = args.into_iter().map(Into::into);
+    let mut args = args.into_iter().map(Into::into).peekable();
+    if args.peek().map(String::as_str) == Some("doctor") {
+        args.next();
+        return match args.next() {
+            None => Ok(Command::Doctor),
+            Some(_) => Err(CliError::Usage("doctor takes no options")),
+        };
+    }
     let mut kind: Option<ModeKind> = None;
     let mut listen: Option<String> = None;
     let mut connect: Option<String> = None;
@@ -297,6 +306,7 @@ pub fn usage() -> String {
          \x20 phantomroom tor-host --mailbox H:P --mailbox H:P --mailbox H:P\n\
          \x20 phantomroom tor-join                     Tor joiner; PHANTOM1 bundle read from stdin\n\
          \x20 phantomroom decoy                        decoy room, local peer, nothing leaves the host\n\
+         \x20 phantomroom doctor                       check what this machine can protect\n\
          \n\
          Options:\n\
          \x20 --gear stealth|balanced|burst  constant-rate tunnel speed (default balanced)\n\
@@ -329,6 +339,13 @@ mod tests {
         assert_eq!(parse(Vec::<String>::new()), Ok(Command::Help));
         assert_eq!(parse(["--help"]), Ok(Command::Help));
         assert_eq!(parse(["-V"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn doctor_takes_no_options() {
+        assert_eq!(parse(["doctor"]), Ok(Command::Doctor));
+        assert!(parse(["doctor", "--gear", "burst"]).is_err());
+        assert!(parse(["host", "doctor"]).is_err());
     }
 
     #[test]

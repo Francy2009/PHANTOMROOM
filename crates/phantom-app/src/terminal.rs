@@ -27,13 +27,14 @@ use std::time::Duration;
 use phantom_crypto::handshake::{SasCode, SAS_EMOJI};
 use phantom_crypto::pq_ratchet::CELL_DATA_LEN;
 use phantom_crypto::RoomCode;
-use phantom_mem::{RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL};
+use phantom_mem::{
+    RamVault, SecretLineReader, SecretVec, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
+};
 use phantom_net::{MetronomeGear, MAX_FILE_BYTES};
 use phantom_tripwire::{
     NusbDeviceSource, PanicTrigger, UsbDeviceSource, UsbGuard, USB_POLL_INTERVAL,
 };
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -239,26 +240,39 @@ fn warn(message: impl AsRef<str>) {
 
 /// Reads one secret line from stdin with echo disabled.
 ///
-/// Must be called before the async runtime takes over stdin.
-pub fn prompt_secret(prompt: &str) -> std::io::Result<Zeroizing<String>> {
+/// The bytes go straight from `read(2)` into the reader's locked buffer; the
+/// same reader then serves the chat, so nothing typed ahead is lost.
+pub fn prompt_secret(
+    input: &mut SecretLineReader,
+    prompt: &str,
+) -> std::io::Result<Zeroizing<String>> {
     eprint!("{prompt}");
     std::io::stderr().flush()?;
     let guard = phantom_mem::EchoGuard::disable_stdin_echo();
-    let mut line = Zeroizing::new(String::new());
-    let read = std::io::stdin().read_line(&mut line);
+    let read = input.read_line();
     if guard.is_active() {
         eprintln!();
     }
     drop(guard);
-    read?;
-    let trimmed = Zeroizing::new(line.trim().to_owned());
-    Ok(trimmed)
+    let line = read?.unwrap_or_default();
+    let trimmed = line.trim();
+    if trimmed.len() == line.len() {
+        return Ok(line);
+    }
+    let mut exact = Zeroizing::new(String::with_capacity(trimmed.len()));
+    exact.push_str(trimmed);
+    Ok(exact)
 }
 
 /// Runs an interactive session until it ends.
 ///
-/// `secret` is the room code (`join`) or the `PHANTOM1` bundle (`tor-join`).
-pub async fn run(options: RunOptions, secret: Option<Zeroizing<String>>) -> Outcome {
+/// `secret` is the room code (`join`) or the `PHANTOM1` bundle (`tor-join`);
+/// `input` is the locked-memory stdin reader that serves the chat.
+pub async fn run(
+    options: RunOptions,
+    secret: Option<Zeroizing<String>>,
+    input: SecretLineReader,
+) -> Outcome {
     let vault = match RamVault::new(DEFAULT_VAULT_QUOTA_BYTES) {
         Ok(vault) => vault,
         Err(error) => {
@@ -308,7 +322,7 @@ pub async fn run(options: RunOptions, secret: Option<Zeroizing<String>>) -> Outc
         tripwire,
     };
     say("type /help for commands; Ctrl+C is the panic wipe");
-    terminal.event_loop(event_rx).await
+    terminal.event_loop(event_rx, input).await
 }
 
 fn arm_tripwire() -> Result<Arc<PanicTrigger>, String> {
@@ -392,8 +406,12 @@ fn print_secret_block(title: &str, secret: &str) {
 }
 
 impl Terminal {
-    async fn event_loop(&mut self, mut events: mpsc::Receiver<SessionEvent>) -> Outcome {
-        let mut lines = spawn_stdin_reader();
+    async fn event_loop(
+        &mut self,
+        mut events: mpsc::Receiver<SessionEvent>,
+        input: SecretLineReader,
+    ) -> Outcome {
+        let mut lines = spawn_stdin_reader(input);
         let mut rotation = tokio::time::interval(MASTER_KEY_ROTATION_INTERVAL);
         rotation.tick().await;
         let trigger = self.tripwire.clone();
@@ -794,23 +812,32 @@ fn clear_terminal() {
     let _ = std::io::stdout().flush();
 }
 
-/// Reads stdin lines on a background task into zeroizing buffers.
-fn spawn_stdin_reader() -> mpsc::Receiver<Zeroizing<String>> {
+/// Reads stdin lines on a dedicated thread.
+///
+/// The reader's buffer is locked memory and every line is an exactly sized
+/// zeroize-on-drop string. A plain thread (not the Tokio blocking pool) owns
+/// the blocking `read(2)`, so runtime shutdown never waits for the next line.
+fn spawn_stdin_reader(mut input: SecretLineReader) -> mpsc::Receiver<Zeroizing<String>> {
     let (tx, rx) = mpsc::channel(16);
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(tokio::io::stdin());
-        loop {
-            let mut line = Zeroizing::new(String::new());
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if tx.send(line).await.is_err() {
+    let spawned = std::thread::Builder::new()
+        .name("stdin".to_owned())
+        .spawn(move || loop {
+            match input.read_line() {
+                Ok(Some(line)) => {
+                    if tx.blocking_send(line).is_err() {
                         break;
                     }
                 }
+                Ok(None) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    warn(format!("input ignored: {error}"));
+                }
+                Err(_) => break,
             }
-        }
-    });
+        });
+    if let Err(error) = spawned {
+        warn(format!("cannot read the keyboard: {error}"));
+    }
     rx
 }
 
