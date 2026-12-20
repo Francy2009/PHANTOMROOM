@@ -1,0 +1,78 @@
+name: fuzz
+
+# libFuzzer over every parser that reads attacker-controlled bytes (see
+# fuzz/Cargo.toml). Weekly and on demand: fuzzing is open-ended, so it does
+# not gate pull requests; crashes are uploaded as artifacts.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - ratchet_cell
+          - net_cell
+          - ratchet_decrypt
+          - mailbox_request
+          - mailbox_response
+          - room_code
+          - join_bundle
+          - shamir_recover
+          - chat_sanitize
+          - cli
+          - terminal_input
+          - cdr
+    env:
+      CARGO_TERM_COLOR: always
+      SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '300' }}
+    steps:
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: nightly-2026-12-19
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          mkdir -p corpus/${{ matrix.target }}
+          if [ -d seeds/${{ matrix.target }} ]; then
+            cp seeds/${{ matrix.target }}/* corpus/${{ matrix.target }}/
+          fi
+          # The CDR target spends most of its time in the Wasm interpreter;
+          # without AddressSanitizer it explores ~100x more inputs. Its host
+          # side is covered with ASan by the other targets' shared code.
+          sanitizer=address
+          if [ "${{ matrix.target }}" = cdr ]; then sanitizer=none; fi
+          cargo +nightly-2026-12-19 fuzz run -O -s "$sanitizer" ${{ matrix.target }} \
+            corpus/${{ matrix.target }} -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=4096
+
+      - name: Upload crash reproducers
+        if: failure()
+        # actions/upload-artifact v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

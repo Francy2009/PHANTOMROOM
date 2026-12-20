@@ -15,8 +15,9 @@ members = [
     "crates/phantom-app",
     "relay/phantom-mailboxd",
 ]
-# The CDR guest is a freestanding `no_std` wasm32 module with its own workspace.
-exclude = ["wasm-guests/cdr-guest"]
+# The CDR guest is a freestanding `no_std` wasm32 module with its own workspace;
+# the libFuzzer targets in fuzz/ need nightly and are built separately.
+exclude = ["wasm-guests/cdr-guest", "fuzz"]
 
 [workspace.package]
 version = "3.1.0"
@@ -43,6 +44,8 @@ tokio = { version = "1.54", features = [
     "signal",
 ] }
 futures = "0.3"
+# Property-based tests (dev-only).
+proptest = { version = "1", default-features = false, features = ["std"] }
 async-trait = "0.1"
 thiserror = "2"
 

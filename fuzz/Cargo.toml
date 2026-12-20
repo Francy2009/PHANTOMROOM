@@ -1,0 +1,115 @@
+# Fuzz targets for every parser that reads attacker-controlled bytes.
+#
+# Requires a nightly toolchain and cargo-fuzz:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run <target> -- -max_total_time=60
+# Kept out of the main workspace so stable builds never see libFuzzer.
+[package]
+name = "phantomroom-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+phantom-app = { path = "../crates/phantom-app" }
+phantom-crypto = { path = "../crates/phantom-crypto" }
+phantom-net = { path = "../crates/phantom-net" }
+phantom-wasm-cdr = { path = "../crates/phantom-wasm-cdr" }
+phantom-mailboxd = { path = "../relay/phantom-mailboxd" }
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+
+[[bin]]
+name = "ratchet_cell"
+path = "fuzz_targets/ratchet_cell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_cell"
+path = "fuzz_targets/net_cell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ratchet_decrypt"
+path = "fuzz_targets/ratchet_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_request"
+path = "fuzz_targets/mailbox_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mailbox_response"
+path = "fuzz_targets/mailbox_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "room_code"
+path = "fuzz_targets/room_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_bundle"
+path = "fuzz_targets/join_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shamir_recover"
+path = "fuzz_targets/shamir_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_sanitize"
+path = "fuzz_targets/chat_sanitize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cdr"
+path = "fuzz_targets/cdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli"
+path = "fuzz_targets/cli.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "terminal_input"
+path = "fuzz_targets/terminal_input.rs"
+test = false
+doc = false
+bench = false

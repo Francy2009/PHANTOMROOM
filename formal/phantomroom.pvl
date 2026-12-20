@@ -1,0 +1,152 @@
+(* PhantomRoom handshake: shared ProVerif library.
+
+   This is a symbolic (Dolev-Yao) model of the code in
+   crates/phantom-crypto/src/handshake.rs and code.rs:
+
+     room code --KDF--> pake_secret
+     SPAKE2 (Host = A, Joiner = B)          --> K_pake
+     Initiator: X25519 pub + ML-KEM-768 ek + MAC(K_pake)
+     Responder: X25519 pub + ML-KEM-768 ct + MAC(K_pake, whole init)
+     root = KDF(K_pake, X25519 shared, ML-KEM shared, transcript hash)
+     SAS  = KDF(root)
+
+   Modelling choices (read these before trusting a result):
+   - SPAKE2 is modelled the standard ProVerif way, as an encrypted key
+     exchange with a bijective "cipher" keyed by the password.  Like SPAKE2,
+     a wrong password still decrypts to a group element, so a passive or
+     active attacker cannot test a guess offline from the PAKE messages.
+   - Diffie-Hellman (Ed25519 in SPAKE2, X25519 in the tunnel) uses the usual
+     exp(exp(g,x),y) = exp(exp(g,y),x) equation.
+   - ML-KEM is an ideal KEM: only the holder of the decapsulation key gets
+     the shared secret out of a ciphertext.
+   - BLAKE3 in its keyed / derive_key modes is a set of independent random
+     oracles, one per domain-separation context.
+   - A quantum attacker who breaks a classical primitive is modelled by
+     giving it the Diffie-Hellman exponents; a broken ML-KEM is modelled by
+     giving it the decapsulation key.  Each session decides independently
+     which (if any) of the two families is broken.
+   - The model covers the handshake only; the double ratchet that runs on
+     top of the root key is covered by property tests and fuzzing. *)
+
+free c: channel.
+
+type exponent.
+type G.
+type key.
+type kemsk.
+type kempk.
+
+(* ---------------------------------------------------------------- DH *)
+const g: G [data].
+fun exp(G, exponent): G.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* ------------------------------------------------- SPAKE2 abstraction *)
+(* Password-blinding of the PAKE element.  Both equations make the map a
+   bijection, so decrypting with a wrong guess yields "some element" and
+   the guess cannot be checked. *)
+fun blind(G, bitstring): G.
+fun unblind(G, bitstring): G.
+equation forall m: G, pw: bitstring; unblind(blind(m, pw), pw) = m.
+equation forall m: G, pw: bitstring; blind(unblind(m, pw), pw) = m.
+
+const host_id: bitstring.
+const joiner_id: bitstring.
+
+(* room code -> pake_secret (KDF_CONTEXT_PAKE_SECRET) *)
+fun kdf_pake_secret(bitstring): bitstring.
+(* room code -> public mailbox slot tag (KDF_CONTEXT_SLOT_TAG) *)
+fun kdf_slot_tag(bitstring): bitstring.
+(* SPAKE2 transcript hash -> K_pake (KDF_CONTEXT_PAKE_KEY) *)
+fun kdf_pake_key(bitstring, bitstring, G, G, bitstring, G): key.
+
+(* ------------------------------------------------------------- ML-KEM *)
+fun kem_pk(kemsk): kempk.
+fun kem_enc(key, kempk): bitstring.
+reduc forall s: key, sk: kemsk; kem_dec(kem_enc(s, kem_pk(sk)), sk) = s.
+
+(* ------------------------------------------------------ BLAKE3 modes *)
+fun kdf_mac_key(key): key.                       (* KDF_CONTEXT_TRANSCRIPT_MAC *)
+fun mac(key, bitstring): bitstring.              (* keyed BLAKE3 *)
+fun transcript(G, kempk, bitstring, G, bitstring, bitstring): bitstring.
+fun kdf_root(key, G, key, bitstring): key.       (* KDF_CONTEXT_ROOT_KEY *)
+fun kdf_sas(key): bitstring.                     (* KDF_CONTEXT_SAS *)
+fun kdf_tor_auth(key): key.                      (* KDF_CONTEXT_TOR_CLIENT_AUTH *)
+
+(* Domain-separation labels used inside the MACs. *)
+const tag_init: bitstring.
+const tag_resp: bitstring.
+
+(* Test payloads: if the attacker can read these, it knows a root key. *)
+free payload_initiator: bitstring [private].
+free payload_responder: bitstring [private].
+fun senc(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; sdec(senc(m, k), k) = m.
+
+(* ------------------------------------------------------------ events *)
+event InitiatorStarted(G, kempk).
+event ResponderAccepted(G, kempk, G, bitstring, key).
+event InitiatorAccepted(G, kempk, G, bitstring, key).
+
+(* ------------------------------------------------------------ roles *)
+
+(* The tunnel initiator (Joiner in direct mode, Host for Tor joins: the
+   model does not care which person plays it). *)
+let Initiator(k_pake: key, broken_dh: bool, broken_kem: bool) =
+  new x: exponent;
+  new dk: kemsk;
+  let xp = exp(g, x) in
+  let ek = kem_pk(dk) in
+  let mk = kdf_mac_key(k_pake) in
+  let m1 = mac(mk, (tag_init, xp, ek)) in
+  event InitiatorStarted(xp, ek);
+  out(c, (xp, ek, m1));
+  (if broken_dh then out(c, x)) |
+  (if broken_kem then out(c, dk)) |
+  in(c, (yp: G, ct: bitstring, m2: bitstring));
+  if m2 = mac(mk, (tag_resp, xp, ek, m1, yp, ct)) then
+  let ss = kem_dec(ct, dk) in
+  let root = kdf_root(k_pake, exp(yp, x), ss, transcript(xp, ek, m1, yp, ct, m2)) in
+  event InitiatorAccepted(xp, ek, yp, ct, root);
+  out(c, senc(payload_initiator, root)).
+
+let Responder(k_pake: key, broken_dh: bool, broken_kem: bool) =
+  in(c, (xp: G, ek: kempk, m1: bitstring));
+  let mk = kdf_mac_key(k_pake) in
+  if m1 = mac(mk, (tag_init, xp, ek)) then
+  new y: exponent;
+  new ss: key;
+  let yp = exp(g, y) in
+  let ct = kem_enc(ss, ek) in
+  let m2 = mac(mk, (tag_resp, xp, ek, m1, yp, ct)) in
+  (* As in handshake_responder_respond: the root key is derived before the
+     response goes out. *)
+  let root = kdf_root(k_pake, exp(xp, y), ss, transcript(xp, ek, m1, yp, ct, m2)) in
+  event ResponderAccepted(xp, ek, yp, ct, root);
+  out(c, (yp, ct, m2));
+  (if broken_dh then out(c, y)) |
+  out(c, senc(payload_responder, root)).
+
+(* SPAKE2 run followed by the tunnel handshake, one process per person.
+   The Host plays SPAKE2 side A and the tunnel initiator; swapping the
+   tunnel roles gives the same results because the handshake is
+   symmetric in what it proves. *)
+let Host(code: bitstring, broken_dh: bool, broken_kem: bool) =
+  let pw = kdf_pake_secret(code) in
+  new a: exponent;
+  let ma = blind(exp(g, a), pw) in
+  out(c, ma);
+  (if broken_dh then out(c, a)) |
+  in(c, mb: G);
+  let k_pake = kdf_pake_key(host_id, joiner_id, ma, mb, pw, exp(unblind(mb, pw), a)) in
+  Initiator(k_pake, broken_dh, broken_kem).
+
+let Joiner(code: bitstring, broken_dh: bool, broken_kem: bool) =
+  let pw = kdf_pake_secret(code) in
+  new b: exponent;
+  let mb = blind(exp(g, b), pw) in
+  in(c, ma: G);
+  out(c, mb);
+  (if broken_dh then out(c, b)) |
+  let k_pake = kdf_pake_key(host_id, joiner_id, ma, mb, pw, exp(unblind(ma, pw), b)) in
+  Responder(k_pake, broken_dh, broken_kem).

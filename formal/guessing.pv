@@ -1,0 +1,17 @@
+(* Can an attacker test room-code guesses offline from the handshake?
+
+   Run:  proverif -lib phantomroom guessing.pv
+   Expected: "Weak secret code is true".  The SPAKE2 messages, the tunnel
+   handshake and its MACs do not let anyone check a guess without talking
+   to a real participant (one guess per online attempt).
+
+   Note: the public mailbox slot tag is a plain hash of the code, so it
+   DOES allow offline guessing (see guessing_slot_tag.pv).  That is why
+   room codes carry about 129.6 bits of entropy: their strength comes
+   from the code itself, never from it being kept short and memorable. *)
+
+free code: bitstring [private].
+weaksecret code.
+
+process
+  ! ( Host(code, false, false) | Joiner(code, false, false) )

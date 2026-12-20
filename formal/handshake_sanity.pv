@@ -1,0 +1,17 @@
+(* Sanity check for handshake.pv: the model is not trivially secure.
+
+   Run:  proverif -lib phantomroom handshake_sanity.pv
+   Expected: both queries "false".  If the room code leaks later AND both
+   key-exchange families are broken, the recorded session is readable.
+   That is the honest limit of the design: one of X25519 or ML-KEM-768
+   has to survive. *)
+
+query attacker(payload_initiator).
+query attacker(payload_responder).
+
+process
+  ! ( new code: bitstring;
+      out(c, kdf_slot_tag(code));
+      ( Host(code, true, true)
+      | Joiner(code, true, true)
+      | phase 1; out(c, code) ) )

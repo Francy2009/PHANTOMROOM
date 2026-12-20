@@ -17,3 +17,8 @@ target/package/
 .vscode/
 *.swp
 *.swo
+# fuzzing: build output, generated corpora and crash artifacts (seeds/ is tracked)
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

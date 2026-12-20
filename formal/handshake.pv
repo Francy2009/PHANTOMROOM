@@ -1,0 +1,51 @@
+(* PhantomRoom handshake: secrecy, authentication and hybrid PQ security.
+
+   Run:  proverif -lib phantomroom handshake.pv      (from this folder)
+   Expected: every query below is "true" except the two reachability
+   checks at the end, which must be "false" (they show that honest runs
+   really complete, so the "true" results are not vacuous).
+
+   Every session uses a fresh room code.  The mailbox slot tag derived
+   from it is public.  After the session has ended (phase 1) its room
+   code is handed to the attacker.  Three kinds of session run in
+   parallel, unboundedly many of each:
+     - nothing broken                    -> forward secrecy w.r.t. the code
+     - every classical DH broken         -> ML-KEM alone must protect
+       (SPAKE2's Ed25519 and X25519)       ("harvest now, decrypt later")
+     - ML-KEM broken                     -> X25519 alone must protect *)
+
+(* Nobody but the two people may learn the root key. *)
+query attacker(payload_initiator).
+query attacker(payload_responder).
+
+(* Whenever the initiator accepts a root key, a real responder accepted
+   exactly the same transcript and root key, once (no replay, no MitM). *)
+query xp: G, ek: kempk, yp: G, ct: bitstring, r: key;
+  inj-event(InitiatorAccepted(xp, ek, yp, ct, r)) ==>
+  inj-event(ResponderAccepted(xp, ek, yp, ct, r)).
+
+(* Whenever the responder accepts, the initiator really sent that first
+   message.  (Not injective: a replayed first message makes the responder
+   answer again, but that run can never complete and the tunnel's own
+   key confirmation discards it.) *)
+query xp: G, ek: kempk, yp: G, ct: bitstring, r: key;
+  event(ResponderAccepted(xp, ek, yp, ct, r)) ==>
+  event(InitiatorStarted(xp, ek)).
+
+(* Sanity: both roles can finish (expected: false = reachable). *)
+query xp: G, ek: kempk, yp: G, ct: bitstring, r: key;
+  event(InitiatorAccepted(xp, ek, yp, ct, r)).
+query xp: G, ek: kempk, yp: G, ct: bitstring, r: key;
+  event(ResponderAccepted(xp, ek, yp, ct, r)).
+
+let Session(broken_dh: bool, broken_kem: bool) =
+  new code: bitstring;
+  out(c, kdf_slot_tag(code));
+  ( Host(code, broken_dh, broken_kem)
+  | Joiner(code, broken_dh, broken_kem)
+  | phase 1; out(c, code) ).
+
+process
+    (! Session(false, false))
+  | (! Session(true, false))
+  | (! Session(false, true))

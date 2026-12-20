@@ -22,3 +22,6 @@ subtle.workspace = true
 zeroize.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

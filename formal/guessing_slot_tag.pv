@@ -1,0 +1,13 @@
+(* Companion to guessing.pv: with the public mailbox slot tag in view the
+   room code IS offline-guessable.
+
+   Run:  proverif -lib phantomroom guessing_slot_tag.pv
+   Expected: "Weak secret code is false".  Documented design limit; the
+   129.6-bit code entropy is what makes guessing infeasible. *)
+
+free code: bitstring [private].
+weaksecret code.
+
+process
+  out(c, kdf_slot_tag(code));
+  ! ( Host(code, false, false) | Joiner(code, false, false) )
