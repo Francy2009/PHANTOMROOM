@@ -15,8 +15,8 @@ use std::time::Duration;
 use phantom_crypto::code::StretchedCode;
 use phantom_crypto::handshake::{
     derive_tor_client_auth, handshake_initiator_finish, handshake_initiator_start,
-    handshake_responder_respond, HandshakeError, HandshakeInit, HandshakeResp, HandshakeSecrets,
-    SasCode,
+    handshake_responder_finish, handshake_responder_respond, HandshakeError, HandshakeInit,
+    HandshakeResp, HandshakeReveal, HandshakeSecrets, SasCode,
 };
 use phantom_crypto::pq_ratchet::{
     RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_PANIC_WIPE, CELL_SAS_CONFIRM,
@@ -1156,7 +1156,10 @@ where
     write_frame(stream, &bytes).await?;
     let resp_bytes = read_frame(stream).await?;
     let resp: HandshakeResp = postcard::from_bytes(&resp_bytes).map_err(|_| SessionError::Codec)?;
-    Ok(handshake_initiator_finish(state, &resp)?)
+    let (secrets, reveal) = handshake_initiator_finish(state, &resp)?;
+    let bytes = postcard::to_allocvec(&reveal).map_err(|_| SessionError::Codec)?;
+    write_frame(stream, &bytes).await?;
+    Ok(secrets)
 }
 
 async fn handshake_responder<S>(
@@ -1168,10 +1171,13 @@ where
 {
     let init_bytes = read_frame(stream).await?;
     let init: HandshakeInit = postcard::from_bytes(&init_bytes).map_err(|_| SessionError::Codec)?;
-    let (secrets, resp) = handshake_responder_respond(k_pake, &init)?;
+    let (state, resp) = handshake_responder_respond(k_pake, &init)?;
     let bytes = postcard::to_allocvec(&resp).map_err(|_| SessionError::Codec)?;
     write_frame(stream, &bytes).await?;
-    Ok(secrets)
+    let reveal_bytes = read_frame(stream).await?;
+    let reveal: HandshakeReveal =
+        postcard::from_bytes(&reveal_bytes).map_err(|_| SessionError::Codec)?;
+    Ok(handshake_responder_finish(state, &reveal)?)
 }
 
 async fn write_frame<W>(writer: &mut W, bytes: &[u8]) -> Result<(), SessionError>

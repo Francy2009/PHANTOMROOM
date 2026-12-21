@@ -10,10 +10,30 @@ All notable changes to PHANTOMROOM are documented here.
   files. Italian interface, keyboard-only, focus-locked file previews,
   `F12` panic wipe, `--demo` practice room without network.
 - Code-only Tor rendezvous: the host's onion identity is derived from the room
-  code (`RoomCode::onion_identity_seed`), so peers meet on Tor with nothing but
+  code (`RoomCode::stretch`), so peers meet on Tor with nothing but
   the words — no IP addresses, mailboxes or `PHANTOM1|...` join strings
   (`SessionHandle::go_online` / `SessionHandle::connect_with_code`).
 - `RoomCode::parse_lenient` and `words_with_prefix` for typing codes by hand.
+- Covert confirmation under duress, rotating verification words and a
+  fingerprint of the whole conversation.
+- Detection of terminal recorders, tracers, X11 and remote sessions.
+- `--ponti` / `--trasporto`: Tor bridges with pluggable transports, failing
+  closed. `--rumore`: constant background traffic through Tor.
+- `docs/MULTIPATH.md`: plan (not implemented) for multi-path traffic.
+- `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
+  progress: no lemma is proven yet.
+
+### Security fixes
+- The verification words had no commitment: a man in the middle who knew the
+  room code could search offline for a response giving both people the same
+  words (about 2^42 attempts). The initiator now commits to a nonce before
+  seeing the responder's. **Breaking:** both people need this version.
+- Room codes are stretched with Argon2id, expire after 15 minutes and serve
+  one connection; the onion key is then removed from memory.
+- Arti state directories are created with mode 0700; with 0755 Arti refused
+  to start, so real Tor mode did not work.
+- `serde_json` 1.0.157 and `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620, -0649,
+  -0650, -0659).
 
 ### Changed
 - Kernel-cage and memory-tier startup checks moved to `phantom_app::hardening`

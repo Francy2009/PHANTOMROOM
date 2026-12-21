@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use phantom_crypto::handshake::{
-    handshake_initiator_finish, handshake_initiator_start, handshake_responder_respond,
-    pake_finish, pake_start_a, pake_start_b, HandshakeError,
+    handshake_initiator_finish, handshake_initiator_start, handshake_responder_finish,
+    handshake_responder_respond, pake_finish, pake_start_a, pake_start_b, HandshakeError,
 };
 use phantom_crypto::pq_ratchet::{
     PqDoubleRatchet, RatchetCell, RatchetError, CELL_CHAT_MSG, CELL_RATCHET_KEM_INIT,
@@ -71,9 +71,11 @@ fn full_host_joiner_simulation() {
 
     // Hybrid PQ handshake.
     let (initiator, init) = handshake_initiator_start(&key_a);
-    let (secrets_b, response) =
+    let (responder, response) =
         handshake_responder_respond(&key_b, &init).expect("responder handshake");
-    let secrets_a = handshake_initiator_finish(initiator, &response).expect("initiator handshake");
+    let (secrets_a, reveal) =
+        handshake_initiator_finish(initiator, &response).expect("initiator handshake");
+    let secrets_b = handshake_responder_finish(responder, &reveal).expect("open commitment");
 
     assert_eq!(&*secrets_a.root_key, &*secrets_b.root_key);
     assert!(secrets_a.sas.ct_eq(&secrets_b.sas));
@@ -132,11 +134,11 @@ fn mitm_with_different_pake_secret_fails_closed() {
     // comparison and never panics.
     let (initiator_a, init_a2) = handshake_initiator_start(&key_a);
     let (_, response_a2) = handshake_responder_respond(&key_a, &init_a2).expect("valid session A2");
-    let secrets_a = handshake_initiator_finish(initiator_a, &response_a2).expect("finish A2");
+    let (secrets_a, _) = handshake_initiator_finish(initiator_a, &response_a2).expect("finish A2");
 
     let (initiator_b2, init_b2) = handshake_initiator_start(&key_b);
     let (_, response_b2) = handshake_responder_respond(&key_b, &init_b2).expect("valid session B2");
-    let secrets_b = handshake_initiator_finish(initiator_b2, &response_b2).expect("finish B2");
+    let (secrets_b, _) = handshake_initiator_finish(initiator_b2, &response_b2).expect("finish B2");
 
     assert!(!secrets_a.sas.ct_eq(&secrets_b.sas));
 }

@@ -26,8 +26,8 @@ pub mod transcript;
 
 pub use code::{CodeError, RoomCode};
 pub use handshake::{
-    HandshakeError, HandshakeInit, HandshakeResp, HandshakeSecrets, PakeState, SasCode,
-    TorClientAuth,
+    HandshakeError, HandshakeInit, HandshakeResp, HandshakeReveal, HandshakeSecrets, PakeState,
+    SasCode, TorClientAuth,
 };
 pub use pow::{PowError, PowProof};
 pub use pq_ratchet::{

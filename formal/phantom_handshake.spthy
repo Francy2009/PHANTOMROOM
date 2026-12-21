@@ -1,0 +1,192 @@
+/*
+  PHANTOMROOM hybrid handshake with committed SAS.
+
+  STATUS: WORK IN PROGRESS, NOTHING IS PROVEN YET. Tamarin 1.12.0 parses the
+  model (both variants), but the first proof attempt (`executable`) ran out
+  of memory on a 15 GB machine. The lemmas below are goals, not results.
+
+  Author: Francy2009 (https://orcid.org/0009-0009-9561-725X)
+
+  Mirrors crates/phantom-crypto/src/handshake.rs (v2) in the code-only flow,
+  where K_pake is derived directly from the stretched room code:
+
+    I -> R : X = g^x, ek, c = commit(nI), mac(Km, 'init', X, ek, c)
+    R -> I : Y = g^y, ct, nR,             mac(Km, 'resp', init, Y, ct, nR)
+    I -> R : nI
+    root = KDF(K_pake, g^xy, ss_kem, transcript)
+    SAS  = 42 bits derived from (root, nI, nR), compared by the two people
+
+  Attacker: controls the network completely; may obtain the room code at any
+  time (Reveal_Code), break X25519 (Break_DH, a quantum computer) and break
+  ML-KEM (Break_KEM).
+
+  Short SAS: symbolic hashes are collision free, which would hide the weakness
+  of a 42-bit value. `short` therefore comes with `findI` / `findR`: whoever
+  knows every other input can choose a nonce that produces ANY wanted SAS.
+  `base` is the part of the transcript without the nonces; since root is a
+  hash of base and the nonces, SAS is the same function of the same inputs.
+  Every other field the attacker controls is sent together with, or before,
+  the nonce of the same message, so grinding the nonce subsumes grinding them.
+
+  Compile with -D=NO_COMMITMENT for the previous design (nI visible in the
+  first message). sas_excludes_mitm is expected to fail there; this has not
+  been checked yet either.
+*/
+theory PhantomHandshake
+begin
+
+builtins: diffie-hellman
+
+functions:
+  kdf/2, mac/2,
+  kpk/1, enc/2, dec/2, kss/2,
+  short/3, findI/3, findR/3
+
+equations:
+  dec(sk, enc(kpk(sk), m)) = m,
+  short(b, findI(b, nR, t), nR) = t,
+  short(b, nI, findR(b, nI, t)) = t
+
+#ifdef NO_COMMITMENT
+macros: commit(x) = x
+#else
+functions: commit/1
+#endif
+
+/* ------------------------------------------------------------ room code */
+
+rule Create_Code:
+  [ Fr(~code) ] --[ CodeCreated(~code) ]-> [ !Code(~code) ]
+
+rule Reveal_Code:
+  [ !Code(code) ] --[ RevealCode(code) ]-> [ Out(code) ]
+
+/* ------------------------------------------------- broken cryptography */
+
+rule Break_DH:
+  [ !DhSecret(x) ] --[ BrokenDH('g'^x) ]-> [ Out(x) ]
+
+rule Break_KEM:
+  [ !KemSecret(dk) ] --[ BrokenKEM(kpk(dk)) ]-> [ Out(dk) ]
+
+/* ------------------------------------------------------------ protocol */
+
+rule I_Start:
+  let kp   = kdf('pake', ~code)
+      X    = 'g'^~x
+      ek   = kpk(~dk)
+      c    = commit(~nI)
+      mac1 = mac(kdf('mac', kp), <'init', X, ek, c>)
+  in
+  [ !Code(~code), Fr(~x), Fr(~dk), Fr(~nI) ]
+  --[ IStart(~nI) ]->
+  [ Out(<X, ek, c, mac1>)
+  , !DhSecret(~x), !KemSecret(~dk)
+  , St_I(~code, ~x, ~dk, ~nI, mac1) ]
+
+rule R_Respond:
+  let kp   = kdf('pake', ~code)
+      mac1 = mac(kdf('mac', kp), <'init', X, ek, c>)
+      Y    = 'g'^~y
+      ct   = enc(ek, ~m)
+      mac2 = mac(kdf('mac', kp), <'resp', X, ek, c, mac1, Y, ct, ~nR>)
+      th   = <X, ek, c, mac1, Y, ct, ~nR, mac2>
+      base = <kp, X^~y, kss(ek, ~m), X, ek, Y, ct>
+      root = kdf('root', <kp, X^~y, kss(ek, ~m), th>)
+  in
+  [ !Code(~code), In(<X, ek, c, mac1>), Fr(~y), Fr(~m), Fr(~nR) ]
+  // The code rejects non-contributory X25519 results.
+  --[ Neq(X, DH_neutral), RRespond(~code, root) ]->
+  [ Out(<Y, ct, ~nR, mac2>)
+  , !DhSecret(~y)
+  , St_R(~code, c, ~nR, base, root, 'g'^~y, ek) ]
+
+rule I_Finish:
+  let kp   = kdf('pake', ~code)
+      X    = 'g'^~x
+      ek   = kpk(~dk)
+      c    = commit(~nI)
+      ct   = enc(ek, m)
+      mac2 = mac(kdf('mac', kp), <'resp', X, ek, c, mac1, Y, ct, nR>)
+      th   = <X, ek, c, mac1, Y, ct, nR, mac2>
+      base = <kp, Y^~x, kss(ek, m), X, ek, Y, ct>
+      root = kdf('root', <kp, Y^~x, kss(ek, m), th>)
+      sas  = short(base, ~nI, nR)
+  in
+  [ St_I(~code, ~x, ~dk, ~nI, mac1), In(<Y, ct, nR, mac2>) ]
+  --[ Neq(Y, DH_neutral)
+    , IFinish(~code, root), IKeys(root, X, ek) ]->
+  // The SAS is read aloud: the channel is authentic, not secret.
+  [ Out(~nI), Out(sas)
+  , Ready_I(~code, root, sas) ]
+
+rule R_Finish:
+  let sas = short(base, nI, ~nR)
+  in
+  [ St_R(~code, c, ~nR, base, root, Y, ek), In(nI) ]
+  --[ Eq(c, commit(nI))
+    , RFinish(~code, root), RKeys(root, Y, ek) ]->
+  [ Out(sas), Ready_R(~code, root, sas) ]
+
+// Two people on a call read the words to each other: any two honest
+// sessions, one per role, confirm only if the words are identical.
+rule People_Compare:
+  [ Ready_I(codeI, rootI, sasI), Ready_R(codeR, rootR, sasR) ]
+  --[ Eq(sasI, sasR), Confirmed(rootI, rootR) ]->
+  [ ]
+
+restriction Equality:   "All x y #i. Eq(x, y) @ i ==> x = y"
+restriction Inequality: "All x #i. Neq(x, x) @ i ==> F"
+
+/* -------------------------------------------------------------- lemmas */
+
+lemma executable: exists-trace
+  "Ex root #i. Confirmed(root, root) @ i
+     & not (Ex c #j. RevealCode(c) @ j)
+     & not (Ex x #j. BrokenDH(x) @ j)
+     & not (Ex x #j. BrokenKEM(x) @ j)"
+
+// Even an attacker who knew the room code from the start, and who can break
+// X25519 and ML-KEM, cannot sit in the middle of two people whose words match.
+lemma sas_excludes_mitm:
+  "All rootI rootR #i. Confirmed(rootI, rootR) @ i ==> rootI = rootR"
+
+// Without the room code nobody completes a handshake: agreement on the root
+// (which covers the whole transcript), already before the SAS.
+lemma initiator_agreement:
+  "All code root #i. IFinish(code, root) @ i
+     ==> (Ex #j. RRespond(code, root) @ j & #j < #i)
+       | (Ex #r. RevealCode(code) @ r & #r < #i)"
+
+lemma responder_agreement:
+  "All code root #i. RFinish(code, root) @ i
+     ==> (Ex #j. IFinish(code, root) @ j & #j < #i)
+       | (Ex #r. RevealCode(code) @ r & #r < #i)"
+
+lemma initiator_agreement_injective:
+  "All code root #i #j. IFinish(code, root) @ i & IFinish(code, root) @ j
+     ==> #i = #j"
+
+lemma responder_agreement_injective:
+  "All code root #i #j. RFinish(code, root) @ i & RFinish(code, root) @ j
+     ==> #i = #j"
+
+// Forward secrecy and three-way hybrid: once finished, the key leaks only if
+// the code was already known during the handshake, or later the code AND
+// X25519 AND ML-KEM all fall.
+lemma initiator_key_secrecy:
+  "All code root X ek #i #k.
+       IFinish(code, root) @ i & IKeys(root, X, ek) @ i & K(root) @ k
+     ==> (Ex #r. RevealCode(code) @ r & #r < #i)
+       | ((Ex #r. RevealCode(code) @ r)
+          & (Ex Z #b. BrokenDH(Z) @ b)
+          & (Ex #b. BrokenKEM(ek) @ b))"
+
+// After the words match, not even an attacker who knew the code from the
+// start learns the key, unless X25519 AND ML-KEM are both broken.
+lemma confirmed_key_secrecy:
+  "All root X ek #i #j #k.
+       Confirmed(root, root) @ i & IKeys(root, X, ek) @ j & K(root) @ k
+     ==> (Ex Z #b. BrokenDH(Z) @ b) & (Ex #b. BrokenKEM(ek) @ b)"
+
+end

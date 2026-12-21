@@ -7,8 +7,20 @@
 //!    `KS_tor_client_auth`;
 //! 3. the tunnel performs an ephemeral X25519 + ML-KEM-768 exchange
 //!    authenticated by a BLAKE3 MAC over the full transcript;
-//! 4. both peers derive six distinct emoji and a six-digit SAS from the
-//!    transcript, which the humans compare out of band.
+//! 4. the initiator commits to a random nonce in its first message and opens
+//!    it only after receiving the responder's nonce;
+//! 5. both peers derive six distinct emoji and a six-digit SAS from the root
+//!    key and both nonces, which the humans compare out of band.
+//!
+//! # Why the commitment
+//!
+//! The SAS carries about 42 bits, far too few to resist an offline search.
+//! Without step 4, a man in the middle who knows the room code could complete
+//! one side, then try responses for the other side offline until both SAS
+//! collide. With the commitment each side of the attack is fixed before the
+//! last honest nonce is known, so an attempt succeeds with probability
+//! about 2^-42 whatever the computing power. A Tamarin model of this handshake
+//! is in `formal/`; its lemmas are **not proven yet** (see its header).
 
 use ml_kem::{DecapsulationKey, MlKem768};
 use serde::{Deserialize, Serialize};
@@ -44,7 +56,13 @@ pub const KDF_CONTEXT_TOR_CLIENT_AUTH: &str = "phantomroom 2026 tor onion client
 pub const KDF_CONTEXT_TRANSCRIPT_MAC: &str = "phantomroom 2026 pq transcript mac v1";
 
 /// Domain separation context for the SAS derivation.
-pub const KDF_CONTEXT_SAS: &str = "phantomroom 2026 sas v1";
+pub const KDF_CONTEXT_SAS: &str = "phantomroom 2026 sas v2";
+
+/// Domain separation context for the commitment to the initiator's nonce.
+pub const KDF_CONTEXT_SAS_COMMITMENT: &str = "phantomroom 2026 sas commitment v1";
+
+/// Size of the SAS nonces in bytes.
+pub const SAS_NONCE_LEN: usize = 32;
 
 /// Domain separation context for the SPAKE2 output key.
 pub const KDF_CONTEXT_PAKE_KEY: &str = "phantomroom 2026 spake2 key v1";
@@ -122,6 +140,8 @@ pub struct HandshakeInit {
     pub x25519_public: [u8; X25519_PUBLIC_KEY_LEN],
     /// ML-KEM-768 encapsulation key (1184 bytes).
     pub mlkem_ek: Vec<u8>,
+    /// Commitment to the initiator's SAS nonce.
+    pub sas_commitment: [u8; 32],
     /// BLAKE3 MAC keyed by `K_pake`.
     pub mac: [u8; MAC_LEN],
 }
@@ -133,8 +153,20 @@ pub struct HandshakeResp {
     pub x25519_public: [u8; X25519_PUBLIC_KEY_LEN],
     /// ML-KEM-768 ciphertext (1088 bytes).
     pub mlkem_ct: Vec<u8>,
+    /// Responder's SAS nonce.
+    pub sas_nonce: [u8; SAS_NONCE_LEN],
     /// BLAKE3 MAC keyed by `K_pake`.
     pub mac: [u8; MAC_LEN],
+}
+
+/// Third handshake message (initiator -> responder): opens the commitment.
+///
+/// It needs no MAC: only the committed nonce is accepted, and the commitment
+/// is covered by the MACs of both previous messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandshakeReveal {
+    /// Initiator's SAS nonce.
+    pub sas_nonce: [u8; SAS_NONCE_LEN],
 }
 
 /// Initiator state kept between the two handshake messages.
@@ -142,7 +174,16 @@ pub struct InitiatorState {
     x_secret: EphemeralSecret,
     mlkem_dk: DecapsulationKey<MlKem768>,
     init: HandshakeInit,
+    sas_nonce: Zeroizing<[u8; SAS_NONCE_LEN]>,
     k_pake: Zeroizing<[u8; 32]>,
+}
+
+/// Responder state kept until the initiator opens its commitment.
+pub struct ResponderState {
+    root_key: Zeroizing<[u8; 32]>,
+    sas_commitment: [u8; 32],
+    sas_nonce: [u8; SAS_NONCE_LEN],
+    tor_client_auth: TorClientAuth,
 }
 
 /// Shared handshake output.
@@ -226,10 +267,13 @@ pub fn handshake_initiator_start(k_pake: &[u8; 32]) -> (InitiatorState, Handshak
     let x_secret = EphemeralSecret::random();
     let x_public = PublicKey::from(&x_secret);
     let (mlkem_dk, ek_bytes) = pq::generate_keypair();
-    let mac = compute_init_mac(k_pake, &x_public.to_bytes(), &ek_bytes);
+    let sas_nonce = Zeroizing::new(rand::random::<[u8; SAS_NONCE_LEN]>());
+    let sas_commitment = commit_sas_nonce(&sas_nonce);
+    let mac = compute_init_mac(k_pake, &x_public.to_bytes(), &ek_bytes, &sas_commitment);
     let init = HandshakeInit {
         x25519_public: x_public.to_bytes(),
         mlkem_ek: ek_bytes,
+        sas_commitment,
         mac,
     };
     (
@@ -237,6 +281,7 @@ pub fn handshake_initiator_start(k_pake: &[u8; 32]) -> (InitiatorState, Handshak
             x_secret,
             mlkem_dk,
             init: init.clone(),
+            sas_nonce,
             k_pake: Zeroizing::new(*k_pake),
         },
         init,
@@ -244,11 +289,14 @@ pub fn handshake_initiator_start(k_pake: &[u8; 32]) -> (InitiatorState, Handshak
 }
 
 /// Responder side: verifies the init MAC, encapsulates ML-KEM and returns the
-/// response plus its own root key/SAS.
+/// response plus the state awaiting the initiator's nonce.
+///
+/// No SAS exists yet: call [`handshake_responder_finish`] with the third
+/// message.
 pub fn handshake_responder_respond(
     k_pake: &[u8; 32],
     init: &HandshakeInit,
-) -> Result<(HandshakeSecrets, HandshakeResp), HandshakeError> {
+) -> Result<(ResponderState, HandshakeResp), HandshakeError> {
     verify_init_mac(k_pake, init)?;
 
     let x_secret = EphemeralSecret::random();
@@ -258,10 +306,12 @@ pub fn handshake_responder_respond(
     let (ct_bytes, mlkem_shared_bytes) = pq::encapsulate(&ek);
     let mlkem_shared = Zeroizing::new(mlkem_shared_bytes);
 
-    let mac = compute_resp_mac(k_pake, init, &x_public.to_bytes(), &ct_bytes);
+    let sas_nonce = rand::random::<[u8; SAS_NONCE_LEN]>();
+    let mac = compute_resp_mac(k_pake, init, &x_public.to_bytes(), &ct_bytes, &sas_nonce);
     let resp = HandshakeResp {
         x25519_public: x_public.to_bytes(),
         mlkem_ct: ct_bytes,
+        sas_nonce,
         mac,
     };
 
@@ -271,29 +321,50 @@ pub fn handshake_responder_respond(
 
     let root_key = derive_root_key(k_pake, &x_shared, &mlkem_shared, init, &resp);
 
-    let sas = derive_sas(&root_key);
-    let tor_client_auth = derive_tor_client_auth(k_pake);
     Ok((
-        HandshakeSecrets {
+        ResponderState {
             root_key,
-            sas,
-            tor_client_auth,
+            sas_commitment: init.sas_commitment,
+            sas_nonce,
+            tor_client_auth: derive_tor_client_auth(k_pake),
         },
         resp,
     ))
 }
 
-/// Initiator side: verifies the response MAC and derives the same root key/SAS.
+/// Responder side: checks the opened commitment and derives the SAS.
+pub fn handshake_responder_finish(
+    state: ResponderState,
+    reveal: &HandshakeReveal,
+) -> Result<HandshakeSecrets, HandshakeError> {
+    let expected = commit_sas_nonce(&reveal.sas_nonce);
+    if !bool::from(expected.as_slice().ct_eq(state.sas_commitment.as_slice())) {
+        return Err(HandshakeError::CommitmentMismatch);
+    }
+    let sas = derive_sas(&state.root_key, &reveal.sas_nonce, &state.sas_nonce);
+    Ok(HandshakeSecrets {
+        root_key: state.root_key,
+        sas,
+        tor_client_auth: state.tor_client_auth,
+    })
+}
+
+/// Initiator side: verifies the response MAC, derives the same root key/SAS
+/// and opens the commitment.
+///
+/// The returned [`HandshakeReveal`] must be sent to the responder. It may only
+/// be produced here, once the responder's nonce is fixed.
 pub fn handshake_initiator_finish(
     state: InitiatorState,
     resp: &HandshakeResp,
-) -> Result<HandshakeSecrets, HandshakeError> {
+) -> Result<(HandshakeSecrets, HandshakeReveal), HandshakeError> {
     verify_resp_mac(&state.k_pake, &state.init, resp)?;
 
     let InitiatorState {
         x_secret,
         mlkem_dk,
         init,
+        sas_nonce,
         k_pake,
     } = state;
 
@@ -306,22 +377,37 @@ pub fn handshake_initiator_finish(
 
     let root_key = derive_root_key(&k_pake, &x_shared, &mlkem_shared, &init, resp);
 
-    let sas = derive_sas(&root_key);
+    let sas = derive_sas(&root_key, &sas_nonce, &resp.sas_nonce);
     let tor_client_auth = derive_tor_client_auth(&k_pake);
-    Ok(HandshakeSecrets {
-        root_key,
-        sas,
-        tor_client_auth,
-    })
+    Ok((
+        HandshakeSecrets {
+            root_key,
+            sas,
+            tor_client_auth,
+        },
+        HandshakeReveal {
+            sas_nonce: *sas_nonce,
+        },
+    ))
 }
 
-fn compute_init_mac(k_pake: &[u8; 32], x_public: &[u8; 32], ek: &[u8]) -> [u8; MAC_LEN] {
+fn commit_sas_nonce(nonce: &[u8; SAS_NONCE_LEN]) -> [u8; 32] {
+    blake3::derive_key(KDF_CONTEXT_SAS_COMMITMENT, nonce)
+}
+
+fn compute_init_mac(
+    k_pake: &[u8; 32],
+    x_public: &[u8; 32],
+    ek: &[u8],
+    sas_commitment: &[u8; 32],
+) -> [u8; MAC_LEN] {
     let mut key = blake3::derive_key(KDF_CONTEXT_TRANSCRIPT_MAC, k_pake);
     let mut hasher = blake3::Hasher::new_keyed(&key);
-    hasher.update(b"phantomroom-init-v1");
+    hasher.update(b"phantomroom-init-v2");
     hasher.update(x_public);
     hasher.update(&(ek.len() as u64).to_le_bytes());
     hasher.update(ek);
+    hasher.update(sas_commitment);
     key.zeroize();
     *hasher.finalize().as_bytes()
 }
@@ -331,23 +417,31 @@ fn compute_resp_mac(
     init: &HandshakeInit,
     x_public: &[u8; 32],
     ct: &[u8],
+    sas_nonce: &[u8; SAS_NONCE_LEN],
 ) -> [u8; MAC_LEN] {
     let mut key = blake3::derive_key(KDF_CONTEXT_TRANSCRIPT_MAC, k_pake);
     let mut hasher = blake3::Hasher::new_keyed(&key);
-    hasher.update(b"phantomroom-resp-v1");
+    hasher.update(b"phantomroom-resp-v2");
     hasher.update(&init.x25519_public);
     hasher.update(&(init.mlkem_ek.len() as u64).to_le_bytes());
     hasher.update(&init.mlkem_ek);
+    hasher.update(&init.sas_commitment);
     hasher.update(&init.mac);
     hasher.update(x_public);
     hasher.update(&(ct.len() as u64).to_le_bytes());
     hasher.update(ct);
+    hasher.update(sas_nonce);
     key.zeroize();
     *hasher.finalize().as_bytes()
 }
 
 fn verify_init_mac(k_pake: &[u8; 32], init: &HandshakeInit) -> Result<(), HandshakeError> {
-    let expected = compute_init_mac(k_pake, &init.x25519_public, &init.mlkem_ek);
+    let expected = compute_init_mac(
+        k_pake,
+        &init.x25519_public,
+        &init.mlkem_ek,
+        &init.sas_commitment,
+    );
     if bool::from(expected.as_slice().ct_eq(init.mac.as_slice())) {
         Ok(())
     } else {
@@ -360,7 +454,13 @@ fn verify_resp_mac(
     init: &HandshakeInit,
     resp: &HandshakeResp,
 ) -> Result<(), HandshakeError> {
-    let expected = compute_resp_mac(k_pake, init, &resp.x25519_public, &resp.mlkem_ct);
+    let expected = compute_resp_mac(
+        k_pake,
+        init,
+        &resp.x25519_public,
+        &resp.mlkem_ct,
+        &resp.sas_nonce,
+    );
     if bool::from(expected.as_slice().ct_eq(resp.mac.as_slice())) {
         Ok(())
     } else {
@@ -370,14 +470,16 @@ fn verify_resp_mac(
 
 fn transcript_hash(init: &HandshakeInit, resp: &HandshakeResp) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"phantomroom-handshake-transcript-v1");
+    hasher.update(b"phantomroom-handshake-transcript-v2");
     hasher.update(&init.x25519_public);
     hasher.update(&(init.mlkem_ek.len() as u64).to_le_bytes());
     hasher.update(&init.mlkem_ek);
+    hasher.update(&init.sas_commitment);
     hasher.update(&init.mac);
     hasher.update(&resp.x25519_public);
     hasher.update(&(resp.mlkem_ct.len() as u64).to_le_bytes());
     hasher.update(&resp.mlkem_ct);
+    hasher.update(&resp.sas_nonce);
     hasher.update(&resp.mac);
     *hasher.finalize().as_bytes()
 }
@@ -400,10 +502,16 @@ fn derive_root_key(
     Zeroizing::new(root)
 }
 
-fn derive_sas(root_key: &[u8; 32]) -> SasCode {
+fn derive_sas(
+    root_key: &[u8; 32],
+    initiator_nonce: &[u8; SAS_NONCE_LEN],
+    responder_nonce: &[u8; SAS_NONCE_LEN],
+) -> SasCode {
     let mut hasher = blake3::Hasher::new();
     hasher.update(KDF_CONTEXT_SAS.as_bytes());
     hasher.update(root_key);
+    hasher.update(initiator_nonce);
+    hasher.update(responder_nonce);
     let mut reader = hasher.finalize_xof();
 
     let mut pool: [u8; SAS_EMOJI.len()] = std::array::from_fn(|index| index as u8);
@@ -440,6 +548,8 @@ pub enum HandshakeError {
     PakeFailed,
     #[error("transcript MAC verification failed")]
     MacMismatch,
+    #[error("SAS nonce does not match its commitment")]
+    CommitmentMismatch,
     #[error("invalid ML-KEM-768 key material")]
     InvalidKemKey,
     #[error("invalid X25519 public key")]
@@ -452,7 +562,7 @@ mod tests {
 
     #[test]
     fn sas_has_six_distinct_emoji_and_six_digits() {
-        let sas = derive_sas(&[0x77u8; 32]);
+        let sas = derive_sas(&[0x77u8; 32], &[1u8; 32], &[2u8; 32]);
         assert_eq!(sas.emoji().len(), SAS_EMOJI_COUNT);
         assert_eq!(sas.digits_string().len(), SAS_DIGITS);
         assert!(sas.digits.iter().all(|digit| *digit < 10));
@@ -465,6 +575,53 @@ mod tests {
         assert!(SasCode::new([0, 0, 2, 3, 4, 5], [0; 6]).is_none());
         assert!(SasCode::new([0, 1, 2, 3, 4, 16], [0; 6]).is_none());
         assert!(SasCode::new([0, 1, 2, 3, 4, 5], [10; 6]).is_none());
+    }
+
+    #[test]
+    fn sas_depends_on_the_root_and_on_both_nonces() {
+        let base = derive_sas(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
+        assert!(!base.ct_eq(&derive_sas(&[9u8; 32], &[2u8; 32], &[3u8; 32])));
+        assert!(!base.ct_eq(&derive_sas(&[1u8; 32], &[9u8; 32], &[3u8; 32])));
+        assert!(!base.ct_eq(&derive_sas(&[1u8; 32], &[2u8; 32], &[9u8; 32])));
+        // Roles are not interchangeable.
+        assert!(!base.ct_eq(&derive_sas(&[1u8; 32], &[3u8; 32], &[2u8; 32])));
+    }
+
+    #[test]
+    fn only_the_committed_nonce_opens_the_handshake() {
+        let key = [5u8; 32];
+        let (initiator, init) = handshake_initiator_start(&key);
+        let (responder, resp) = handshake_responder_respond(&key, &init).expect("respond");
+        let (secrets, reveal) = handshake_initiator_finish(initiator, &resp).expect("finish");
+        // The nonce is not visible before the third message.
+        assert_ne!(init.sas_commitment, reveal.sas_nonce);
+        let done = handshake_responder_finish(responder, &reveal).expect("open");
+        assert!(done.sas.ct_eq(&secrets.sas));
+        assert_eq!(*done.root_key, *secrets.root_key);
+
+        let (_, init) = handshake_initiator_start(&key);
+        let (responder, _) = handshake_responder_respond(&key, &init).expect("respond");
+        assert!(matches!(
+            handshake_responder_finish(responder, &reveal),
+            Err(HandshakeError::CommitmentMismatch)
+        ));
+    }
+
+    #[test]
+    fn commitment_and_nonce_are_covered_by_the_macs() {
+        let key = [5u8; 32];
+        let (initiator, mut init) = handshake_initiator_start(&key);
+        let (_, mut resp) = handshake_responder_respond(&key, &init).expect("respond");
+        init.sas_commitment[0] ^= 1;
+        assert!(matches!(
+            handshake_responder_respond(&key, &init),
+            Err(HandshakeError::MacMismatch)
+        ));
+        resp.sas_nonce[0] ^= 1;
+        assert!(matches!(
+            handshake_initiator_finish(initiator, &resp),
+            Err(HandshakeError::MacMismatch)
+        ));
     }
 
     #[test]

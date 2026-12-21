@@ -22,7 +22,9 @@ cargo build --release -p phantom-app
 ```
 
 1. **Vai online** — Tor boots in RAM and you get a code: a number plus ten
-   words. Give it to the other person over a channel you trust.
+   words, shown in two parts. Dictate part 1 and send part 2 over a different
+   channel: each part alone leaves at least 64 bits unknown. The code works
+   for one connection and expires after 15 minutes.
 2. **Connettiti** — the other person types the code (spaces, case and
    dashes do not matter; Tab completes a word, typos are caught by the
    checksum). The app derives your onion address from the words and finds
@@ -34,9 +36,38 @@ cargo build --release -p phantom-app
    completes the path), `/apri <n>` shows a received file, `Esc` closes the
    room, `F12` is the panic wipe.
 
+### Security features of the terminal app
+
+- **Confirmation under duress.** On the verification page press `C` instead of
+  `S`. Your screen behaves as with `S`, but the other person is warned that
+  you are being forced. During the chat, `/ok` sends the same signal. The keys
+  are not listed on screen, so agree on them beforehand. Someone watching your
+  keyboard, or who has read this page, can still notice.
+- **Rotating verification** (`/verifica`). Three words derived from the current
+  ratchet key change during the conversation. Compare the same turn aloud now
+  and then.
+- **Conversation fingerprint** (`/impronta`). Four words that cover every
+  message and file, in order. They match once both sides have received
+  everything (one side's sent/received counts are the other's swapped).
+- **Observer detection.** The home page lists what could see or record the
+  terminal: tracers, `LD_PRELOAD`, `script`/`asciinema`, tmux/screen, SSH, X11,
+  screen recorders, remote desktops. An empty list means "nothing detected":
+  root-level malware, hardware keyloggers and cameras are invisible to it.
+- **Hide that you use Tor** (`--ponti FILE`). Put bridge lines from
+  <https://bridges.torproject.org> in a file, one per line, and install
+  `lyrebird`, `obfs4proxy` or `snowflake-client` (`--trasporto PROGRAM` sets
+  the path). If the bridges do not start, PHANTOM refuses to run instead of
+  using Tor directly. The transport is a separate program outside the kernel
+  cage, and a censor who knows the bridge address can still recognise it.
+- **Constant background noise** (`--rumore`). The app exchanges constant-rate
+  traffic with itself through Tor, and stops only while a real conversation
+  provides the same rate. This costs about 1.4 GB per day in each direction,
+  plus Tor overhead. It reduces, but does not eliminate, what the timing of
+  your traffic reveals.
+
 How the code-only rendezvous works: the host's onion-service identity key is
-derived from the room code (`RoomCode::onion_identity_seed`, BLAKE3 KDF with
-its own context) and the service runs in Tor restricted-discovery mode with
+derived from the room code (`RoomCode::stretch`: Argon2id with 64 MiB, then a
+BLAKE3 KDF with its own context) and the service runs in Tor restricted-discovery mode with
 the code-derived client-auth key. The joiner computes the same `.onion`
 address and client-auth key from the words. Knowing the address alone is not
 enough to fetch the descriptor, and the tunnel handshake is still keyed by the
