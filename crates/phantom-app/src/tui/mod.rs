@@ -39,6 +39,8 @@ use zeroize::Zeroize;
 
 use crate::app::{load_file, LoadedFile};
 use crate::app_state::{AppEvent, AppState, ChatParty, Screen};
+use crate::cover::CoverTraffic;
+use crate::observers::{Finding, Severity};
 use crate::session::{ProgressStep, SessionEvent, SessionHandle, CODE_TTL};
 
 /// Words shown for a rotating-verification checkpoint.
@@ -46,6 +48,9 @@ pub const CHECKPOINT_WORDS: usize = 3;
 
 /// Words shown for the conversation fingerprint.
 pub const FINGERPRINT_WORDS: usize = 4;
+
+/// Ticks (250 ms each) between two scans for terminal observers.
+pub const OBSERVER_RESCAN_TICKS: u64 = 40;
 
 /// Recent checkpoints kept so two people can find a common turn even when
 /// the fast gears rotate them every few seconds.
@@ -155,6 +160,12 @@ pub struct TuiApp {
     checkpoints: VecDeque<RatchetCheckpoint>,
     /// Latest conversation fingerprint.
     fingerprint: Option<TranscriptFingerprint>,
+    /// What may be watching or recording this terminal.
+    observers: Vec<Finding>,
+    /// Rescan the system for observers periodically.
+    observer_watch: bool,
+    /// Constant background noise (discreet mode).
+    cover: Option<CoverTraffic>,
 }
 
 impl TuiApp {
@@ -185,6 +196,9 @@ impl TuiApp {
             peer_duress: false,
             checkpoints: VecDeque::with_capacity(CHECKPOINT_HISTORY),
             fingerprint: None,
+            observers: Vec::new(),
+            observer_watch: false,
+            cover: None,
         })
     }
 
@@ -260,6 +274,64 @@ impl TuiApp {
     #[must_use]
     pub fn is_sent_file(&self, id: u64) -> bool {
         self.sent_files.contains(&id)
+    }
+
+    /// Turns on constant background noise (`--rumore`).
+    ///
+    /// The slow gear becomes the default for both the noise and the
+    /// conversations, so the two are indistinguishable by volume. Needs a
+    /// running tokio runtime.
+    pub fn enable_cover(&mut self) {
+        if self.demo || self.cover.is_some() {
+            return;
+        }
+        self.state.set_gear(MetronomeGear::Stealth);
+        self.cover = Some(CoverTraffic::start(MetronomeGear::Stealth));
+    }
+
+    /// Background noise, when enabled.
+    #[must_use]
+    pub const fn cover(&self) -> Option<&CoverTraffic> {
+        self.cover.as_ref()
+    }
+
+    /// Findings of the last observer scan, most severe first.
+    #[must_use]
+    pub fn observers(&self) -> &[Finding] {
+        &self.observers
+    }
+
+    /// Something very likely captures this terminal.
+    #[must_use]
+    pub fn observed(&self) -> bool {
+        self.observers
+            .iter()
+            .any(|finding| finding.severity == Severity::Danger)
+    }
+
+    /// Starts watching for observers with the result of a first scan (taken
+    /// at startup); the system is then rescanned every
+    /// [`OBSERVER_RESCAN_TICKS`].
+    pub fn watch_observers(&mut self, initial: Vec<Finding>) {
+        self.observer_watch = true;
+        self.observers = initial;
+    }
+
+    /// Replaces the findings; a *new* danger raises an alarm in the room.
+    pub fn update_observers(&mut self, findings: Vec<Finding>) {
+        let fresh: Vec<String> = findings
+            .iter()
+            .filter(|finding| finding.severity == Severity::Danger)
+            .filter(|finding| !self.observers.iter().any(|old| old.key == finding.key))
+            .map(|finding| finding.message.clone())
+            .collect();
+        self.observers = findings;
+        for message in fresh {
+            if self.state.session_active() {
+                self.system(format!("ALLARME: {message}"));
+            }
+            self.status = format!("Allarme: {message}");
+        }
     }
 
     /// Time left before the published code expires (host side, before a
@@ -844,13 +916,15 @@ impl TuiApp {
     fn start_session(&mut self, code: RoomCode, joining: bool) {
         let (event_tx, event_rx) = mpsc::channel(256);
         let gear = self.state.gear();
+        // Reuse the Tor client of the background noise once it is ready.
+        let shared = self.cover.as_ref().and_then(CoverTraffic::provider);
         self.invalidate_file_loads();
         let session = if self.demo {
             SessionHandle::decoy(code, gear, event_tx)
         } else if joining {
-            SessionHandle::connect_with_code(code, gear, None, event_tx)
+            SessionHandle::connect_with_code(code, gear, shared, event_tx)
         } else {
-            SessionHandle::go_online(code, gear, None, event_tx)
+            SessionHandle::go_online(code, gear, shared, event_tx)
         };
         self.code_deadline = (!joining && !self.demo).then(|| Instant::now() + CODE_TTL);
         self.service_retired = false;
@@ -913,6 +987,9 @@ impl TuiApp {
         self.overlay = None;
         if let Some(session) = self.session.take() {
             session.abort();
+        }
+        if let Some(cover) = &self.cover {
+            cover.resume(self.state.gear());
         }
         self.session_rx = None;
         self.disarm_tripwire();
@@ -983,6 +1060,11 @@ impl TuiApp {
                 }
             }
             SessionEvent::Sas(sas) => {
+                // The real tunnel now sends at its own constant rate. Not
+                // earlier: while waiting for a peer the noise must go on.
+                if let Some(cover) = &self.cover {
+                    cover.pause();
+                }
                 self.state.set_sas(sas);
                 self.status = "Confrontate le parole di verifica.".to_owned();
             }
@@ -1105,6 +1187,9 @@ impl TuiApp {
     /// Heartbeat.
     pub fn on_tick(&mut self) {
         self.state.update(AppEvent::Tick);
+        if self.observer_watch && self.state.heartbeat().is_multiple_of(OBSERVER_RESCAN_TICKS) {
+            self.update_observers(crate::observers::inspect());
+        }
     }
 }
 

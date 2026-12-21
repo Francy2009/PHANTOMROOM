@@ -158,11 +158,12 @@ fn link(previous: &[u8; 32], tag: u8, length: u64, bytes: &[u8]) -> [u8; 32] {
 #[must_use]
 pub fn digest_words(digest: &[u8; 32], count: usize) -> Vec<&'static str> {
     digest
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .take(count)
         .map(|pair| {
-            let index =
-                usize::from(u16::from_le_bytes([pair[0], pair[1]])) % crate::code::WORDLIST_SIZE;
+            let index = usize::from(u16::from_le_bytes(*pair)) % crate::code::WORDLIST_SIZE;
             crate::code::word_at(index).unwrap_or("?")
         })
         .collect()

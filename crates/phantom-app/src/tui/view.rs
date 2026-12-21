@@ -20,6 +20,8 @@ use super::{
     PANIC_FLUSH_DELAY,
 };
 use crate::app_state::{ChatParty, Screen};
+use crate::cover::CoverStatus;
+use crate::observers::Severity;
 use phantom_wasm_cdr::CdrKind;
 
 const ACCENT: Color = Color::Cyan;
@@ -169,6 +171,69 @@ fn tor_badge(app: &TuiApp) -> Span<'static> {
     Span::styled(format!(" {label} "), Style::new().fg(color))
 }
 
+/// State of the constant background noise, when enabled.
+fn cover_badge(app: &TuiApp) -> Option<Span<'static>> {
+    let cover = app.cover()?;
+    let (label, color) = match cover.status() {
+        CoverStatus::Established if cover.is_paused() => ("◐ rumore in pausa", DIM),
+        CoverStatus::Established => ("● rumore", OK),
+        CoverStatus::Starting => ("◐ rumore in avvio", WARN),
+        CoverStatus::Retrying => ("○ rumore assente", DANGER),
+    };
+    Some(Span::styled(format!(" {label} "), Style::new().fg(color)))
+}
+
+/// Whether the network provider can tell that Tor is in use.
+fn bridge_badge() -> Span<'static> {
+    match phantom_net::pluggable::installed_bridges() {
+        Some(setup) if setup.all_obfuscated() => Span::styled(
+            format!(" ● Tor nascosto ({}) ", setup.label()),
+            Style::new().fg(OK),
+        ),
+        Some(_) => Span::styled(" ◐ ponti senza offuscamento ", Style::new().fg(WARN)),
+        None => Span::styled(" ○ Tor visibile ", Style::new().fg(DIM)),
+    }
+}
+
+fn observer_badge(app: &TuiApp) -> Span<'static> {
+    if app.observed() {
+        Span::styled(
+            " ⚠ schermo osservato ",
+            Style::new().fg(Color::Black).bg(DANGER).bold(),
+        )
+    } else if app.observers().is_empty() {
+        badge("schermo", true)
+    } else {
+        Span::styled(
+            format!(" ⚠ {} avvisi ", app.observers().len()),
+            Style::new().fg(WARN),
+        )
+    }
+}
+
+/// Lines describing what may watch this terminal (Home screen).
+fn observer_lines(app: &TuiApp) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if app.observers().is_empty() {
+        return lines;
+    }
+    lines.push(Line::from(Span::styled(
+        "Chi potrebbe vedere questo schermo:",
+        Style::new().bold(),
+    )));
+    for finding in app.observers() {
+        let (mark, color) = match finding.severity {
+            Severity::Danger => ("✘ ", DANGER),
+            Severity::Warning => ("! ", WARN),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(mark, Style::new().fg(color).bold()),
+            Span::styled(finding.message.clone(), Style::new().fg(color)),
+        ]));
+    }
+    lines
+}
+
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let cage = app.cage().is_some_and(|cage| cage.fully_enforced());
     let ram = app
@@ -179,10 +244,13 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Span::styled(" 🧅 PHANTOM ", Style::new().fg(ACCENT).bold()),
         Span::styled("│", Style::new().fg(DIM)),
         tor_badge(app),
+        bridge_badge(),
         badge("RAM protetta", ram),
         badge("kernel", cage),
         badge("USB", app.state().tripwire_armed()),
     ];
+    spans.extend(cover_badge(app));
+    spans.push(observer_badge(app));
     if app.is_demo() {
         spans.push(Span::styled(
             " DEMO (nessuna rete) ",
@@ -243,7 +311,10 @@ fn panel(title: &str) -> Block<'static> {
 }
 
 fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let rect = centered(area, 64, 15);
+    let warnings = observer_lines(app);
+    // Each finding wraps to at most three lines in the 62-column panel.
+    let extra = u16::try_from(warnings.len().saturating_mul(3)).unwrap_or(u16::MAX);
+    let rect = centered(area, 64, 18u16.saturating_add(extra));
     let mut lines = vec![
         Line::from("Comunicazione effimera e cifrata, solo attraverso Tor.").centered(),
         Line::from(Span::styled(
@@ -279,7 +350,20 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
         lines.push(Line::default());
     }
-    frame.render_widget(Paragraph::new(lines).block(panel("PHANTOMROOM")), rect);
+    if phantom_net::pluggable::installed_bridges().is_none() && !app.is_demo() {
+        lines.push(Line::from(Span::styled(
+            "Il tuo provider vede che usi Tor (non cosa dici). Per nasconderlo: phantom --ponti FILE",
+            Style::new().fg(DIM),
+        )));
+        lines.push(Line::default());
+    }
+    lines.extend(warnings);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("PHANTOMROOM"))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
 }
 
 fn spinner(app: &TuiApp) -> &'static str {
@@ -512,6 +596,15 @@ fn draw_verify(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(digits, Style::new().fg(ACCENT).bold())).centered());
+    if app.observed() {
+        lines.push(
+            Line::from(Span::styled(
+                "⚠ questo terminale sembra osservato o registrato (vedi la pagina iniziale)",
+                Style::new().fg(DANGER).bold(),
+            ))
+            .centered(),
+        );
+    }
     lines.push(Line::default());
     let local = app.state().local_sas_confirmed();
     let peer = app.state().peer_sas_confirmed();
@@ -946,6 +1039,27 @@ mod render_tests {
         assert!(screen.contains(&fingerprint.join(" ")), "{screen}");
         assert!(screen.contains("↑3 ↓2"), "{screen}");
         assert!(screen.contains("SOTTO MINACCIA"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn home_lists_observers_and_header_flags_them() {
+        use crate::observers::{assess, Probe};
+
+        let mut app = TuiApp::new(None, false).expect("app");
+        app.state.set_screen(Screen::Home);
+        let probe = Probe {
+            env: vec![("XDG_SESSION_TYPE".to_owned(), "x11".to_owned())],
+            ancestors: vec!["bash".to_owned(), "script".to_owned()],
+            ..Probe::default()
+        };
+        app.watch_observers(assess(&probe));
+        let screen = render(&app);
+        assert!(screen.contains("schermo osservato"), "{screen}");
+        assert!(screen.contains("«script»"), "{screen}");
+        assert!(screen.contains("X11"), "{screen}");
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }

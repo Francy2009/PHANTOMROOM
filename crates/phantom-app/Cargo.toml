@@ -40,3 +40,6 @@ path = "src/main.rs"
 [[bin]]
 name = "phantom"
 path = "src/bin/phantom.rs"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

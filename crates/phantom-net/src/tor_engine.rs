@@ -356,7 +356,7 @@ impl ArtiTorProvider {
     /// Boots Arti with `/dev/shm` state/cache and an in-memory keystore.
     #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
-        let (config, ram_dir) = Self::ram_config()?;
+        let (config, ram_dir) = Self::ram_config(crate::pluggable::installed_bridges())?;
         let client = arti_client::TorClient::create_bootstrapped(config)
             .await
             .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
@@ -371,8 +371,10 @@ impl ArtiTorProvider {
     /// waiting for a bootstrap (key-management tests only). Launching a
     /// service starts a background bootstrap whose outcome is irrelevant.
     #[cfg(all(test, target_os = "linux"))]
-    async fn new_unbootstrapped() -> Result<Self, NetError> {
-        let (config, ram_dir) = Self::ram_config()?;
+    async fn new_unbootstrapped(
+        bridges: Option<&crate::pluggable::BridgeSetup>,
+    ) -> Result<Self, NetError> {
+        let (config, ram_dir) = Self::ram_config(bridges)?;
         let client = arti_client::TorClient::builder()
             .config(config)
             .bootstrap_behavior(arti_client::BootstrapBehavior::OnDemand)
@@ -386,10 +388,12 @@ impl ArtiTorProvider {
         })
     }
 
-    /// Arti configuration with `/dev/shm` state/cache and an ephemeral
-    /// keystore.
+    /// Arti configuration with `/dev/shm` state/cache, an ephemeral
+    /// keystore and, when given, mandatory bridges.
     #[cfg(target_os = "linux")]
-    fn ram_config() -> Result<(arti_client::TorClientConfig, phantom_mem::RamDir), NetError> {
+    fn ram_config(
+        bridges: Option<&crate::pluggable::BridgeSetup>,
+    ) -> Result<(arti_client::TorClientConfig, phantom_mem::RamDir), NetError> {
         install_rustls_provider();
         // A fresh, randomly named 0700 directory on tmpfs. `RamDir::create`
         // fails closed when the path already exists, when `chmod` fails, or
@@ -421,6 +425,12 @@ impl ArtiTorProvider {
             .kind(tor_config::ExplicitOrAuto::Explicit(
                 tor_keymgr::config::ArtiKeystoreKind::Ephemeral,
             ));
+        if let Some(bridges) = bridges {
+            // Fail closed: never fall back to a direct connection.
+            bridges
+                .apply(&mut builder)
+                .map_err(|_| NetError::TransportInit("bridge configuration"))?;
+        }
         let config = builder
             .build()
             .map_err(|_| NetError::TransportInit("arti configuration"))?;
@@ -719,7 +729,7 @@ mod identity_tests {
         if !Path::new("/dev/shm").is_dir() {
             return;
         }
-        let provider = ArtiTorProvider::new_unbootstrapped()
+        let provider = ArtiTorProvider::new_unbootstrapped(None)
             .await
             .expect("offline arti client");
         let seed = [42u8; 32];
@@ -736,6 +746,30 @@ mod identity_tests {
         let removed = provider.forget_onion_service(nickname).expect("forget");
         assert!(removed >= 1, "the identity key must be removed");
         assert_eq!(provider.forget_onion_service(nickname).expect("forget"), 0);
+    }
+
+    /// Arti accepts mandatory bridges behind an unmanaged transport (the
+    /// only kind usable inside the kernel cage) and creates the client.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn client_with_bridges_is_created_offline() {
+        if !Path::new("/dev/shm").is_dir() {
+            return;
+        }
+        let lines = crate::pluggable::parse_bridge_lines(
+            "obfs4 192.0.2.55:38114 316E643333645F6D79216558614D3931657A5F5F \
+             cert=YXJlIGZyZXF1ZW50bHkgZnVsbCBvZiBsaXR0bGUgbWVzc2FnZXMgeW91IGNhbiBmaW5kLg iat-mode=0",
+        )
+        .expect("bridge line");
+        let transports = std::collections::BTreeMap::from([(
+            "obfs4".to_owned(),
+            "127.0.0.1:9".parse().expect("addr"),
+        )]);
+        let setup = crate::pluggable::BridgeSetup::new(lines, transports).expect("setup");
+        let provider = ArtiTorProvider::new_unbootstrapped(Some(&setup))
+            .await
+            .expect("arti client with bridges");
+        drop(provider);
     }
 
     #[test]

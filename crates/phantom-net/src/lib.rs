@@ -16,6 +16,7 @@ pub mod cell;
 pub mod decoy_loop;
 pub mod file_transfer;
 pub mod isochronous;
+pub mod pluggable;
 pub mod quorum_rv;
 pub mod tcp_transport;
 pub mod tor_engine;

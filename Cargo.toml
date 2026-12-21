@@ -53,6 +53,8 @@ arti-client = { version = "0.48", default-features = false, features = [
     "experimental-api",
     "ephemeral-keystore",
     "restricted-discovery",
+    "bridge-client",
+    "pt-client",
     "tokio",
     "rustls",
 ] }

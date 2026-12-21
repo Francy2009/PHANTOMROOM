@@ -6,7 +6,9 @@
 
 pub mod app;
 pub mod app_state;
+pub mod cover;
 pub mod hardening;
+pub mod observers;
 pub mod session;
 pub mod tui;
 pub mod views;

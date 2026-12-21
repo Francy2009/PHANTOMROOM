@@ -285,3 +285,43 @@ async fn rejected_attempt_and_expiry_are_reported() {
     assert!(app.state().room_code().is_none());
     assert!(app.status().contains("scaduto"));
 }
+
+#[tokio::test]
+async fn a_new_observer_raises_an_alarm_once() {
+    use crate::observers::{Finding, Severity};
+
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.watch_observers(Vec::new());
+    assert!(!app.observed());
+    let tracer = Finding {
+        key: "tracer:99".to_owned(),
+        severity: Severity::Danger,
+        message: "tracciato".to_owned(),
+    };
+    let x11 = Finding {
+        key: "display:x11".to_owned(),
+        severity: Severity::Warning,
+        message: "x11".to_owned(),
+    };
+    app.update_observers(vec![x11.clone()]);
+    assert!(
+        app.state().chat().is_empty(),
+        "warnings do not raise alarms"
+    );
+    app.update_observers(vec![tracer.clone(), x11.clone()]);
+    assert!(app.observed());
+    assert!(app.status().starts_with("Allarme"));
+    let alarms = |app: &TuiApp| {
+        app.state()
+            .chat()
+            .iter()
+            .filter(|line| line.text().starts_with("ALLARME"))
+            .count()
+    };
+    assert_eq!(alarms(&app), 1);
+    // The same tracer on the next scan is not reported again.
+    app.update_observers(vec![tracer, x11]);
+    assert_eq!(alarms(&app), 1);
+    app.leave_room();
+}
