@@ -22,6 +22,7 @@ pub mod handshake;
 pub mod pow;
 pub mod pq_ratchet;
 pub mod shamir;
+pub mod transcript;
 
 pub use code::{CodeError, RoomCode};
 pub use handshake::{
@@ -29,5 +30,7 @@ pub use handshake::{
     TorClientAuth,
 };
 pub use pow::{PowError, PowProof};
-pub use pq_ratchet::{DecryptOutcome, PqDoubleRatchet, RatchetCell, RatchetError};
+pub use pq_ratchet::{
+    DecryptOutcome, PqDoubleRatchet, RatchetCell, RatchetCheckpoint, RatchetError,
+};
 pub use shamir::ShamirError;

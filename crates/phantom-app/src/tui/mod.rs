@@ -17,14 +17,16 @@
 
 mod view;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use phantom_crypto::code::{word_index, words_with_prefix};
 use phantom_crypto::handshake::SasCode;
-use phantom_crypto::RoomCode;
+use phantom_crypto::transcript::{digest_words, TranscriptFingerprint};
+use phantom_crypto::{RatchetCheckpoint, RoomCode};
 use phantom_mem::CageReport;
 use phantom_net::MetronomeGear;
 use phantom_tripwire::{
@@ -37,7 +39,17 @@ use zeroize::Zeroize;
 
 use crate::app::{load_file, LoadedFile};
 use crate::app_state::{AppEvent, AppState, ChatParty, Screen};
-use crate::session::{ProgressStep, SessionEvent, SessionHandle};
+use crate::session::{ProgressStep, SessionEvent, SessionHandle, CODE_TTL};
+
+/// Words shown for a rotating-verification checkpoint.
+pub const CHECKPOINT_WORDS: usize = 3;
+
+/// Words shown for the conversation fingerprint.
+pub const FINGERPRINT_WORDS: usize = 4;
+
+/// Recent checkpoints kept so two people can find a common turn even when
+/// the fast gears rotate them every few seconds.
+pub const CHECKPOINT_HISTORY: usize = 8;
 
 /// Italian names of the SAS emoji, index-aligned with
 /// [`phantom_crypto::handshake::SAS_EMOJI`].
@@ -133,6 +145,16 @@ pub struct TuiApp {
     load_epoch: u64,
     /// Files this side sent, by vault id (for the file list).
     sent_files: Vec<u64>,
+    /// When the published code stops being accepted (host side only).
+    code_deadline: Option<Instant>,
+    /// The one-shot onion service was stopped and its keys wiped.
+    service_retired: bool,
+    /// The peer covertly confirmed under duress.
+    peer_duress: bool,
+    /// Recent rotating-verification checkpoints, newest last.
+    checkpoints: VecDeque<RatchetCheckpoint>,
+    /// Latest conversation fingerprint.
+    fingerprint: Option<TranscriptFingerprint>,
 }
 
 impl TuiApp {
@@ -158,6 +180,11 @@ impl TuiApp {
             file_loads: JoinSet::new(),
             load_epoch: 0,
             sent_files: Vec::new(),
+            code_deadline: None,
+            service_retired: false,
+            peer_duress: false,
+            checkpoints: VecDeque::with_capacity(CHECKPOINT_HISTORY),
+            fingerprint: None,
         })
     }
 
@@ -233,6 +260,58 @@ impl TuiApp {
     #[must_use]
     pub fn is_sent_file(&self, id: u64) -> bool {
         self.sent_files.contains(&id)
+    }
+
+    /// Time left before the published code expires (host side, before a
+    /// peer authenticated).
+    #[must_use]
+    pub fn code_time_left(&self) -> Option<Duration> {
+        if self.service_retired {
+            return None;
+        }
+        self.code_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// The one-shot onion service has been retired.
+    #[must_use]
+    pub const fn service_retired(&self) -> bool {
+        self.service_retired
+    }
+
+    /// The peer confirmed under duress.
+    #[must_use]
+    pub const fn peer_duress(&self) -> bool {
+        self.peer_duress
+    }
+
+    /// Latest rotating-verification checkpoint: `(turn, words)`.
+    #[must_use]
+    pub fn checkpoint_words(&self) -> Option<(u64, Vec<&'static str>)> {
+        self.checkpoints.back().map(checkpoint_words)
+    }
+
+    /// Latest conversation fingerprint: `(sent, received, words)`.
+    #[must_use]
+    pub fn fingerprint_words(&self) -> Option<(u64, u64, Vec<&'static str>)> {
+        let fingerprint = self.fingerprint.as_ref()?;
+        // The joiner is the responder, the host the initiator.
+        let (sent, received) = if self.state.is_joining() {
+            (
+                fingerprint.responder_to_initiator,
+                fingerprint.initiator_to_responder,
+            )
+        } else {
+            (
+                fingerprint.initiator_to_responder,
+                fingerprint.responder_to_initiator,
+            )
+        };
+        Some((
+            sent,
+            received,
+            digest_words(&fingerprint.digest, FINGERPRINT_WORDS),
+        ))
     }
 
     /// Live hint for the code being typed.
@@ -447,15 +526,12 @@ impl TuiApp {
 
     fn on_verify_key(&mut self, key: KeyEvent) -> Flow {
         match key.code {
-            KeyCode::Char('s' | 'S' | 'y' | 'Y') | KeyCode::Enter => {
-                if !self.state.local_sas_confirmed() {
-                    self.state.update(AppEvent::SasConfirmed);
-                    if let Some(session) = &self.session {
-                        let _ = session.confirm_sas();
-                    }
-                    self.enter_chat_if_ready();
-                }
+            // `C` is the covert duress confirmation. It is deliberately not
+            // shown on screen: locally it behaves exactly like `S`.
+            KeyCode::Char(character @ ('s' | 'S' | 'y' | 'Y' | 'c' | 'C')) => {
+                self.confirm_sas(matches!(character, 'c' | 'C'));
             }
+            KeyCode::Enter => self.confirm_sas(false),
             KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                 self.leave_room();
                 self.status =
@@ -464,6 +540,21 @@ impl TuiApp {
             _ => {}
         }
         Flow::Continue
+    }
+
+    fn confirm_sas(&mut self, duress: bool) {
+        if self.state.local_sas_confirmed() {
+            return;
+        }
+        self.state.update(AppEvent::SasConfirmed);
+        if let Some(session) = &self.session {
+            let _ = if duress {
+                session.confirm_sas_under_duress()
+            } else {
+                session.confirm_sas()
+            };
+        }
+        self.enter_chat_if_ready();
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) -> Flow {
@@ -536,6 +627,23 @@ impl TuiApp {
                     self.set_gear(argument);
                     Flow::Continue
                 }
+                // Covert duress signal during the conversation. The local
+                // echo is a bare tick, so a shoulder-surfer learns nothing.
+                "ok" => {
+                    if let Some(session) = &self.session {
+                        let _ = session.confirm_sas_under_duress();
+                    }
+                    self.system("✓");
+                    Flow::Continue
+                }
+                "verifica" | "verify" => {
+                    self.show_checkpoints();
+                    Flow::Continue
+                }
+                "impronta" | "fingerprint" => {
+                    self.show_fingerprint();
+                    Flow::Continue
+                }
                 "aiuto" | "help" | "?" => {
                     self.overlay = Some(Overlay::Help);
                     Flow::Continue
@@ -558,6 +666,36 @@ impl TuiApp {
             Err(error) => self.system(format!("Invio non riuscito: {error}")),
         }
         Flow::Continue
+    }
+
+    fn show_checkpoints(&mut self) {
+        if self.checkpoints.is_empty() {
+            self.system("Nessuna verifica a rotazione ancora disponibile.");
+            return;
+        }
+        let rows: Vec<String> = self
+            .checkpoints
+            .iter()
+            .map(|checkpoint| {
+                let (turn, words) = checkpoint_words(checkpoint);
+                format!("turno {turn}: {}", words.join(" "))
+            })
+            .collect();
+        self.system(format!(
+            "Verifica a rotazione: leggete a voce un turno che vedete entrambi.\n{}",
+            rows.join("\n")
+        ));
+    }
+
+    fn show_fingerprint(&mut self) {
+        match self.fingerprint_words() {
+            Some((sent, received, words)) => self.system(format!(
+                "Impronta della conversazione: {}  (inviati {sent}, ricevuti {received}). \
+                 Coincide con quella dell'altra persona quando i suoi numeri sono invertiti.",
+                words.join(" ")
+            )),
+            None => self.system("Impronta: nessun messaggio o file scambiato finora."),
+        }
     }
 
     fn clear_chat_input(&mut self) {
@@ -710,10 +848,15 @@ impl TuiApp {
         let session = if self.demo {
             SessionHandle::decoy(code, gear, event_tx)
         } else if joining {
-            SessionHandle::connect_with_code(code, gear, event_tx)
+            SessionHandle::connect_with_code(code, gear, None, event_tx)
         } else {
-            SessionHandle::go_online(code, gear, event_tx)
+            SessionHandle::go_online(code, gear, None, event_tx)
         };
+        self.code_deadline = (!joining && !self.demo).then(|| Instant::now() + CODE_TTL);
+        self.service_retired = false;
+        self.peer_duress = false;
+        self.checkpoints.clear();
+        self.fingerprint = None;
         self.session = Some(session);
         self.session_rx = Some(event_rx);
         self.state.set_session_active(true);
@@ -779,6 +922,11 @@ impl TuiApp {
         self.peer_connected = false;
         self.chat_scroll = 0;
         self.status.zeroize();
+        self.code_deadline = None;
+        self.service_retired = false;
+        self.peer_duress = false;
+        self.checkpoints.clear();
+        self.fingerprint = None;
     }
 
     fn invalidate_file_loads(&mut self) {
@@ -799,6 +947,41 @@ impl TuiApp {
                 self.status = "Richiesta di connessione in arrivo: verifica in corso…".to_owned();
             }
             SessionEvent::Listening(_) | SessionEvent::TorHostReady { .. } => {}
+            SessionEvent::PeerRejected(_) => {
+                self.peer_connected = false;
+                self.status = "Un tentativo di connessione non conosceva il codice ed è stato \
+                               rifiutato. Il codice resta valido."
+                    .to_owned();
+            }
+            SessionEvent::ServiceRetired => {
+                self.service_retired = true;
+                self.code_deadline = None;
+            }
+            SessionEvent::CodeExpired => {
+                self.leave_room();
+                self.status = format!(
+                    "Il codice è scaduto ({} minuti senza connessioni) ed è stato cancellato. \
+                     Vai online di nuovo per averne uno nuovo.",
+                    CODE_TTL.as_secs() / 60
+                );
+            }
+            SessionEvent::PeerDuress => {
+                self.peer_duress = true;
+                self.system(
+                    "⚠ ATTENZIONE: l'altra persona ha confermato SOTTO MINACCIA. Qualcuno \
+                     potrebbe controllarla o leggere il suo schermo. Comportati normalmente \
+                     e non scrivere nulla di compromettente.",
+                );
+            }
+            SessionEvent::Transcript(fingerprint) => self.fingerprint = Some(fingerprint),
+            SessionEvent::Checkpoint(checkpoint) => {
+                if self.checkpoints.back() != Some(&checkpoint) {
+                    if self.checkpoints.len() == CHECKPOINT_HISTORY {
+                        self.checkpoints.pop_front();
+                    }
+                    self.checkpoints.push_back(checkpoint);
+                }
+            }
             SessionEvent::Sas(sas) => {
                 self.state.set_sas(sas);
                 self.status = "Confrontate le parole di verifica.".to_owned();
@@ -923,6 +1106,15 @@ impl TuiApp {
     pub fn on_tick(&mut self) {
         self.state.update(AppEvent::Tick);
     }
+}
+
+/// Turn number and words of a rotating-verification checkpoint.
+#[must_use]
+pub fn checkpoint_words(checkpoint: &RatchetCheckpoint) -> (u64, Vec<&'static str>) {
+    (
+        checkpoint.generation / phantom_crypto::pq_ratchet::CHECKPOINT_EVERY_GENERATIONS,
+        digest_words(&checkpoint.fingerprint, CHECKPOINT_WORDS),
+    )
 }
 
 /// Number of fields of a complete code (slot + words).

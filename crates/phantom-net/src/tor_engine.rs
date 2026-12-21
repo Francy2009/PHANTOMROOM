@@ -356,6 +356,40 @@ impl ArtiTorProvider {
     /// Boots Arti with `/dev/shm` state/cache and an in-memory keystore.
     #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
+        let (config, ram_dir) = Self::ram_config()?;
+        let client = arti_client::TorClient::create_bootstrapped(config)
+            .await
+            .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
+        Ok(Self {
+            client,
+            isolation: Mutex::new(HashMap::new()),
+            _ram_dir: ram_dir,
+        })
+    }
+
+    /// Same RAM-only configuration as [`ArtiTorProvider::new`] without
+    /// waiting for a bootstrap (key-management tests only). Launching a
+    /// service starts a background bootstrap whose outcome is irrelevant.
+    #[cfg(all(test, target_os = "linux"))]
+    async fn new_unbootstrapped() -> Result<Self, NetError> {
+        let (config, ram_dir) = Self::ram_config()?;
+        let client = arti_client::TorClient::builder()
+            .config(config)
+            .bootstrap_behavior(arti_client::BootstrapBehavior::OnDemand)
+            .create_unbootstrapped_async()
+            .await
+            .map_err(|_| NetError::TransportInit("arti client"))?;
+        Ok(Self {
+            client,
+            isolation: Mutex::new(HashMap::new()),
+            _ram_dir: ram_dir,
+        })
+    }
+
+    /// Arti configuration with `/dev/shm` state/cache and an ephemeral
+    /// keystore.
+    #[cfg(target_os = "linux")]
+    fn ram_config() -> Result<(arti_client::TorClientConfig, phantom_mem::RamDir), NetError> {
         install_rustls_provider();
         // A fresh, randomly named 0700 directory on tmpfs. `RamDir::create`
         // fails closed when the path already exists, when `chmod` fails, or
@@ -365,8 +399,17 @@ impl ArtiTorProvider {
             .map_err(|_| NetError::TransportInit("state directory"))?;
         let state = ram_dir.join("state");
         let cache = ram_dir.join("cache");
-        std::fs::create_dir(&state).map_err(|_| NetError::TransportInit("state directory"))?;
-        std::fs::create_dir(&cache).map_err(|_| NetError::TransportInit("cache directory"))?;
+        // 0700 explicitly: with the common umask 022 a plain `create_dir`
+        // yields 0755, which Arti's permission checks (fs-mistrust) reject.
+        let private_dir = |path: &Path, what: &'static str| {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .map_err(|_| NetError::TransportInit(what))
+        };
+        private_dir(&state, "state directory")?;
+        private_dir(&cache, "cache directory")?;
 
         let mut builder =
             arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
@@ -381,14 +424,7 @@ impl ArtiTorProvider {
         let config = builder
             .build()
             .map_err(|_| NetError::TransportInit("arti configuration"))?;
-        let client = arti_client::TorClient::create_bootstrapped(config)
-            .await
-            .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
-        Ok(Self {
-            client,
-            isolation: Mutex::new(HashMap::new()),
-            _ram_dir: ram_dir,
-        })
+        Ok((config, ram_dir))
     }
 
     /// Non-Linux hosts have no guaranteed RAM-backed filesystem, so the real
@@ -484,6 +520,39 @@ impl ArtiTorProvider {
                 }
             };
         Ok(OnionService { running, requests })
+    }
+
+    /// Removes every key the onion service `nickname` left in the in-RAM
+    /// keystore (identity, blinded identities, descriptor signing keys).
+    ///
+    /// Call it after the service handle has been dropped, so a code-derived
+    /// identity does not outlive its one-shot use. Returns how many entries
+    /// were removed.
+    pub fn forget_onion_service(&self, nickname: &str) -> Result<usize, NetError> {
+        let keymgr = self
+            .client
+            .keymgr()
+            .map_err(|_| NetError::TransportInit("keymgr unavailable"))?;
+        let needle = format!("hss/{nickname}/");
+        let entries = keymgr
+            .list()
+            .map_err(|_| NetError::TransportInit("keystore listing"))?;
+        let mut removed = 0usize;
+        for entry in entries.into_iter().flatten() {
+            let matches = entry
+                .key_path()
+                .arti()
+                .is_some_and(|path| path.to_string().starts_with(&needle));
+            if matches
+                && keymgr
+                    .remove_entry(&entry)
+                    .map_err(|_| NetError::TransportInit("keystore removal"))?
+                    .is_some()
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Returns the isolation token for `endpoint`, creating it on first use.
@@ -643,6 +712,31 @@ impl TransportProvider for ArtiTorProvider {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launched_identity_matches_derived_address_and_is_forgotten() {
+        if !Path::new("/dev/shm").is_dir() {
+            return;
+        }
+        let provider = ArtiTorProvider::new_unbootstrapped()
+            .await
+            .expect("offline arti client");
+        let seed = [42u8; 32];
+        let auth = phantom_crypto::handshake::derive_tor_client_auth(&[9u8; 32]);
+        let nickname = "phantom-test-identity";
+        let mut service = provider
+            .launch_onion_service_with_identity(nickname, Some(&auth), &seed)
+            .await
+            .expect("launch");
+        let address = service.wait_for_address().await.expect("address");
+        assert_eq!(address, onion_address_from_seed(&seed));
+        drop(service);
+
+        let removed = provider.forget_onion_service(nickname).expect("forget");
+        assert!(removed >= 1, "the identity key must be removed");
+        assert_eq!(provider.forget_onion_service(nickname).expect("forget"), 0);
+    }
 
     #[test]
     fn onion_address_is_deterministic_v3() {

@@ -93,6 +93,17 @@ pub const KDF_CONTEXT_CHAIN_SEED: &str = "phantomroom 2026 ratchet chain seed v1
 /// Domain separation context for the re-key transcript.
 pub const KDF_CONTEXT_REKEY_TRANSCRIPT: &str = "phantomroom 2026 ratchet rekey transcript v1";
 
+/// Domain separation context for the rotating human verification code.
+pub const KDF_CONTEXT_CHECKPOINT: &str = "phantomroom 2026 rotating verification v1";
+
+/// A rotating-verification checkpoint is published every this many re-keys.
+///
+/// Both peers advance `generation` through the same deterministic sequence of
+/// root keys, so checkpoint `g` is identical on both sides unless the root
+/// keys diverged (e.g. a man-in-the-middle of a re-key after a state
+/// compromise, or of the initial handshake when the SAS check was skipped).
+pub const CHECKPOINT_EVERY_GENERATIONS: u64 = 8;
+
 /// Maximum out-of-order message keys retained per receive chain.
 pub const MAX_SKIPPED_MESSAGE_KEYS: usize = 32;
 
@@ -342,6 +353,30 @@ pub struct DecryptOutcome {
     pub outgoing: Vec<Vec<u8>>,
 }
 
+/// Fingerprint of the ratchet root at a checkpoint generation.
+///
+/// Only a one-way digest of the root key leaves the ratchet: it is safe to
+/// render a few words of it on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RatchetCheckpoint {
+    /// Generation (number of completed re-keys) of this checkpoint.
+    pub generation: u64,
+    /// `BLAKE3-KDF(KDF_CONTEXT_CHECKPOINT, root_key || generation_le)`.
+    pub fingerprint: [u8; 32],
+}
+
+impl RatchetCheckpoint {
+    fn derive(root_key: &[u8; 32], generation: u64) -> Self {
+        let mut material = Zeroizing::new([0u8; 40]);
+        material[..32].copy_from_slice(root_key);
+        material[32..].copy_from_slice(&generation.to_le_bytes());
+        Self {
+            generation,
+            fingerprint: blake3::derive_key(KDF_CONTEXT_CHECKPOINT, &material[..]),
+        }
+    }
+}
+
 /// Continuous PQ double ratchet.
 pub struct PqDoubleRatchet {
     role: Role,
@@ -353,6 +388,8 @@ pub struct PqDoubleRatchet {
     last_rekey: Instant,
     pending_rekey: Option<InitiatorRekey>,
     pending_activation: Option<PendingActivation>,
+    checkpoint: RatchetCheckpoint,
+    checkpoint_fresh: bool,
 }
 
 impl PqDoubleRatchet {
@@ -379,6 +416,7 @@ impl PqDoubleRatchet {
             &handshake_root[..],
         ));
         let (send_key, recv_key) = initial_chain_keys(&chain_seed, role);
+        let checkpoint = RatchetCheckpoint::derive(&rekey_root, 0);
         Self {
             role,
             root_key: rekey_root,
@@ -389,6 +427,24 @@ impl PqDoubleRatchet {
             last_rekey: Instant::now(),
             pending_rekey: None,
             pending_activation: None,
+            checkpoint,
+            checkpoint_fresh: true,
+        }
+    }
+
+    /// Latest rotating-verification checkpoint.
+    #[must_use]
+    pub const fn checkpoint(&self) -> RatchetCheckpoint {
+        self.checkpoint
+    }
+
+    /// Returns the checkpoint once each time a new one is reached.
+    pub fn take_new_checkpoint(&mut self) -> Option<RatchetCheckpoint> {
+        if self.checkpoint_fresh {
+            self.checkpoint_fresh = false;
+            Some(self.checkpoint)
+        } else {
+            None
         }
     }
 
@@ -490,6 +546,10 @@ impl PqDoubleRatchet {
         self.recv.switch_to(ChainState::new(recv_key));
         self.root_key = activation.root_key;
         self.generation = self.generation.wrapping_add(1);
+        if self.generation.is_multiple_of(CHECKPOINT_EVERY_GENERATIONS) {
+            self.checkpoint = RatchetCheckpoint::derive(&self.root_key, self.generation);
+            self.checkpoint_fresh = true;
+        }
         self.cells_since_rekey = 0;
         self.last_rekey = Instant::now();
     }
@@ -799,6 +859,68 @@ mod tests {
         );
         assert_eq!(joiner.recv.primary.state.index, 0);
         assert!(joiner.recv.primary.skipped.is_empty());
+    }
+
+    /// Runs one complete re-key cycle between `host` and `joiner`.
+    fn rekey_once(host: &mut PqDoubleRatchet, joiner: &mut PqDoubleRatchet) {
+        host.cells_since_rekey = REKEY_INTERVAL_CELLS;
+        let cell = RatchetCell::new(CELL_CHAT_MSG, 0, b"tick".to_vec()).expect("cell");
+        let wires = host.encrypt(&cell).expect("encrypt");
+        assert_eq!(wires.len(), 2, "re-key init + data");
+        let init = joiner.decrypt(&wires[0]).expect("rekey init");
+        let response = init.outgoing[0].clone();
+        joiner.decrypt(&wires[1]).expect("data");
+        host.decrypt(&response).expect("rekey response");
+        assert!(joiner.control_sent(&response));
+    }
+
+    #[test]
+    fn rotating_checkpoints_match_between_honest_peers() {
+        let root = [0x5au8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        let first = host.take_new_checkpoint().expect("generation 0");
+        assert_eq!(first.generation, 0);
+        assert_eq!(Some(first), joiner.take_new_checkpoint());
+        assert_eq!(host.take_new_checkpoint(), None, "returned once");
+
+        let mut seen = vec![first];
+        for _ in 0..(2 * CHECKPOINT_EVERY_GENERATIONS) {
+            rekey_once(&mut host, &mut joiner);
+            assert_eq!(host.generation(), joiner.generation());
+            let from_host = host.take_new_checkpoint();
+            let from_joiner = joiner.take_new_checkpoint();
+            assert_eq!(from_host, from_joiner);
+            if host
+                .generation()
+                .is_multiple_of(CHECKPOINT_EVERY_GENERATIONS)
+            {
+                seen.push(from_host.expect("checkpoint generation"));
+            } else {
+                assert!(from_host.is_none());
+            }
+        }
+        assert_eq!(
+            seen.iter().map(|c| c.generation).collect::<Vec<_>>(),
+            vec![
+                0,
+                CHECKPOINT_EVERY_GENERATIONS,
+                2 * CHECKPOINT_EVERY_GENERATIONS
+            ]
+        );
+        assert_ne!(seen[0].fingerprint, seen[1].fingerprint);
+        assert_ne!(seen[1].fingerprint, seen[2].fingerprint);
+    }
+
+    #[test]
+    fn diverged_roots_give_different_checkpoints() {
+        let host = PqDoubleRatchet::new_initiator([1u8; 32]);
+        let joiner = PqDoubleRatchet::new_responder([2u8; 32]);
+        assert_eq!(host.checkpoint().generation, joiner.checkpoint().generation);
+        assert_ne!(
+            host.checkpoint().fingerprint,
+            joiner.checkpoint().fingerprint
+        );
     }
 
     #[test]

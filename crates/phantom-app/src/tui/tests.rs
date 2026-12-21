@@ -184,3 +184,104 @@ fn path_completion_extends_a_unique_prefix() {
     let completed = complete_path(&format!("{dir}/Cargo.to"));
     assert_eq!(completed, format!("{dir}/Cargo.toml"));
 }
+
+async fn pump_until(app: &mut TuiApp, mut done: impl FnMut(&TuiApp) -> bool) {
+    while !done(app) {
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.session_rx().expect("rx").recv(),
+        )
+        .await
+        .expect("timeout")
+        .expect("event");
+        app.on_session_event(event);
+    }
+}
+
+#[tokio::test]
+async fn hidden_duress_key_confirms_like_a_normal_key() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    pump_until(&mut app, |app| app.screen() == Screen::Verify).await;
+    // `C` is the covert duress confirmation: locally it must be
+    // indistinguishable from `S`.
+    app.on_event(&key(KeyCode::Char('C')));
+    assert!(app.state().local_sas_confirmed());
+    pump_until(&mut app, |app| app.screen() == Screen::Chat).await;
+    assert!(!app.peer_duress(), "the decoy peer confirms normally");
+
+    // The ratchet publishes its first checkpoint; the transcript starts
+    // with the first chat line.
+    pump_until(&mut app, |app| app.checkpoint_words().is_some()).await;
+    let (turn, words) = app.checkpoint_words().expect("checkpoint");
+    assert_eq!(turn, 0);
+    assert_eq!(words.len(), CHECKPOINT_WORDS);
+    assert!(app.fingerprint_words().is_none());
+    type_text(&mut app, "ciao");
+    app.on_event(&key(KeyCode::Enter));
+    pump_until(&mut app, |app| app.fingerprint_words().is_some()).await;
+    let (sent, received, words) = app.fingerprint_words().expect("fingerprint");
+    assert_eq!((sent, received), (1, 0));
+    assert_eq!(words.len(), FINGERPRINT_WORDS);
+
+    // `/ok` re-sends the duress flag mid-conversation; the local echo is a
+    // bare tick and nothing else.
+    let before = app.state().chat().len();
+    type_text(&mut app, "/ok");
+    app.on_event(&key(KeyCode::Enter));
+    let added: Vec<_> = app.state().chat()[before..]
+        .iter()
+        .map(|line| line.text().to_owned())
+        .collect();
+    assert_eq!(added, ["✓"]);
+    app.leave_room();
+}
+
+#[tokio::test]
+async fn peer_duress_is_shown_and_cleared_with_the_room() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(SessionEvent::PeerDuress);
+    assert!(app.peer_duress());
+    assert!(app
+        .state()
+        .chat()
+        .iter()
+        .any(|line| line.text().contains("SOTTO MINACCIA")));
+    app.leave_room();
+    assert!(!app.peer_duress());
+}
+
+#[tokio::test]
+async fn checkpoint_history_is_bounded_and_deduplicated() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    let checkpoint = |generation: u64| RatchetCheckpoint {
+        generation,
+        fingerprint: [u8::try_from(generation % 256).expect("byte"); 32],
+    };
+    for turn in 0..20u64 {
+        let value = checkpoint(turn * 8);
+        app.on_session_event(SessionEvent::Checkpoint(value));
+        app.on_session_event(SessionEvent::Checkpoint(value));
+    }
+    assert_eq!(app.checkpoints.len(), CHECKPOINT_HISTORY);
+    assert_eq!(app.checkpoint_words().expect("latest").0, 19);
+    assert_eq!(app.checkpoints.front().expect("oldest").generation, 12 * 8);
+}
+
+#[tokio::test]
+async fn rejected_attempt_and_expiry_are_reported() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(SessionEvent::PeerConnected);
+    assert!(app.peer_connected());
+    app.on_session_event(SessionEvent::PeerRejected("handshake".to_owned()));
+    assert!(!app.peer_connected());
+    assert_eq!(app.screen(), Screen::Room);
+
+    app.on_session_event(SessionEvent::CodeExpired);
+    assert_eq!(app.screen(), Screen::Home);
+    assert!(app.state().room_code().is_none());
+    assert!(app.status().contains("scaduto"));
+}

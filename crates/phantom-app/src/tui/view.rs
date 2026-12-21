@@ -291,29 +291,37 @@ fn code_lines(app: &TuiApp) -> Vec<Line<'static>> {
     let Some(code) = app.state().room_code() else {
         return Vec::new();
     };
-    let words = code.word_strings();
-    let mut lines = vec![Line::from(vec![
-        Span::styled("numero  ", Style::new().fg(DIM)),
-        Span::styled(code.slot().to_string(), Style::new().fg(ACCENT).bold()),
-    ])
-    .centered()];
-    for row in words.chunks(5).enumerate() {
-        let (row_index, chunk) = row;
-        let mut spans = Vec::new();
-        for (offset, word) in chunk.iter().enumerate() {
-            let number = row_index * 5 + offset + 1;
-            spans.push(Span::styled(format!("{number:>2}."), Style::new().fg(DIM)));
-            spans.push(Span::styled(
-                format!("{word:<11}"),
-                Style::new().fg(Color::White).bold(),
-            ));
-        }
-        lines.push(Line::from(spans).centered());
-    }
+    let (first, second) = code.halves();
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("parte 1 ", Style::new().fg(ACCENT).bold()),
+            Span::styled("· dettala a voce", Style::new().fg(DIM)),
+        ])
+        .centered(),
+        Line::from(Span::styled(
+            first.to_string(),
+            Style::new().fg(Color::White).bold(),
+        ))
+        .centered(),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("parte 2 ", Style::new().fg(ACCENT).bold()),
+            Span::styled(
+                "· mandala per un altro canale (messaggio, biglietto)",
+                Style::new().fg(DIM),
+            ),
+        ])
+        .centered(),
+        Line::from(Span::styled(
+            second.to_string(),
+            Style::new().fg(Color::White).bold(),
+        ))
+        .centered(),
+    ];
     lines.push(Line::default());
     lines.push(
         Line::from(Span::styled(
-            format!("{} {}", code.slot(), words.join(" ")),
+            "Chi intercetta un solo canale non ha abbastanza parole per trovarti.",
             Style::new().fg(DIM),
         ))
         .centered(),
@@ -321,8 +329,13 @@ fn code_lines(app: &TuiApp) -> Vec<Line<'static>> {
     lines
 }
 
+fn format_left(left: Duration) -> String {
+    let seconds = left.as_secs();
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
 fn draw_waiting(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let rect = centered(area, 92, 17);
+    let rect = centered(area, 92, 18);
     let mut lines = Vec::new();
     if app.is_joining() {
         lines.push(Line::default());
@@ -387,21 +400,19 @@ fn draw_waiting(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     lines.push(Line::default());
     lines.extend(code_lines(app));
-    lines.push(Line::default());
-    lines.push(
-        Line::from(Span::styled(
-            "Dettalo o fallo avere all'altra persona in modo sicuro.",
-            Style::new().fg(DIM),
-        ))
-        .centered(),
-    );
-    lines.push(
-        Line::from(Span::styled(
-            "Chi ha queste parole può trovarti: non pubblicarle.",
-            Style::new().fg(DIM),
-        ))
-        .centered(),
-    );
+    if let Some(left) = app.code_time_left() {
+        lines.push(
+            Line::from(vec![
+                Span::styled("il codice scade tra ", Style::new().fg(DIM)),
+                Span::styled(format_left(left), Style::new().fg(WARN).bold()),
+                Span::styled(
+                    " · vale per una sola connessione, poi l'indirizzo viene cancellato",
+                    Style::new().fg(DIM),
+                ),
+            ])
+            .centered(),
+        );
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .block(panel("Vai online"))
@@ -649,12 +660,68 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         format!("velocità: {}", gear_label(app.state().gear())),
         Style::new().fg(DIM),
     )));
+    side_lines.extend(verification_lines(app));
     frame.render_widget(
         Paragraph::new(side_lines)
             .block(panel("Stanza"))
             .wrap(Wrap { trim: false }),
         side,
     );
+}
+
+/// Duress banner, rotating verification and conversation fingerprint.
+fn verification_lines(app: &TuiApp) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if app.peer_duress() {
+        lines.push(Line::default());
+        let banner = Style::new().fg(Color::Black).bg(DANGER).bold();
+        lines.push(Line::from(Span::styled(" ⚠ L'ALTRA PERSONA È  ", banner)));
+        lines.push(Line::from(Span::styled("   SOTTO MINACCIA     ", banner)));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Verifica a rotazione",
+        Style::new().bold(),
+    )));
+    match app.checkpoint_words() {
+        Some((turn, words)) => {
+            lines.push(Line::from(Span::styled(
+                format!("turno {turn}"),
+                Style::new().fg(DIM),
+            )));
+            lines.push(Line::from(Span::styled(
+                words.join(" "),
+                Style::new().fg(ACCENT),
+            )));
+        }
+        None => lines.push(Line::from(Span::styled("…", Style::new().fg(DIM)))),
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Impronta conversazione",
+        Style::new().bold(),
+    )));
+    match app.fingerprint_words() {
+        Some((sent, received, words)) => {
+            lines.push(Line::from(Span::styled(
+                format!("↑{sent} ↓{received}"),
+                Style::new().fg(DIM),
+            )));
+            lines.push(Line::from(Span::styled(
+                words.join(" "),
+                Style::new().fg(ACCENT),
+            )));
+        }
+        None => lines.push(Line::from(Span::styled(
+            "nessuno scambio",
+            Style::new().fg(DIM),
+        ))),
+    }
+    lines.push(Line::from(Span::styled(
+        "/verifica  /impronta",
+        Style::new().fg(DIM),
+    )));
+    lines
 }
 
 fn popup(frame: &mut Frame<'_>, width: u16, height: u16) -> Rect {
@@ -664,11 +731,11 @@ fn popup(frame: &mut Frame<'_>, width: u16, height: u16) -> Rect {
 }
 
 fn draw_help(frame: &mut Frame<'_>) {
-    let rect = popup(frame, 74, 22);
+    let rect = popup(frame, 78, 25);
     let rows = [
         (
             "Vai online",
-            "ricevi un codice (numero + 10 parole) da dare all'altra persona",
+            "ricevi un codice in 2 parti: una a voce, una per un altro canale",
         ),
         (
             "Connettiti",
@@ -688,6 +755,14 @@ fn draw_help(frame: &mut Frame<'_>) {
         (
             "/velocita …",
             "lenta | normale | veloce (traffico costante)",
+        ),
+        (
+            "/verifica",
+            "parole di verifica a rotazione: confrontatele ogni tanto",
+        ),
+        (
+            "/impronta",
+            "impronta di tutta la conversazione (messaggi e file)",
         ),
         ("PgSu / PgGiù", "scorri la conversazione"),
         ("Esc  /esci", "chiudi la conversazione e cancella tutto"),
@@ -838,6 +913,39 @@ mod render_tests {
         app.state.set_join_input("4821 abac".to_owned());
         let screen = render(&app);
         assert!(screen.contains("2/11"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_side_panel_shows_verification_and_duress() {
+        use phantom_crypto::transcript::TranscriptFingerprint;
+        use phantom_crypto::RatchetCheckpoint;
+
+        use crate::session::SessionEvent;
+
+        let mut app = TuiApp::new(None, true).expect("app");
+        app.state.set_session_active(true);
+        app.state.set_screen(Screen::Chat);
+        app.on_session_event(SessionEvent::Checkpoint(RatchetCheckpoint {
+            generation: 16,
+            fingerprint: [7; 32],
+        }));
+        app.on_session_event(SessionEvent::Transcript(TranscriptFingerprint {
+            initiator_to_responder: 3,
+            responder_to_initiator: 2,
+            digest: [9; 32],
+        }));
+        app.on_session_event(SessionEvent::PeerDuress);
+        let screen = render(&app);
+        let (turn, checkpoint) = app.checkpoint_words().expect("checkpoint");
+        assert_eq!(turn, 2);
+        assert!(screen.contains(&checkpoint.join(" ")), "{screen}");
+        let (_, _, fingerprint) = app.fingerprint_words().expect("fingerprint");
+        assert!(screen.contains(&fingerprint.join(" ")), "{screen}");
+        assert!(screen.contains("↑3 ↓2"), "{screen}");
+        assert!(screen.contains("SOTTO MINACCIA"), "{screen}");
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }

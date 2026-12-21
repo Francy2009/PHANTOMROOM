@@ -74,6 +74,7 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 blake3 = { version = "1.8", features = ["zeroize"] }
 rand = { version = "0.10", features = ["std", "std_rng", "sys_rng"] }
 subtle = "2.6"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 # ---- Wasm sandbox --------------------------------------------------------------
@@ -140,4 +141,12 @@ incremental = false
 
 [profile.dev]
 overflow-checks = true
+
+# Argon2id code stretching (64 MiB, 3 passes) takes minutes when unoptimised;
+# optimise just the KDF so debug builds and tests stay usable.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 

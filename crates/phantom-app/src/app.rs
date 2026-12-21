@@ -775,7 +775,25 @@ impl PhantomApp {
                 self.state
                     .set_session_status("Tor host ready; share the join string");
             }
-            SessionEvent::Progress(_) | SessionEvent::Online | SessionEvent::PeerConnected => {}
+            SessionEvent::Progress(_)
+            | SessionEvent::Online
+            | SessionEvent::PeerConnected
+            | SessionEvent::ServiceRetired
+            | SessionEvent::CodeExpired
+            | SessionEvent::Transcript(_)
+            | SessionEvent::Checkpoint(_) => {}
+            SessionEvent::PeerRejected(reason) => {
+                self.state.add_chat(
+                    ChatParty::System,
+                    format!("Rejected unauthenticated connection: {reason}"),
+                );
+            }
+            SessionEvent::PeerDuress => {
+                self.state.add_chat(
+                    ChatParty::System,
+                    "WARNING: the peer confirmed UNDER DURESS. Act normally.",
+                );
+            }
             SessionEvent::PeerPanic => {
                 self.state.panic();
                 std::process::abort();

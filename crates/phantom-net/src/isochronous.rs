@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phantom_crypto::pq_ratchet::{
-    PqDoubleRatchet, RatchetCell, CELL_CHAFF, CELL_DATA_LEN, CELL_PANIC_WIPE,
+    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_DATA_LEN, CELL_PANIC_WIPE,
     CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP, CELL_WIRE_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::cell::CellType;
 use crate::NetError;
@@ -108,6 +108,7 @@ pub struct TunnelConnection {
     inbound: mpsc::Receiver<RatchetCell>,
     security: mpsc::UnboundedReceiver<()>,
     gear: mpsc::Sender<MetronomeGear>,
+    checkpoints: watch::Receiver<RatchetCheckpoint>,
 }
 
 impl TunnelConnection {
@@ -123,6 +124,7 @@ impl TunnelConnection {
             TunnelReceiver {
                 inbound: self.inbound,
                 security: self.security,
+                checkpoints: self.checkpoints,
             },
         )
     }
@@ -168,6 +170,7 @@ impl TunnelSender {
 pub struct TunnelReceiver {
     inbound: mpsc::Receiver<RatchetCell>,
     security: mpsc::UnboundedReceiver<()>,
+    checkpoints: watch::Receiver<RatchetCheckpoint>,
 }
 
 impl TunnelReceiver {
@@ -179,6 +182,12 @@ impl TunnelReceiver {
     /// Receives an immediate tunnel security alert.
     pub async fn recv_security(&mut self) -> Result<(), NetError> {
         self.security.recv().await.ok_or(NetError::Closed)
+    }
+
+    /// Rotating-verification checkpoints of the ratchet (latest value).
+    #[must_use]
+    pub fn checkpoints(&self) -> watch::Receiver<RatchetCheckpoint> {
+        self.checkpoints.clone()
     }
 
     /// Returns and clears a pending security alert.
@@ -223,10 +232,16 @@ impl IsochronousTunnel {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (reader, writer) = tokio::io::split(stream);
-        let ratchet = Arc::new(Mutex::new(match role {
+        let mut ratchet = match role {
             TunnelRole::Initiator => PqDoubleRatchet::new_initiator(root_key),
             TunnelRole::Responder => PqDoubleRatchet::new_responder(root_key),
-        }));
+        };
+        let initial = ratchet
+            .take_new_checkpoint()
+            .unwrap_or_else(|| ratchet.checkpoint());
+        let (checkpoint_tx, checkpoint_rx) = watch::channel(initial);
+        let checkpoint_tx = Arc::new(checkpoint_tx);
+        let ratchet = Arc::new(Mutex::new(ratchet));
 
         let (outbound_tx, outbound_rx) = mpsc::channel(256);
         let (urgent_tx, urgent_rx) = mpsc::channel(1);
@@ -246,6 +261,7 @@ impl IsochronousTunnel {
             },
             config.gear,
             config.frame_observer.clone(),
+            Arc::clone(&checkpoint_tx),
         ));
         let recv_task = tokio::spawn(recv_loop(
             reader,
@@ -254,6 +270,7 @@ impl IsochronousTunnel {
             security_tx,
             control_tx,
             config.frame_observer,
+            checkpoint_tx,
         ));
 
         (
@@ -263,6 +280,7 @@ impl IsochronousTunnel {
                 inbound: inbound_rx,
                 security: security_rx,
                 gear: gear_tx,
+                checkpoints: checkpoint_rx,
             },
             TunnelTasks {
                 send: send_task,
@@ -313,6 +331,7 @@ async fn send_loop<W>(
     channels: SendChannels,
     gear: MetronomeGear,
     observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
+    checkpoints: Arc<watch::Sender<RatchetCheckpoint>>,
 ) where
     W: AsyncWrite + Unpin,
 {
@@ -345,7 +364,7 @@ async fn send_loop<W>(
                     break;
                 };
                 let result = if is_control {
-                    write_control_wire(&mut writer, &ratchet, wire, observer.as_ref()).await
+                    write_control_wire(&mut writer, &ratchet, wire, observer.as_ref(), &checkpoints).await
                 } else {
                     write_data_wire(&mut writer, wire, observer.as_ref()).await
                 };
@@ -357,7 +376,7 @@ async fn send_loop<W>(
                 match result {
                     Some(cell) => {
                         while let Some(wire) = control_wire.pop_front() {
-                            if write_control_wire(&mut writer, &ratchet, wire, observer.as_ref())
+                            if write_control_wire(&mut writer, &ratchet, wire, observer.as_ref(), &checkpoints)
                                 .await
                                 .is_err()
                             {
@@ -386,7 +405,7 @@ async fn send_loop<W>(
                         // soon as the command reaches the tunnel, regardless of
                         // the current gear.
                         while let Some(wire) = control_wire.pop_front() {
-                            if write_control_wire(&mut writer, &ratchet, wire, observer.as_ref())
+                            if write_control_wire(&mut writer, &ratchet, wire, observer.as_ref(), &checkpoints)
                                 .await
                                 .is_err()
                             {
@@ -485,13 +504,21 @@ async fn write_control_wire<W>(
     ratchet: &Mutex<PqDoubleRatchet>,
     wire: Vec<u8>,
     observer: Option<&mpsc::UnboundedSender<(Instant, usize)>>,
+    checkpoints: &watch::Sender<RatchetCheckpoint>,
 ) -> Result<(), NetError>
 where
     W: AsyncWrite + Unpin,
 {
     write_data_wire(writer, wire.clone(), observer).await?;
-    if !ratchet.lock().await.control_sent(&wire) {
-        return Err(NetError::RatchetFailed);
+    let fresh = {
+        let mut ratchet = ratchet.lock().await;
+        if !ratchet.control_sent(&wire) {
+            return Err(NetError::RatchetFailed);
+        }
+        ratchet.take_new_checkpoint()
+    };
+    if let Some(checkpoint) = fresh {
+        checkpoints.send_replace(checkpoint);
     }
     Ok(())
 }
@@ -503,6 +530,7 @@ async fn recv_loop<R>(
     security: mpsc::UnboundedSender<()>,
     control: mpsc::Sender<Vec<u8>>,
     observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
+    checkpoints: Arc<watch::Sender<RatchetCheckpoint>>,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -519,10 +547,14 @@ async fn recv_loop<R>(
         // MutexGuard across `.await` lets a full `inbound`/`control` queue block
         // the sender task, which then never drains the queues nor transmits the
         // urgent PANIC_WIPE lane.
-        let outcome = {
+        let (outcome, fresh) = {
             let mut ratchet = ratchet.lock().await;
-            ratchet.decrypt(&wire)
+            let outcome = ratchet.decrypt(&wire);
+            (outcome, ratchet.take_new_checkpoint())
         };
+        if let Some(checkpoint) = fresh {
+            checkpoints.send_replace(checkpoint);
+        }
         match outcome {
             Ok(outcome) => {
                 consecutive_invalid = 0;
@@ -628,6 +660,41 @@ mod tests {
             .expect("security alert");
         assert!(matches!(receiver.recv().await, Err(NetError::Closed)));
         tasks.abort();
+    }
+
+    #[tokio::test]
+    async fn both_ends_publish_the_same_checkpoint() {
+        let (local, remote) = tokio::io::duplex(1 << 20);
+        let root = [0x42u8; 32];
+        let config = || TunnelConfig {
+            gear: MetronomeGear::Burst,
+            frame_observer: None,
+        };
+        let (host, host_tasks) =
+            IsochronousTunnel::spawn(local, root, TunnelRole::Initiator, config());
+        let (joiner, joiner_tasks) =
+            IsochronousTunnel::spawn(remote, root, TunnelRole::Responder, config());
+        let (_hs, host_rx) = host.split();
+        let (_js, joiner_rx) = joiner.split();
+        let host_checkpoint = *host_rx.checkpoints().borrow();
+        let joiner_checkpoint = *joiner_rx.checkpoints().borrow();
+        assert_eq!(host_checkpoint.generation, 0);
+        assert_eq!(host_checkpoint, joiner_checkpoint);
+
+        let (other, other_tasks) = IsochronousTunnel::spawn(
+            tokio::io::duplex(1024).0,
+            [0x43u8; 32],
+            TunnelRole::Responder,
+            config(),
+        );
+        let (_os, other_rx) = other.split();
+        assert_ne!(
+            other_rx.checkpoints().borrow().fingerprint,
+            host_checkpoint.fingerprint
+        );
+        host_tasks.abort();
+        joiner_tasks.abort();
+        other_tasks.abort();
     }
 
     #[tokio::test]
