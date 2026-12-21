@@ -1,0 +1,74 @@
+//! Process hardening shared by the GUI (`phantomroom`) and the terminal app
+//! (`phantom`).
+
+/// Engages the kernel cage before the GUI/async runtimes spawn worker threads.
+///
+/// Landlock and Seccomp are per-thread at install time; applying them on the
+/// main thread first means every thread created afterwards inherits the
+/// confinement. `/dev/shm` stays writable because it is RAM-backed and is used
+/// by Arti state and Wayland shared memory.
+///
+/// Fail-closed on Linux: if the cage cannot be fully enforced the process
+/// refuses to start rather than running unconfined. On other platforms the
+/// cage is unavailable by design, so startup continues with a warning.
+/// Returns the cage report when the cage was engaged.
+pub fn engage_kernel_cage() -> Option<phantom_mem::CageReport> {
+    #[cfg(target_os = "linux")]
+    let result = {
+        let shm = std::path::Path::new("/dev/shm");
+        if shm.exists() {
+            phantom_mem::engage_zero_disk_cage_with_allowlist(&[shm])
+        } else {
+            phantom_mem::engage_zero_disk_cage()
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = phantom_mem::engage_zero_disk_cage();
+
+    #[cfg(target_os = "linux")]
+    if let Err(error) = result {
+        eprintln!("phantom: kernel cage not engaged: {error} — refusing to run unconfined");
+        std::process::exit(1);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Err(error) = result {
+        eprintln!("phantom: kernel cage unavailable on this platform: {error}");
+    }
+    result.ok()
+}
+
+/// Reports (and optionally refuses) a downgraded secret-memory tier.
+///
+/// `phantom-mem` degrades from `memfd_secret` to a guarded `mlock`ed mapping and
+/// finally to an unlocked heap. The last tier is excluded from core dumps but
+/// can still be paged to swap or written to hibernation, so chat, keys and
+/// decrypted files may reach disk. That must never happen silently:
+///
+/// * the tier is printed on stderr and shown on the boot screen;
+/// * `--require-locked-secrets` turns the downgrade into a hard failure for
+///   high-threat users who would rather not run than run swapped.
+///
+/// The probe allocates one vault quota, not a token amount: with a small
+/// `RLIMIT_MEMLOCK` a tiny probe succeeds while the real vault silently
+/// downgrades. `raise_memlock_limit` first lifts the soft limit to the hard one.
+pub fn report_memory_tier() {
+    use phantom_mem::{MemorySecurityTier, DEFAULT_VAULT_QUOTA_BYTES};
+
+    phantom_mem::raise_memlock_limit();
+    let tier = phantom_mem::probe_memory_tier(DEFAULT_VAULT_QUOTA_BYTES);
+    if tier.at_least(MemorySecurityTier::MlockedGuarded) {
+        return;
+    }
+
+    eprintln!(
+        "phantomroom: WARNING — secrets cannot be locked in RAM (tier: {}); \
+         chat, keys and decrypted files may be paged to swap or hibernation",
+        tier.as_str()
+    );
+    eprintln!("phantom: raise RLIMIT_MEMLOCK (ulimit -l) to at least the vault quota");
+
+    if std::env::args().any(|arg| arg == "--require-locked-secrets") {
+        eprintln!("phantom: --require-locked-secrets is set — refusing to run");
+        std::process::exit(1);
+    }
+}

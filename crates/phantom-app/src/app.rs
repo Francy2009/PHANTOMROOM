@@ -775,6 +775,7 @@ impl PhantomApp {
                 self.state
                     .set_session_status("Tor host ready; share the join string");
             }
+            SessionEvent::Progress(_) | SessionEvent::Online | SessionEvent::PeerConnected => {}
             SessionEvent::PeerPanic => {
                 self.state.panic();
                 std::process::abort();
@@ -902,7 +903,8 @@ async fn bootstrap() -> BootReport {
     }
 }
 
-async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
+/// Reads, size-checks and CDR-sanitises a local file on a blocking worker.
+pub async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
     tokio::task::spawn_blocking(move || {
         let mut file = OpenOptions::new()
             .read(true)

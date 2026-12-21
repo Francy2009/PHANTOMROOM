@@ -37,9 +37,9 @@ pub use isochronous::{
 pub use quorum_rv::{validate_mailbox_endpoints, QuorumConfig, QuorumRendezvous, RendezvousResult};
 pub use tcp_transport::{RoutingTransportProvider, TcpTransportProvider};
 pub use tor_engine::{
-    is_valid_mailbox_host, ArtiTorProvider, MailboxEndpoint, MockFault, MockMemoryTorProvider,
-    OnionService, TransportProvider, MAX_MAILBOX_PAYLOAD, QUORUM_SIZE, QUORUM_THRESHOLD,
-    RENDEZVOUS_TIMEOUT_SECS,
+    is_valid_mailbox_host, onion_address_from_seed, ArtiTorProvider, MailboxEndpoint, MockFault,
+    MockMemoryTorProvider, OnionService, TransportProvider, MAX_MAILBOX_PAYLOAD, QUORUM_SIZE,
+    QUORUM_THRESHOLD, RENDEZVOUS_TIMEOUT_SECS,
 };
 
 /// Network-layer failures shared by the transport, rendezvous, tunnel and decoy.

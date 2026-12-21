@@ -1,0 +1,186 @@
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use phantom_crypto::handshake::SasCode;
+use phantom_crypto::RoomCode;
+
+use super::*;
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn type_text(app: &mut TuiApp, text: &str) {
+    for character in text.chars() {
+        app.on_event(&key(KeyCode::Char(character)));
+    }
+}
+
+#[test]
+fn code_hint_tracks_progress_and_validity() {
+    let code = RoomCode::generate();
+    let spaced = code.as_string().replace('-', " ");
+    let hint = code_hint(&spaced);
+    assert!(hint.valid);
+    assert_eq!(hint.fields, CODE_FIELDS);
+    assert!(hint.unknown.is_none());
+
+    let hint = code_hint("1234 zzzzqq ");
+    assert_eq!(hint.unknown.as_deref(), Some("zzzzqq"));
+    assert!(!hint.valid);
+}
+
+#[test]
+fn tab_completes_an_unambiguous_word() {
+    let word = phantom_crypto::code::word_at(42).expect("word");
+    // Find the shortest unambiguous prefix of this word.
+    let prefix = (1..=word.len())
+        .map(|len| &word[..len])
+        .find(|prefix| words_with_prefix(prefix, 2).len() == 1)
+        .unwrap_or(word);
+    assert_eq!(
+        complete_last_word(&format!("12 {prefix}")),
+        format!("12 {word} ")
+    );
+    assert_eq!(complete_last_word("12"), "12");
+}
+
+#[test]
+fn sas_words_cover_every_emoji() {
+    assert_eq!(SAS_WORDS.len(), phantom_crypto::handshake::SAS_EMOJI.len());
+    let sas = SasCode::new([0, 1, 2, 3, 4, 15], [1, 2, 3, 4, 5, 6]).expect("sas");
+    let (words, digits) = sas_words(&sas);
+    assert_eq!(
+        words,
+        ["volpe", "panda", "gufo", "polpo", "leone", "delfino"]
+    );
+    assert_eq!(digits, "123 456");
+}
+
+#[tokio::test]
+async fn home_menu_and_join_screen_flow() {
+    let mut app = TuiApp::new(None, false).expect("app");
+    assert_eq!(app.screen(), Screen::Home);
+    app.on_event(&key(KeyCode::Down));
+    assert_eq!(app.menu_index(), 1);
+    app.on_event(&key(KeyCode::Enter));
+    assert_eq!(app.screen(), Screen::Room);
+    assert!(app.is_joining());
+
+    type_text(&mut app, "12 not valid");
+    app.on_event(&key(KeyCode::Enter));
+    // Invalid code: still on the join screen, with an explanation.
+    assert_eq!(app.screen(), Screen::Room);
+    assert!(!app.status().is_empty());
+    assert!(app.session_rx().is_none());
+
+    app.on_event(&key(KeyCode::Esc));
+    assert_eq!(app.screen(), Screen::Home);
+    assert!(app.state().join_input().is_empty());
+}
+
+#[tokio::test]
+async fn sessions_are_refused_without_the_kernel_cage() {
+    let mut app = TuiApp::new(None, false).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    if cfg!(target_os = "linux") {
+        assert!(app.session_rx().is_none());
+        assert_eq!(app.screen(), Screen::Home);
+        assert!(app.status().contains("kernel"), "{}", app.status());
+    }
+}
+
+#[tokio::test]
+async fn demo_room_reaches_chat_after_both_confirmations() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    assert_eq!(app.screen(), Screen::Room);
+    assert!(app.state().room_code().is_some());
+
+    // Drive session events until the SAS arrives.
+    loop {
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.session_rx().expect("rx").recv(),
+        )
+        .await
+        .expect("timeout")
+        .expect("event");
+        app.on_session_event(event);
+        if app.screen() == Screen::Verify {
+            break;
+        }
+    }
+    assert!(app.sas_words().is_some());
+    app.on_event(&key(KeyCode::Char('s')));
+    assert!(app.state().local_sas_confirmed());
+    loop {
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.session_rx().expect("rx").recv(),
+        )
+        .await
+        .expect("timeout")
+        .expect("event");
+        app.on_session_event(event);
+        if app.screen() == Screen::Chat {
+            break;
+        }
+    }
+
+    type_text(&mut app, "ciao");
+    app.on_event(&key(KeyCode::Enter));
+    assert!(app
+        .state()
+        .chat()
+        .iter()
+        .any(|line| line.from == ChatParty::Local && line.text() == "ciao"));
+
+    // Esc asks for confirmation; "s" leaves and wipes.
+    app.on_event(&key(KeyCode::Esc));
+    assert_eq!(app.overlay(), Some(&Overlay::ConfirmLeave));
+    app.on_event(&key(KeyCode::Char('s')));
+    assert_eq!(app.screen(), Screen::Home);
+    assert!(app.state().chat().is_empty());
+    assert!(app.state().room_code().is_none());
+}
+
+#[tokio::test]
+async fn verify_refusal_wipes_the_room() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(SessionEvent::Sas(
+        SasCode::new([0, 1, 2, 3, 4, 5], [0, 0, 0, 0, 0, 0]).expect("sas"),
+    ));
+    assert_eq!(app.screen(), Screen::Verify);
+    app.on_event(&key(KeyCode::Char('n')));
+    assert_eq!(app.screen(), Screen::Home);
+    assert!(app.state().sas().is_none());
+    assert!(app.session_rx().is_none());
+}
+
+#[tokio::test]
+async fn focus_loss_closes_a_preview() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.state
+        .store_file(
+            "nota.txt".to_owned(),
+            CdrKind::Text,
+            0,
+            0,
+            Arc::new(phantom_mem::SecretVec::from_slice(b"segreto").expect("secret")),
+        )
+        .expect("store");
+    app.state.set_screen(Screen::Chat);
+    app.open_file("1");
+    assert!(matches!(app.overlay(), Some(Overlay::Preview { .. })));
+    assert!(app.state().preview().is_some());
+    app.on_event(&Event::FocusLost);
+    assert!(app.overlay().is_none());
+    assert!(app.state().preview().is_none());
+}
+
+#[test]
+fn path_completion_extends_a_unique_prefix() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let completed = complete_path(&format!("{dir}/Cargo.to"));
+    assert_eq!(completed, format!("{dir}/Cargo.toml"));
+}

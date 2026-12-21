@@ -24,10 +24,10 @@ use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
 use phantom_net::file_transfer::peer_stream;
 use phantom_net::{
-    is_valid_mailbox_host, validate_mailbox_endpoints, ArtiTorProvider, DecoyPeerActor,
-    FileTransfer, IsochronousTunnel, MailboxEndpoint, MetronomeGear, NetError, QuorumConfig,
-    QuorumRendezvous, RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver,
-    TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
+    is_valid_mailbox_host, onion_address_from_seed, validate_mailbox_endpoints, ArtiTorProvider,
+    DecoyPeerActor, FileTransfer, IsochronousTunnel, MailboxEndpoint, MetronomeGear, NetError,
+    QuorumConfig, QuorumRendezvous, RoutingTransportProvider, TransportProvider, TunnelConfig,
+    TunnelReceiver, TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -88,6 +88,12 @@ pub enum SessionEvent {
         /// Tunnel onion address.
         onion: String,
     },
+    /// Progress of a code-only Tor session (see [`SessionHandle::go_online`]).
+    Progress(ProgressStep),
+    /// The host's onion service is published: the code can be shared now.
+    Online,
+    /// A peer opened the tunnel; the authenticated handshake starts.
+    PeerConnected,
     /// Remote peer requested an emergency wipe.
     PeerPanic,
     /// Non-fatal session notice.
@@ -97,6 +103,33 @@ pub enum SessionEvent {
     /// Session closed.
     Closed(String),
 }
+
+/// Steps of a code-only Tor session, reported to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressStep {
+    /// Arti is bootstrapping (RAM-only state).
+    BootstrappingTor,
+    /// The host is publishing its code-derived onion service.
+    Publishing,
+    /// Publication takes longer than usual; the host keeps waiting.
+    PublishingSlow,
+    /// The joiner is looking up the host's onion service.
+    LookingForPeer {
+        /// Attempt number, starting at 1.
+        attempt: u32,
+        /// Maximum number of attempts.
+        of: u32,
+    },
+}
+
+/// Maximum time the host waits for its descriptor before announcing anyway.
+pub const ONLINE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Lookup attempts made by a code-only joiner.
+pub const JOIN_ATTEMPTS: u32 = 8;
+
+/// Pause between two lookup attempts of a code-only joiner.
+pub const JOIN_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// Prefix of the Tor join string.
 pub const TOR_JOIN_PREFIX: &str = "PHANTOM1";
@@ -412,6 +445,59 @@ impl SessionHandle {
         }
     }
 
+    /// Goes online on Tor with nothing but `code`.
+    ///
+    /// The onion-service identity is derived from the code
+    /// ([`RoomCode::onion_identity_seed`]) and the service runs in restricted
+    /// discovery mode with the code-derived client-auth key. Whoever types the
+    /// same code can compute the address and reach the service; nobody else
+    /// can even fetch its descriptor. No IP address, mailbox or join string is
+    /// exchanged.
+    #[must_use]
+    pub fn go_online(
+        code: RoomCode,
+        gear: MetronomeGear,
+        event_tx: mpsc::Sender<SessionEvent>,
+    ) -> Self {
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
+        let handle = tokio::spawn(async move {
+            if let Err(error) = online_host_task(code, gear, event_tx.clone(), channels).await {
+                let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
+            }
+        });
+        Self {
+            command_tx,
+            control_tx,
+            panic_tx,
+            tasks: Arc::new(SessionTasks {
+                handles: vec![handle],
+            }),
+        }
+    }
+
+    /// Connects on Tor to the person who went online with `code`.
+    #[must_use]
+    pub fn connect_with_code(
+        code: RoomCode,
+        gear: MetronomeGear,
+        event_tx: mpsc::Sender<SessionEvent>,
+    ) -> Self {
+        let (command_tx, control_tx, panic_tx, channels) = session_channels();
+        let handle = tokio::spawn(async move {
+            if let Err(error) = online_join_task(code, gear, event_tx.clone(), channels).await {
+                let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
+            }
+        });
+        Self {
+            command_tx,
+            control_tx,
+            panic_tx,
+            tasks: Arc::new(SessionTasks {
+                handles: vec![handle],
+            }),
+        }
+    }
+
     /// Joins a Tor host through the quorum and the tunnel onion service.
     #[must_use]
     pub fn tor_join(
@@ -560,6 +646,126 @@ async fn tor_host_task(
             Err(error) => return Err(error),
         }
     }
+}
+
+async fn online_host_task(
+    code: RoomCode,
+    gear: MetronomeGear,
+    event_tx: mpsc::Sender<SessionEvent>,
+    mut channels: SessionChannels,
+) -> Result<(), SessionError> {
+    let _ = event_tx
+        .send(SessionEvent::Progress(ProgressStep::BootstrappingTor))
+        .await;
+    let provider = ArtiTorProvider::new().await?;
+    let _ = event_tx
+        .send(SessionEvent::Progress(ProgressStep::Publishing))
+        .await;
+    let k_pake = code.pake_secret();
+    let tunnel_auth = derive_tor_client_auth(&k_pake);
+    let seed = code.onion_identity_seed();
+    let mut service = provider
+        .launch_onion_service_with_identity(&onion_nickname(), Some(&tunnel_auth), &seed)
+        .await?;
+    drop(seed);
+    service.wait_for_address().await?;
+
+    let started = tokio::time::Instant::now();
+    while !service.is_reachable() {
+        if started.elapsed() >= ONLINE_PUBLISH_TIMEOUT {
+            let _ = event_tx
+                .send(SessionEvent::Progress(ProgressStep::PublishingSlow))
+                .await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let _ = event_tx.send(SessionEvent::Online).await;
+
+    // Same bounded accept loop as the quorum host: a connection that fails
+    // the authenticated handshake must not end the session.
+    let mut rejected = 0u32;
+    loop {
+        let Some(stream) = service.accept().await else {
+            return Err(SessionError::Closed);
+        };
+        let _ = event_tx.send(SessionEvent::PeerConnected).await;
+        match run_session(
+            stream,
+            k_pake.clone(),
+            gear,
+            TunnelRole::Initiator,
+            &event_tx,
+            &mut channels,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(
+                error @ (SessionError::Handshake(_)
+                | SessionError::HandshakeTimeout
+                | SessionError::Codec
+                | SessionError::Io(_)),
+            ) => {
+                rejected = rejected.saturating_add(1);
+                let _ = event_tx
+                    .send(SessionEvent::Notice(format!(
+                        "rejected unauthenticated connection: {error}"
+                    )))
+                    .await;
+                if rejected >= MAX_REJECTED_CONNECTIONS {
+                    return Err(SessionError::Closed);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn online_join_task(
+    code: RoomCode,
+    gear: MetronomeGear,
+    event_tx: mpsc::Sender<SessionEvent>,
+    mut channels: SessionChannels,
+) -> Result<(), SessionError> {
+    let _ = event_tx
+        .send(SessionEvent::Progress(ProgressStep::BootstrappingTor))
+        .await;
+    let provider = ArtiTorProvider::new().await?;
+    let k_pake = code.pake_secret();
+    let onion = onion_address_from_seed(&code.onion_identity_seed());
+    let endpoint = MailboxEndpoint::new(onion.as_str(), 80);
+    let tunnel_auth = derive_tor_client_auth(&k_pake);
+    provider.install_client_auth(&endpoint, &tunnel_auth.secret)?;
+
+    // The host may still be publishing its descriptor: retry for a while.
+    let mut attempt = 1u32;
+    let stream = loop {
+        let _ = event_tx
+            .send(SessionEvent::Progress(ProgressStep::LookingForPeer {
+                attempt,
+                of: JOIN_ATTEMPTS,
+            }))
+            .await;
+        match provider.connect_stream(onion.as_str(), 80).await {
+            Ok(stream) => break stream,
+            Err(error) if attempt >= JOIN_ATTEMPTS => return Err(error.into()),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(JOIN_RETRY_DELAY).await;
+            }
+        }
+    };
+    let _ = event_tx.send(SessionEvent::PeerConnected).await;
+    run_session(
+        stream,
+        k_pake,
+        gear,
+        TunnelRole::Responder,
+        &event_tx,
+        &mut channels,
+    )
+    .await
 }
 
 async fn tor_join_task(

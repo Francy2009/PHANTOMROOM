@@ -1,0 +1,845 @@
+//! Rendering and the terminal event loop.
+
+use std::io::stdout;
+use std::time::Duration;
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, EventStream,
+};
+use crossterm::execute;
+use crossterm::terminal::{Clear, ClearType};
+use futures::StreamExt;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Clear as ClearWidget, Paragraph, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+
+use super::{
+    gear_label, kind_label, CodeHint, Flow, MenuItem, Overlay, TuiApp, CODE_FIELDS, MENU,
+    PANIC_FLUSH_DELAY,
+};
+use crate::app_state::{ChatParty, Screen};
+use phantom_wasm_cdr::CdrKind;
+
+const ACCENT: Color = Color::Cyan;
+const OK: Color = Color::Green;
+const WARN: Color = Color::Yellow;
+const DANGER: Color = Color::Red;
+const DIM: Color = Color::DarkGray;
+
+/// Restores the terminal and clears the screen (also used before aborts).
+pub fn restore_terminal() {
+    let mut out = stdout();
+    let _ = execute!(
+        out,
+        Clear(ClearType::All),
+        DisableBracketedPaste,
+        DisableFocusChange
+    );
+    ratatui::restore();
+}
+
+pub async fn run(app: &mut TuiApp) -> std::io::Result<()> {
+    let mut terminal = ratatui::init();
+    let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
+    let result = event_loop(&mut terminal, app).await;
+    restore_terminal();
+    result
+}
+
+enum Wake {
+    Terminal(Option<std::io::Result<crossterm::event::Event>>),
+    Session(Option<crate::session::SessionEvent>),
+    FileLoaded(Option<(u64, Result<std::sync::Arc<crate::app::LoadedFile>, String>)>),
+    Tripwire,
+    Tick,
+}
+
+async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io::Result<()> {
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        terminal.draw(|frame| draw(frame, app))?;
+        let tripwire = app.tripwire();
+        let (session_rx, file_loads) = app.io_handles();
+        let has_loads = !file_loads.is_empty();
+        let wake = tokio::select! {
+            event = events.next() => Wake::Terminal(event),
+            event = async {
+                match session_rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => Wake::Session(event),
+            loaded = async {
+                if has_loads {
+                    file_loads.join_next().await.and_then(Result::ok)
+                } else {
+                    std::future::pending().await
+                }
+            } => Wake::FileLoaded(loaded),
+            () = async {
+                match tripwire {
+                    Some(trigger) => trigger.wait().await,
+                    None => std::future::pending().await,
+                }
+            } => Wake::Tripwire,
+            _ = tick.tick() => Wake::Tick,
+        };
+        let flow = match wake {
+            Wake::Terminal(Some(Ok(event))) => app.on_event(&event),
+            Wake::Terminal(Some(Err(error))) => return Err(error),
+            Wake::Terminal(None) => Flow::Quit,
+            Wake::Session(Some(event)) => app.on_session_event(event),
+            Wake::Session(None) => {
+                app.on_session_gone();
+                Flow::Continue
+            }
+            Wake::FileLoaded(Some((epoch, result))) => {
+                app.on_file_loaded(epoch, result);
+                Flow::Continue
+            }
+            Wake::FileLoaded(None) | Wake::Tick => {
+                app.on_tick();
+                Flow::Continue
+            }
+            Wake::Tripwire => app.panic(),
+        };
+        match flow {
+            Flow::Continue => {}
+            Flow::Quit => {
+                app.leave_room();
+                return Ok(());
+            }
+            Flow::Abort => {
+                restore_terminal();
+                std::process::abort();
+            }
+            Flow::AbortAfterFlush => {
+                restore_terminal();
+                tokio::time::sleep(PANIC_FLUSH_DELAY).await;
+                std::process::abort();
+            }
+        }
+    }
+}
+
+// ---- drawing --------------------------------------------------------------------
+
+fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(8),
+        Constraint::Length(2),
+    ])
+    .areas(frame.area());
+    draw_header(frame, header, app);
+    match app.screen() {
+        Screen::Boot | Screen::Home => draw_home(frame, body, app),
+        Screen::Room if app.is_joining() && !app.state().session_active() => {
+            draw_join(frame, body, app);
+        }
+        Screen::Room => draw_waiting(frame, body, app),
+        Screen::Verify => draw_verify(frame, body, app),
+        Screen::Chat => draw_chat(frame, body, app),
+    }
+    draw_footer(frame, footer, app);
+    match app.overlay() {
+        Some(Overlay::Help) => draw_help(frame),
+        Some(Overlay::Preview { scroll }) => draw_preview(frame, app, *scroll),
+        Some(Overlay::ConfirmLeave) => draw_confirm_leave(frame),
+        None => {}
+    }
+}
+
+fn badge(label: &str, good: bool) -> Span<'static> {
+    let (mark, color) = if good { ("●", OK) } else { ("○", WARN) };
+    Span::styled(format!(" {mark} {label} "), Style::new().fg(color))
+}
+
+fn tor_badge(app: &TuiApp) -> Span<'static> {
+    let (label, color) = if app.state().screen() == Screen::Chat || app.is_online() {
+        ("● Tor connesso", OK)
+    } else if app.state().session_active() {
+        ("◐ Tor in avvio", WARN)
+    } else {
+        ("○ Tor spento", DIM)
+    };
+    Span::styled(format!(" {label} "), Style::new().fg(color))
+}
+
+fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let cage = app.cage().is_some_and(|cage| cage.fully_enforced());
+    let ram = app
+        .state()
+        .memory_tier()
+        .at_least(phantom_mem::MemorySecurityTier::MlockedGuarded);
+    let mut spans = vec![
+        Span::styled(" 🧅 PHANTOM ", Style::new().fg(ACCENT).bold()),
+        Span::styled("│", Style::new().fg(DIM)),
+        tor_badge(app),
+        badge("RAM protetta", ram),
+        badge("kernel", cage),
+        badge("USB", app.state().tripwire_armed()),
+    ];
+    if app.is_demo() {
+        spans.push(Span::styled(
+            " DEMO (nessuna rete) ",
+            Style::new().fg(Color::Black).bg(WARN),
+        ));
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM));
+    frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let keys = match app.screen() {
+        Screen::Boot | Screen::Home => "↑↓ scegli · Invio conferma · ? aiuto · q esci · F12 PANICO",
+        Screen::Room if app.is_joining() && !app.state().session_active() => {
+            "scrivi il codice · Tab completa la parola · Invio connetti · Esc indietro"
+        }
+        Screen::Room => "Esc annulla · F12 PANICO",
+        Screen::Verify => "S le parole coincidono · N non coincidono / rifiuta · F12 PANICO",
+        Screen::Chat => {
+            "Invio invia · /file <percorso> · /apri <n> · PgSu/PgGiù scorri · F1 aiuto · Esc esci · F12 PANICO"
+        }
+    };
+    let status = app.status();
+    let status_style = if status.starts_with("Connessione non") || status.starts_with("Allarme") {
+        Style::new().fg(DANGER)
+    } else {
+        Style::new().fg(WARN)
+    };
+    let lines = vec![
+        Line::from(Span::styled(format!(" {status}"), status_style)),
+        Line::from(Span::styled(format!(" {keys}"), Style::new().fg(DIM))),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn panel(title: &str) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new().fg(ACCENT).bold(),
+        ))
+        .title_alignment(Alignment::Center)
+}
+
+fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let rect = centered(area, 64, 15);
+    let mut lines = vec![
+        Line::from("Comunicazione effimera e cifrata, solo attraverso Tor.").centered(),
+        Line::from(Span::styled(
+            "Niente su disco: chiudendo, tutto viene cancellato.",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+        Line::default(),
+    ];
+    for (index, item) in MENU.iter().enumerate() {
+        let (label, help) = match item {
+            MenuItem::GoOnline => (
+                "1  Vai online",
+                "ricevi un codice di parole da dare all'altra persona",
+            ),
+            MenuItem::Connect => ("2  Connettiti", "scrivi il codice che ti hanno dato"),
+            MenuItem::Quit => ("q  Esci", "cancella tutto e chiudi"),
+        };
+        let selected = index == app.menu_index();
+        let style = if selected {
+            Style::new().fg(Color::Black).bg(ACCENT).bold()
+        } else {
+            Style::new().bold()
+        };
+        let pointer = if selected { "▶ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(pointer, Style::new().fg(ACCENT)),
+            Span::styled(format!(" {label:<16}"), style),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("      {help}"),
+            Style::new().fg(DIM),
+        )));
+        lines.push(Line::default());
+    }
+    frame.render_widget(Paragraph::new(lines).block(panel("PHANTOMROOM")), rect);
+}
+
+fn spinner(app: &TuiApp) -> &'static str {
+    const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+    FRAMES[(app.state().heartbeat() % FRAMES.len() as u64) as usize]
+}
+
+fn code_lines(app: &TuiApp) -> Vec<Line<'static>> {
+    let Some(code) = app.state().room_code() else {
+        return Vec::new();
+    };
+    let words = code.word_strings();
+    let mut lines = vec![Line::from(vec![
+        Span::styled("numero  ", Style::new().fg(DIM)),
+        Span::styled(code.slot().to_string(), Style::new().fg(ACCENT).bold()),
+    ])
+    .centered()];
+    for row in words.chunks(5).enumerate() {
+        let (row_index, chunk) = row;
+        let mut spans = Vec::new();
+        for (offset, word) in chunk.iter().enumerate() {
+            let number = row_index * 5 + offset + 1;
+            spans.push(Span::styled(format!("{number:>2}."), Style::new().fg(DIM)));
+            spans.push(Span::styled(
+                format!("{word:<11}"),
+                Style::new().fg(Color::White).bold(),
+            ));
+        }
+        lines.push(Line::from(spans).centered());
+    }
+    lines.push(Line::default());
+    lines.push(
+        Line::from(Span::styled(
+            format!("{} {}", code.slot(), words.join(" ")),
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+    );
+    lines
+}
+
+fn draw_waiting(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let rect = centered(area, 92, 17);
+    let mut lines = Vec::new();
+    if app.is_joining() {
+        lines.push(Line::default());
+        lines.push(
+            Line::from(vec![
+                Span::styled(format!("{} ", spinner(app)), Style::new().fg(ACCENT)),
+                Span::raw("Mi sto connettendo alla persona con il codice che hai scritto…"),
+            ])
+            .centered(),
+        );
+        lines.push(Line::default());
+        lines.push(
+            Line::from(Span::styled(
+                "L'indirizzo Tor viene ricavato dalle parole: nessun IP, nessun server.",
+                Style::new().fg(DIM),
+            ))
+            .centered(),
+        );
+        lines.push(
+            Line::from(Span::styled(
+                "Se l'altra persona è appena andata online, possono servire 1-2 minuti.",
+                Style::new().fg(DIM),
+            ))
+            .centered(),
+        );
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(panel("Connessione"))
+                .wrap(Wrap { trim: false }),
+            rect,
+        );
+        return;
+    }
+    if app.peer_connected() {
+        lines.push(
+            Line::from(Span::styled(
+                "📨  Richiesta di connessione in arrivo!",
+                Style::new().fg(OK).bold(),
+            ))
+            .centered(),
+        );
+        lines.push(
+            Line::from(format!("{} Verifica crittografica in corso…", spinner(app))).centered(),
+        );
+        lines.push(Line::default());
+    } else if app.is_online() {
+        lines.push(
+            Line::from(Span::styled(
+                "Sei online. Il tuo codice è:",
+                Style::new().fg(OK).bold(),
+            ))
+            .centered(),
+        );
+    } else {
+        lines.push(
+            Line::from(vec![
+                Span::styled(format!("{} ", spinner(app)), Style::new().fg(ACCENT)),
+                Span::raw("Sto andando online su Tor… Il tuo codice sarà:"),
+            ])
+            .centered(),
+        );
+    }
+    lines.push(Line::default());
+    lines.extend(code_lines(app));
+    lines.push(Line::default());
+    lines.push(
+        Line::from(Span::styled(
+            "Dettalo o fallo avere all'altra persona in modo sicuro.",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+    );
+    lines.push(
+        Line::from(Span::styled(
+            "Chi ha queste parole può trovarti: non pubblicarle.",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+    );
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("Vai online"))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+fn draw_join(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let rect = centered(area, 78, 14);
+    let hint: CodeHint = app.code_hint();
+    let input = app.state().join_input();
+    let mut lines = vec![
+        Line::from("Scrivi il codice dell'altra persona: il numero e poi le parole.").centered(),
+        Line::from(Span::styled(
+            "Separale con spazi. Maiuscole e trattini non contano.",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+        Line::default(),
+        Line::from(vec![
+            Span::styled(" ❯ ", Style::new().fg(ACCENT).bold()),
+            Span::styled(input.to_owned(), Style::new().fg(Color::White).bold()),
+            Span::styled(
+                "█",
+                Style::new().fg(ACCENT).add_modifier(Modifier::SLOW_BLINK),
+            ),
+        ]),
+        Line::default(),
+    ];
+    let progress = format!("{}/{} ", hint.fields.min(CODE_FIELDS), CODE_FIELDS);
+    let status = if hint.valid {
+        Span::styled("✔ codice valido: premi Invio", Style::new().fg(OK).bold())
+    } else if let Some(word) = &hint.unknown {
+        Span::styled(
+            format!("✘ «{word}» non è una parola dell'elenco"),
+            Style::new().fg(DANGER),
+        )
+    } else if hint.fields >= CODE_FIELDS {
+        Span::styled(
+            "✘ c'è un errore di battitura (il controllo non torna)",
+            Style::new().fg(DANGER),
+        )
+    } else {
+        Span::styled("continua a scrivere…", Style::new().fg(DIM))
+    };
+    lines.push(Line::from(vec![
+        Span::styled(progress, Style::new().fg(ACCENT)),
+        status,
+    ]));
+    if !hint.suggestions.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("suggerimenti (Tab): ", Style::new().fg(DIM)),
+            Span::styled(hint.suggestions.join("  "), Style::new().fg(ACCENT)),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("Connettiti"))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+fn draw_verify(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let rect = centered(area, 72, 16);
+    let Some((words, digits)) = app.sas_words() else {
+        return;
+    };
+    let emoji = app.state().sas().map(|sas| sas.emoji()).unwrap_or_default();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Verifica anti-intercettazione",
+            Style::new().bold(),
+        ))
+        .centered(),
+        Line::from(Span::styled(
+            "Leggetevi a voce (telefono, di persona) queste parole e cifre.",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+        Line::default(),
+    ];
+    for row in 0..2 {
+        let spans: Vec<Span<'static>> = (row * 3..row * 3 + 3)
+            .flat_map(|index| {
+                [
+                    Span::raw(format!("{} ", emoji[index])),
+                    Span::styled(
+                        format!("{:<11}", words[index]),
+                        Style::new().fg(Color::White).bold(),
+                    ),
+                ]
+            })
+            .collect();
+        lines.push(Line::from(spans).centered());
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(digits, Style::new().fg(ACCENT).bold())).centered());
+    lines.push(Line::default());
+    let local = app.state().local_sas_confirmed();
+    let peer = app.state().peer_sas_confirmed();
+    lines.push(
+        Line::from(vec![
+            Span::raw("tu: "),
+            if local {
+                Span::styled("✔ confermato", Style::new().fg(OK))
+            } else {
+                Span::styled("in attesa", Style::new().fg(WARN))
+            },
+            Span::raw("     l'altra persona: "),
+            if peer {
+                Span::styled("✔ confermato", Style::new().fg(OK))
+            } else {
+                Span::styled("in attesa", Style::new().fg(WARN))
+            },
+        ])
+        .centered(),
+    );
+    lines.push(Line::default());
+    if local {
+        lines.push(
+            Line::from(format!(
+                "{} Aspetto che anche l'altra persona confermi…",
+                spinner(app)
+            ))
+            .centered(),
+        );
+    } else {
+        lines.push(
+            Line::from(vec![
+                Span::styled(" S ", Style::new().fg(Color::Black).bg(OK).bold()),
+                Span::raw(" coincidono      "),
+                Span::styled(" N ", Style::new().fg(Color::Black).bg(DANGER).bold()),
+                Span::raw(" sono diverse: qualcuno si è messo in mezzo"),
+            ])
+            .centered(),
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(panel("Richiesta di connessione")),
+        rect,
+    );
+}
+
+fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let [main, side] =
+        Layout::horizontal([Constraint::Min(30), Constraint::Length(34)]).areas(area);
+    let [messages, input] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for line in app.state().chat() {
+        let (label, style) = match line.from {
+            ChatParty::Local => ("tu", Style::new().fg(ACCENT).bold()),
+            ChatParty::Peer => ("lui/lei", Style::new().fg(OK).bold()),
+            ChatParty::System => ("•", Style::new().fg(DIM)),
+        };
+        let text_style = if line.from == ChatParty::System {
+            Style::new().fg(DIM)
+        } else {
+            Style::new()
+        };
+        let mut first = true;
+        for part in line.text().split('\n') {
+            let prefix = if first {
+                Span::styled(format!("{label:>7} │ "), style)
+            } else {
+                Span::styled("        │ ".to_owned(), Style::new().fg(DIM))
+            };
+            first = false;
+            lines.push(Line::from(vec![
+                prefix,
+                Span::styled(part.to_owned(), text_style),
+            ]));
+        }
+    }
+    let inner_height = messages.height.saturating_sub(2);
+    let inner_width = usize::from(messages.width.saturating_sub(2)).max(1);
+    let total = lines
+        .iter()
+        .map(|line| line.width().div_ceil(inner_width).max(1))
+        .sum::<usize>();
+    let total = u16::try_from(total).unwrap_or(u16::MAX);
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let bottom = total.saturating_sub(inner_height);
+    let scroll = bottom.saturating_sub(app.chat_scroll());
+    frame.render_widget(
+        paragraph
+            .block(panel("Conversazione cifrata"))
+            .scroll((scroll, 0)),
+        messages,
+    );
+
+    let input_text = app.state().chat_input();
+    let placeholder = input_text.is_empty();
+    let content = if placeholder {
+        Line::from(Span::styled(
+            "scrivi un messaggio, oppure /file <percorso> per inviare un file",
+            Style::new().fg(DIM),
+        ))
+    } else {
+        Line::from(vec![
+            Span::raw(input_text.to_owned()),
+            Span::styled("█", Style::new().fg(ACCENT)),
+        ])
+    };
+    frame.render_widget(
+        Paragraph::new(content).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(ACCENT)),
+        ),
+        input,
+    );
+
+    let mut side_lines = vec![
+        Line::from(Span::styled("File (solo in RAM)", Style::new().bold())),
+        Line::default(),
+    ];
+    if app.state().files().is_empty() {
+        side_lines.push(Line::from(Span::styled(
+            "nessun file",
+            Style::new().fg(DIM),
+        )));
+    }
+    for (index, file) in app.state().files().iter().enumerate() {
+        let arrow = if app.is_sent_file(file.id) {
+            Span::styled("↑ ", Style::new().fg(ACCENT))
+        } else {
+            Span::styled("↓ ", Style::new().fg(OK))
+        };
+        side_lines.push(Line::from(vec![
+            Span::styled(format!("{:>2}. ", index + 1), Style::new().fg(DIM)),
+            arrow,
+            Span::raw(file.name.clone()),
+        ]));
+        side_lines.push(Line::from(Span::styled(
+            format!("      {}", kind_label(file.kind, file.width, file.height)),
+            Style::new().fg(DIM),
+        )));
+    }
+    side_lines.push(Line::default());
+    side_lines.push(Line::from(Span::styled(
+        format!("velocità: {}", gear_label(app.state().gear())),
+        Style::new().fg(DIM),
+    )));
+    frame.render_widget(
+        Paragraph::new(side_lines)
+            .block(panel("Stanza"))
+            .wrap(Wrap { trim: false }),
+        side,
+    );
+}
+
+fn popup(frame: &mut Frame<'_>, width: u16, height: u16) -> Rect {
+    let rect = centered(frame.area(), width, height);
+    frame.render_widget(ClearWidget, rect);
+    rect
+}
+
+fn draw_help(frame: &mut Frame<'_>) {
+    let rect = popup(frame, 74, 22);
+    let rows = [
+        (
+            "Vai online",
+            "ricevi un codice (numero + 10 parole) da dare all'altra persona",
+        ),
+        (
+            "Connettiti",
+            "scrivi il codice: l'app trova la persona su Tor da sola",
+        ),
+        (
+            "Verifica",
+            "confrontate a voce le 6 parole e le 6 cifre: se diverse, premi N",
+        ),
+        ("", ""),
+        ("Invio", "invia il messaggio"),
+        (
+            "/file <percorso>",
+            "invia un file (Tab completa il percorso)",
+        ),
+        ("/apri <n>", "mostra il file n (sparisce se cambi finestra)"),
+        (
+            "/velocita …",
+            "lenta | normale | veloce (traffico costante)",
+        ),
+        ("PgSu / PgGiù", "scorri la conversazione"),
+        ("Esc  /esci", "chiudi la conversazione e cancella tutto"),
+        ("Ctrl+C", "esci subito dall'app"),
+        (
+            "F12  /panico",
+            "PANICO: cancella tutto, avvisa l'altro e chiude",
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (key, help) in rows {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{key:>17}  "), Style::new().fg(ACCENT).bold()),
+            Span::raw(help),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(
+        Line::from(Span::styled(
+            "I file ricevuti vengono ripuliti (metadati, EXIF, codici nascosti) e restano solo in RAM.",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+    );
+    lines.push(
+        Line::from(Span::styled(
+            "premi un tasto per chiudere",
+            Style::new().fg(DIM),
+        ))
+        .centered(),
+    );
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("Aiuto"))
+            .wrap(Wrap { trim: false }),
+        rect,
+    );
+}
+
+fn draw_preview(frame: &mut Frame<'_>, app: &TuiApp, scroll: u16) {
+    let area = frame.area();
+    let rect = popup(
+        frame,
+        area.width.saturating_sub(8),
+        area.height.saturating_sub(4),
+    );
+    let Some(preview) = app.state().preview() else {
+        return;
+    };
+    let name = app
+        .state()
+        .files()
+        .iter()
+        .find(|file| file.id == preview.id())
+        .map_or_else(String::new, |file| file.name.clone());
+    let body = match preview.kind() {
+        CdrKind::Text => {
+            let text = crate::session::sanitize_chat_text(preview.data());
+            Text::from(text)
+        }
+        CdrKind::Png | CdrKind::Jpeg | CdrKind::WebP => Text::from(vec![
+            Line::default(),
+            Line::from(format!(
+                "Immagine {}×{} pixel, ricostruita senza metadati (EXIF, GPS, …).",
+                preview.width(),
+                preview.height()
+            ))
+            .centered(),
+            Line::from(Span::styled(
+                "Il terminale non mostra immagini: i pixel restano solo in RAM.",
+                Style::new().fg(DIM),
+            ))
+            .centered(),
+        ]),
+    };
+    frame.render_widget(
+        Paragraph::new(body)
+            .block(panel(&format!(
+                "{name} · ↑↓ scorri · un altro tasto chiude"
+            )))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        rect,
+    );
+}
+
+fn draw_confirm_leave(frame: &mut Frame<'_>) {
+    let rect = popup(frame, 56, 7);
+    let lines = vec![
+        Line::default(),
+        Line::from("Chiudere la conversazione? Messaggi e file").centered(),
+        Line::from("verranno cancellati dalla memoria.").centered(),
+        Line::default(),
+        Line::from(vec![
+            Span::styled(" S ", Style::new().fg(Color::Black).bg(DANGER).bold()),
+            Span::raw(" chiudi     "),
+            Span::styled(" altro tasto ", Style::new().fg(Color::Black).bg(DIM)),
+            Span::raw(" resta"),
+        ])
+        .centered(),
+    ];
+    frame.render_widget(Paragraph::new(lines).block(panel("Esci")), rect);
+}
+
+#[cfg(test)]
+mod render_tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+
+    fn render(app: &TuiApp) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        terminal.draw(|frame| draw(frame, app)).expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn waiting_screen_shows_every_code_word() {
+        let mut app = TuiApp::new(None, true).expect("app");
+        app.state.generate_code();
+        app.state.set_session_active(true);
+        app.state.set_screen(Screen::Room);
+        let screen = render(&app);
+        let code = *app.state().room_code().expect("code");
+        for word in code.word_strings() {
+            assert!(screen.contains(word), "missing {word}\n{screen}");
+        }
+        assert!(screen.contains(&code.slot().to_string()));
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn join_screen_renders_hints() {
+        let mut app = TuiApp::new(None, false).expect("app");
+        app.state.set_joining(true);
+        app.state.set_screen(Screen::Room);
+        app.state.set_join_input("4821 abac".to_owned());
+        let screen = render(&app);
+        assert!(screen.contains("2/11"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+    }
+}

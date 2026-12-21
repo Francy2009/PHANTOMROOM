@@ -258,6 +258,25 @@ fn map_relay(error: RelayError) -> NetError {
     }
 }
 
+/// Builds the onion identity keypair deterministically derived from a seed.
+fn identity_keypair_from_seed(seed: &[u8; 32]) -> tor_hscrypto::pk::HsIdKeypair {
+    let keypair = tor_llcrypto::pk::ed25519::Keypair::from_bytes(seed);
+    let expanded = tor_llcrypto::pk::ed25519::ExpandedKeypair::from(&keypair);
+    tor_hscrypto::pk::HsIdKeypair::from(expanded)
+}
+
+/// `.onion` address of the identity derived from `seed`.
+///
+/// The host passes the same seed to
+/// [`ArtiTorProvider::launch_onion_service_with_identity`]; the joiner only
+/// needs this address, so peers meet on Tor with nothing but the room code.
+#[must_use]
+pub fn onion_address_from_seed(seed: &[u8; 32]) -> String {
+    let keypair = identity_keypair_from_seed(seed);
+    let public = tor_hscrypto::pk::HsIdKey::from(&keypair);
+    public.id().display_unredacted().to_string()
+}
+
 /// Hosted Arti onion service used for the peer tunnel.
 pub struct OnionService {
     running: Arc<RunningOnionService>,
@@ -282,6 +301,16 @@ impl OnionService {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Err(NetError::TransportInit("onion address unavailable"))
+    }
+
+    /// Whether the service has published a descriptor and is reachable.
+    #[must_use]
+    pub fn is_reachable(&self) -> bool {
+        use tor_hsservice::status::State;
+        matches!(
+            self.running.status().state(),
+            State::Running | State::DegradedReachable
+        )
     }
 
     /// Accepts the next onion stream request.
@@ -385,6 +414,30 @@ impl ArtiTorProvider {
         nickname: &str,
         client_auth: Option<&TorClientAuth>,
     ) -> Result<OnionService, NetError> {
+        self.launch_onion_service_inner(nickname, client_auth, None)
+            .await
+    }
+
+    /// Launches the tunnel onion service with an identity derived from
+    /// `identity_seed` (see [`onion_address_from_seed`]).
+    ///
+    /// The identity key lives only in the ephemeral (RAM) keystore.
+    pub async fn launch_onion_service_with_identity(
+        &self,
+        nickname: &str,
+        client_auth: Option<&TorClientAuth>,
+        identity_seed: &[u8; 32],
+    ) -> Result<OnionService, NetError> {
+        self.launch_onion_service_inner(nickname, client_auth, Some(identity_seed))
+            .await
+    }
+
+    async fn launch_onion_service_inner(
+        &self,
+        nickname: &str,
+        client_auth: Option<&TorClientAuth>,
+        identity_seed: Option<&[u8; 32]>,
+    ) -> Result<OnionService, NetError> {
         let nickname = HsNickname::new(nickname.to_owned())
             .map_err(|_| NetError::TransportInit("invalid onion nickname"))?;
         let mut builder = OnionServiceConfigBuilder::default();
@@ -406,14 +459,30 @@ impl ArtiTorProvider {
         let config = builder
             .build()
             .map_err(|_| NetError::TransportInit("onion service config"))?;
-        let Some((running, requests)) = self
-            .client
-            .launch_onion_service(config)
-            .map_err(|_| NetError::TransportInit("launch onion service"))?
-        else {
-            return Err(NetError::TransportInit("onion service disabled"));
-        };
-        let requests = Box::pin(handle_rend_requests(requests));
+        let launch_error = |_| NetError::TransportInit("launch onion service");
+        let (running, requests): (Arc<RunningOnionService>, BoxStream<'static, StreamRequest>) =
+            match identity_seed {
+                Some(seed) => {
+                    let Some((running, requests)) = self
+                        .client
+                        .launch_onion_service_with_hsid(config, identity_keypair_from_seed(seed))
+                        .map_err(launch_error)?
+                    else {
+                        return Err(NetError::TransportInit("onion service disabled"));
+                    };
+                    (running, Box::pin(handle_rend_requests(requests)))
+                }
+                None => {
+                    let Some((running, requests)) = self
+                        .client
+                        .launch_onion_service(config)
+                        .map_err(launch_error)?
+                    else {
+                        return Err(NetError::TransportInit("onion service disabled"));
+                    };
+                    (running, Box::pin(handle_rend_requests(requests)))
+                }
+            };
         Ok(OnionService { running, requests })
     }
 
@@ -568,5 +637,21 @@ impl TransportProvider for ArtiTorProvider {
             STATUS_NOT_FOUND => Ok(None),
             _ => Err(NetError::MalformedFrame),
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn onion_address_is_deterministic_v3() {
+        let seed = [7u8; 32];
+        let address = onion_address_from_seed(&seed);
+        assert_eq!(address, onion_address_from_seed(&seed));
+        assert!(address.ends_with(".onion"));
+        assert_eq!(address.len(), 56 + ".onion".len());
+        assert_ne!(address, onion_address_from_seed(&[8u8; 32]));
+        assert!(is_valid_mailbox_host(&address));
     }
 }

@@ -6,7 +6,9 @@
 
 pub mod app;
 pub mod app_state;
+pub mod hardening;
 pub mod session;
+pub mod tui;
 pub mod views;
 
 pub use app::{Message, PhantomApp};
@@ -15,7 +17,8 @@ pub use app_state::{
     MAX_CHAT_LINES,
 };
 pub use session::{
-    SessionCommand, SessionError, SessionEvent, SessionHandle, TorJoinError, TorJoinInfo,
+    ProgressStep, SessionCommand, SessionError, SessionEvent, SessionHandle, TorJoinError,
+    TorJoinInfo,
 };
 
 /// Product name shown in the window title.

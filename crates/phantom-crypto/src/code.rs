@@ -47,6 +47,13 @@ pub const KDF_CONTEXT_SLOT_TAG: &str = "phantomroom 2026 mailbox slot tag v1";
 /// Domain separation context for `pake_secret` derivation.
 pub const KDF_CONTEXT_PAKE_SECRET: &str = "phantomroom 2026 spake2 secret v1";
 
+/// Domain separation context for the tunnel onion-service identity seed.
+///
+/// The host derives its Tor onion identity (ed25519) from the room code, so
+/// the joiner can compute the same `.onion` address from the words alone: no
+/// IP address, mailbox or join string has to be exchanged.
+pub const KDF_CONTEXT_ONION_IDENTITY: &str = "phantomroom 2026 onion identity v1";
+
 /// Domain separation context for the checksum word.
 pub const KDF_CONTEXT_CHECKSUM: &str = "phantomroom 2026 code checksum v1";
 
@@ -149,6 +156,40 @@ impl RoomCode {
         blake3::derive_key(KDF_CONTEXT_SLOT_TAG, canonical.as_bytes())
     }
 
+    /// Lenient parser for codes typed by a person.
+    ///
+    /// Accepts spaces, dashes, commas, dots or newlines as separators, any
+    /// letter case and surrounding whitespace, then validates the canonical
+    /// form with [`RoomCode::parse`] (checksum included).
+    pub fn parse_lenient(input: &str) -> Result<Self, CodeError> {
+        let canonical = Zeroizing::new(
+            input
+                .split(|character: char| {
+                    character.is_whitespace() || matches!(character, '-' | ',' | '.' | ';' | '_')
+                })
+                .filter(|field| !field.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join("-"),
+        );
+        Self::parse(&canonical)
+    }
+
+    /// Secret 32-byte seed of the host's tunnel onion identity key.
+    ///
+    /// Both peers derive it from the code: the host turns it into the ed25519
+    /// identity of its onion service, the joiner into the matching `.onion`
+    /// address. It is independent from [`RoomCode::pake_secret`] and from the
+    /// public [`RoomCode::slot_tag`]. Zeroized on drop.
+    #[must_use]
+    pub fn onion_identity_seed(&self) -> Zeroizing<[u8; 32]> {
+        let canonical = Zeroizing::new(self.as_string());
+        Zeroizing::new(blake3::derive_key(
+            KDF_CONTEXT_ONION_IDENTITY,
+            canonical.as_bytes(),
+        ))
+    }
+
     /// Secret 256-bit SPAKE2 input. Zeroized on drop.
     #[must_use]
     pub fn pake_secret(&self) -> Zeroizing<[u8; 32]> {
@@ -196,6 +237,21 @@ fn checksum_word(slot: u16, words: &[u16]) -> u16 {
     }
 }
 
+/// Words of the embedded list that start with `prefix` (at most `limit`).
+///
+/// Used by the terminal UI for typing hints and Tab completion.
+#[must_use]
+pub fn words_with_prefix(prefix: &str, limit: usize) -> Vec<&'static str> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    WORDLIST_TEXT
+        .lines()
+        .filter(|word| word.starts_with(prefix))
+        .take(limit)
+        .collect()
+}
+
 /// Parsing/validation failures for room codes.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CodeError {
@@ -234,6 +290,32 @@ mod tests {
             entropy >= f64::from(MIN_CODE_ENTROPY_BITS),
             "code entropy {entropy} bits is below the {MIN_CODE_ENTROPY_BITS}-bit floor"
         );
+    }
+
+    #[test]
+    fn lenient_parse_accepts_spaces_and_case() {
+        let code = RoomCode::generate();
+        let typed = format!("  {}  ", code.as_string().replace('-', "  ").to_uppercase());
+        assert_eq!(RoomCode::parse_lenient(&typed).expect("lenient"), code);
+        assert!(RoomCode::parse_lenient("1234 not a code").is_err());
+    }
+
+    #[test]
+    fn onion_seed_is_deterministic_and_separated() {
+        let code = RoomCode::generate();
+        let other = RoomCode::generate();
+        assert_eq!(*code.onion_identity_seed(), *code.onion_identity_seed());
+        assert_ne!(*code.onion_identity_seed(), *other.onion_identity_seed());
+        assert_ne!(*code.onion_identity_seed(), *code.pake_secret());
+        assert_ne!(*code.onion_identity_seed(), code.slot_tag());
+    }
+
+    #[test]
+    fn prefix_lookup_finds_words() {
+        let word = word_at(100).expect("word");
+        let hits = words_with_prefix(word, 8);
+        assert!(hits.contains(&word));
+        assert!(words_with_prefix("", 8).is_empty());
     }
 
     #[test]

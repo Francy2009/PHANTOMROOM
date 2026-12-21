@@ -2,6 +2,23 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [Unreleased]
+
+### Added
+- `phantom`: a full-screen terminal app (ratatui/crossterm) with a linear flow
+  — go online, connect with a code, verify six words and digits, chat and
+  files. Italian interface, keyboard-only, focus-locked file previews,
+  `F12` panic wipe, `--demo` practice room without network.
+- Code-only Tor rendezvous: the host's onion identity is derived from the room
+  code (`RoomCode::onion_identity_seed`), so peers meet on Tor with nothing but
+  the words — no IP addresses, mailboxes or `PHANTOM1|...` join strings
+  (`SessionHandle::go_online` / `SessionHandle::connect_with_code`).
+- `RoomCode::parse_lenient` and `words_with_prefix` for typing codes by hand.
+
+### Changed
+- Kernel-cage and memory-tier startup checks moved to `phantom_app::hardening`
+  and are shared by both binaries.
+
 ## [3.0.5] — 2026-11-25
 
 Follow-up security audit and hardening release. Both peers must run this version

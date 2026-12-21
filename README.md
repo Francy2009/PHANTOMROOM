@@ -11,6 +11,41 @@ cage that removes file-write and process-creation primitives after boot.
 > Tor onion service + quorum rendezvous). Tests and Clippy are green.
 > This is a security research artifact, not a replacement for a hardened OS.
 
+## Quick start — `phantom` (terminal app)
+
+The simplest way to use PHANTOMROOM is the full-screen terminal app. It is
+Tor-only and needs no IP addresses, mailboxes or join strings:
+
+```bash
+cargo build --release -p phantom-app
+./target/release/phantom
+```
+
+1. **Vai online** — Tor boots in RAM and you get a code: a number plus ten
+   words. Give it to the other person over a channel you trust.
+2. **Connettiti** — the other person types the code (spaces, case and
+   dashes do not matter; Tab completes a word, typos are caught by the
+   checksum). The app derives your onion address from the words and finds
+   you on Tor by itself.
+3. **Verifica** — a pairing request appears on both screens with six words
+   and six digits. Read them to each other (phone, in person): `S` if they
+   match, `N` if they differ (someone is in the middle).
+4. **Chat** — type and press Enter. `/file <path>` sends a file (Tab
+   completes the path), `/apri <n>` shows a received file, `Esc` closes the
+   room, `F12` is the panic wipe.
+
+How the code-only rendezvous works: the host's onion-service identity key is
+derived from the room code (`RoomCode::onion_identity_seed`, BLAKE3 KDF with
+its own context) and the service runs in Tor restricted-discovery mode with
+the code-derived client-auth key. The joiner computes the same `.onion`
+address and client-auth key from the words. Knowing the address alone is not
+enough to fetch the descriptor, and the tunnel handshake is still keyed by the
+independent PAKE secret and gated by the SAS. The code keeps ~129 bits of
+entropy, so guessing it offline against published descriptors is infeasible.
+
+`phantom --demo` opens a practice room whose peer runs inside the process (no
+network), to try the interface. `phantom --help` lists the options.
+
 ---
 
 ## Architecture
