@@ -18,6 +18,8 @@
 mod rows;
 mod view;
 
+pub use view::end_quietly_on_internal_errors;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1589,11 +1591,6 @@ pub const fn gear_label(gear: MetronomeGear) -> &'static str {
 /// kernel cage.
 pub async fn run(mut app: TuiApp) -> std::io::Result<()> {
     view::run(&mut app).await
-}
-
-/// Restores the terminal before an emergency abort and wipes the screen.
-pub fn emergency_restore() {
-    view::restore_terminal();
 }
 
 /// Delay that lets `PANIC_WIPE` leave the tunnel before the process aborts.

@@ -142,9 +142,9 @@ impl Probe {
         let env = ENV_VARS
             .iter()
             .filter_map(|name| {
-                std::env::var(name)
-                    .ok()
-                    .map(|value| ((*name).to_owned(), value))
+                // Also when it is not text: what matters is that it is there.
+                std::env::var_os(name)
+                    .map(|value| ((*name).to_owned(), value.to_string_lossy().into_owned()))
             })
             .collect();
         Self {

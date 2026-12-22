@@ -70,7 +70,9 @@ pub fn engage_kernel_cage(
     _children: Vec<u32>,
 ) -> Result<Option<CageReport>, String> {
     if let Err(error) = phantom_mem::engage_kernel_cage(&CageRules::default()) {
-        eprintln!("phantom: kernel cage unavailable on this platform: {error}");
+        tell(format_args!(
+            "attenzione: qui il programma non è isolato dal resto del sistema ({error})"
+        ));
     }
     Ok(None)
 }
@@ -117,7 +119,15 @@ fn may_be_sent(path: &Path, home: Option<&Path>) -> bool {
         && !below.components().any(hidden)
 }
 
-/// Reports (and optionally refuses) a downgraded secret-memory tier.
+/// Prints a line for whoever started the program. Unlike `eprintln!` it does not
+/// end the program when nobody can read it.
+pub fn tell(message: impl std::fmt::Display) {
+    use std::io::Write;
+
+    let _ = writeln!(std::io::stderr(), "phantom: {message}");
+}
+
+/// Reports, or refuses if `required`, a downgraded secret-memory tier.
 ///
 /// `phantom-mem` degrades from `memfd_secret` to a guarded `mlock`ed mapping and
 /// finally to an unlocked heap. The last tier is excluded from core dumps but
@@ -131,26 +141,27 @@ fn may_be_sent(path: &Path, home: Option<&Path>) -> bool {
 /// The probe allocates one vault quota, not a token amount: with a small
 /// `RLIMIT_MEMLOCK` a tiny probe succeeds while the real vault silently
 /// downgrades. `raise_memlock_limit` first lifts the soft limit to the hard one.
-pub fn report_memory_tier() {
+///
+/// # Errors
+/// When the secrets cannot be locked and `required` is set.
+pub fn check_memory_tier(required: bool) -> Result<(), String> {
     use phantom_mem::{MemorySecurityTier, DEFAULT_VAULT_QUOTA_BYTES};
 
     phantom_mem::raise_memlock_limit();
     let tier = phantom_mem::probe_memory_tier(DEFAULT_VAULT_QUOTA_BYTES);
     if tier.at_least(MemorySecurityTier::MlockedGuarded) {
-        return;
+        return Ok(());
     }
-
-    eprintln!(
-        "phantom: WARNING — secrets cannot be locked in RAM (tier: {}); \
-         chat, keys and decrypted files may be paged to swap or hibernation",
-        tier.as_str()
+    let problem = format!(
+        "la RAM non si può bloccare: messaggi, chiavi e file potrebbero finire sul disco (swap o \
+         ibernazione). Il limite `ulimit -l` deve essere almeno {}",
+        DEFAULT_VAULT_QUOTA_BYTES / 1024
     );
-    eprintln!("phantom: raise RLIMIT_MEMLOCK (ulimit -l) to at least the vault quota");
-
-    if std::env::args().any(|arg| arg == "--require-locked-secrets") {
-        eprintln!("phantom: --require-locked-secrets is set — refusing to run");
-        std::process::exit(1);
+    if required {
+        return Err(format!("{problem} (--require-locked-secrets)"));
     }
+    tell(format_args!("attenzione: {problem}"));
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

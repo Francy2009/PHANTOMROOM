@@ -4,55 +4,65 @@
 //! everything (going online, connecting with a code, verification, chat and
 //! files) happens from there. Tor only; nothing is written to disk.
 
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use phantom_app::hardening::{engage_kernel_cage, report_memory_tier};
-use phantom_app::tui::{run, TuiApp};
+use phantom_app::hardening::{check_memory_tier, engage_kernel_cage, tell};
+use phantom_app::tui::{end_quietly_on_internal_errors, run, TuiApp};
 use phantom_mem::apply_early_hardening;
 use phantom_net::pluggable::{BridgeRuntime, BridgeSetup};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    end_quietly_on_internal_errors();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print_usage();
+        // Whoever reads may stop halfway (`phantom --help | head`).
+        let _ = writeln!(std::io::stdout(), "{}", usage());
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        println!("phantom {}", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(std::io::stdout(), "phantom {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let options = match Options::parse(&args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("phantom: {message}  (phantom --help)");
+            tell(format_args!("{message}  (phantom --help)"));
             return ExitCode::from(2);
         }
     };
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eprintln!("phantom: va avviato in un terminale interattivo");
+        tell("va avviato in un terminale interattivo");
         return ExitCode::from(2);
     }
-    if let Err(error) = apply_early_hardening() {
-        eprintln!("phantom: early hardening failed: {error} — refusing to run");
-        return ExitCode::FAILURE;
-    }
-    report_memory_tier();
-    let result = start(&options);
+    let result = protect(&options).and_then(|bridges| start(&options, bridges.as_deref()));
     // Whatever happened, nothing of Tor stays in RAM.
     phantom_mem::wipe_scratch();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("phantom: {message}");
+            tell(message);
             ExitCode::FAILURE
         }
     }
 }
 
+/// Protects the process before it holds any secret. Returns the text of the
+/// bridge file.
+fn protect(options: &Options) -> Result<Option<String>, String> {
+    // The shell may pass this file already open (`--ponti <(…)`): it must be
+    // read before everything open is closed.
+    let bridges = options.bridges.as_deref().map(read_bridges).transpose()?;
+    apply_early_hardening()
+        .map_err(|error| format!("non riesco a proteggere la memoria del programma: {error}"))?;
+    check_memory_tier(options.require_locked_secrets)?;
+    Ok(bridges)
+}
+
 /// Closes the program in its cage and runs the app until the person leaves.
-fn start(options: &Options) -> Result<(), String> {
+fn start(options: &Options, bridges: Option<&str>) -> Result<(), String> {
     // First look for terminal recorders, tracers and X11 (read-only /proc).
     let observers = phantom_app::observers::inspect();
     // The transports and Tor keep their state in it.
@@ -61,10 +71,8 @@ fn start(options: &Options) -> Result<(), String> {
     }
     // Pluggable transports are separate programs: they must be started
     // before the cage forbids executing anything.
-    let mut bridges = options
-        .bridges
-        .as_ref()
-        .map(|file| start_bridges(file, options.transport.as_deref()))
+    let mut bridges = bridges
+        .map(|text| start_bridges(text, options.transport.as_deref()))
         .transpose()
         .map_err(|message| {
             format!("ponti: {message} — non parto senza (nessun ripiego su Tor diretto)")
@@ -80,7 +88,7 @@ fn start(options: &Options) -> Result<(), String> {
         .unwrap_or_default();
     // Before any runtime thread exists, so every thread inherits the cage.
     let cage = engage_kernel_cage(ports, transports).map_err(|error| {
-        format!("kernel cage not engaged: {error} — refusing to run unconfined")
+        format!("il sistema non isola il programma: {error} — non parto senza isolamento")
     })?;
     if let Some(bridges) = bridges.as_mut() {
         bridges.start_draining();
@@ -89,10 +97,10 @@ fn start(options: &Options) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+        .map_err(|error| format!("avvio non riuscito: {error}"))?;
     runtime.block_on(async {
         let mut app = TuiApp::new(cage, options.demo)
-            .map_err(|error| format!("cannot initialise RAM vault: {error} — refusing to run"))?;
+            .map_err(|error| format!("memoria protetta non disponibile: {error}"))?;
         app.watch_observers(observers);
         if options.multipath {
             app.enable_multipath();
@@ -102,7 +110,7 @@ fn start(options: &Options) -> Result<(), String> {
         }
         run(app)
             .await
-            .map_err(|error| format!("terminal error: {error}"))
+            .map_err(|error| format!("errore del terminale: {error}"))
     })
 }
 
@@ -110,6 +118,7 @@ fn start(options: &Options) -> Result<(), String> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
     demo: bool,
+    require_locked_secrets: bool,
     cover: bool,
     multipath: bool,
     bridges: Option<PathBuf>,
@@ -117,32 +126,35 @@ struct Options {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Result<Self, String> {
+    /// The names of files may contain anything, those of the options are text.
+    fn parse(args: &[OsString]) -> Result<Self, String> {
         let mut options = Self::default();
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
-            let (name, inline) = match arg.split_once('=') {
-                Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
-                _ => (arg.as_str(), None),
+            let unknown = || format!("opzione sconosciuta: {}", arg.display());
+            let text = arg.to_str().ok_or_else(unknown)?;
+            let (name, inline) = match text.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => (name, Some(value.into())),
+                _ => (text, None),
             };
             let mut value = |what: &str| {
                 inline
                     .clone()
                     .or_else(|| iter.next().cloned())
-                    .filter(|value| !value.is_empty())
+                    .filter(|value: &OsString| !value.is_empty())
                     .map(PathBuf::from)
                     .ok_or_else(|| format!("{name} richiede {what}"))
             };
             match name {
                 "--demo" => options.demo = true,
-                "--require-locked-secrets" => {}
+                "--require-locked-secrets" => options.require_locked_secrets = true,
                 "--rumore" | "--cover" => options.cover = true,
                 "--percorsi" | "--multipath" => options.multipath = true,
                 "--ponti" | "--bridges" => options.bridges = Some(value("un file di ponti")?),
                 "--trasporto" | "--transport" => {
                     options.transport = Some(value("il percorso del programma")?);
                 }
-                _ => return Err(format!("opzione sconosciuta: {arg}")),
+                _ => return Err(unknown()),
             }
         }
         if options.transport.is_some() && options.bridges.is_none() {
@@ -161,44 +173,46 @@ impl Options {
     }
 }
 
-/// Reads the bridge file and starts the transports it needs.
-fn start_bridges(
-    file: &std::path::Path,
-    transport: Option<&std::path::Path>,
-) -> Result<BridgeRuntime, String> {
+/// The text of the bridge file.
+fn read_bridges(file: &Path) -> Result<String, String> {
     use std::io::Read;
 
     const MAX_BRIDGE_FILE: u64 = 64 * 1024;
     let mut text = String::new();
     std::fs::File::open(file)
         .and_then(|handle| handle.take(MAX_BRIDGE_FILE).read_to_string(&mut text))
-        .map_err(|error| format!("impossibile leggere {}: {error}", file.display()))?;
+        .map_err(|error| format!("ponti: impossibile leggere {}: {error}", file.display()))?;
+    Ok(text)
+}
+
+/// Starts the transports that the bridges need.
+fn start_bridges(text: &str, transport: Option<&Path>) -> Result<BridgeRuntime, String> {
     let transport = transport
         .map(|path| {
             std::fs::canonicalize(path)
                 .map_err(|error| format!("trasporto {}: {error}", path.display()))
         })
         .transpose()?;
-    eprintln!("phantom: avvio dei ponti…");
+    tell("avvio dei ponti…");
     let runtime = phantom_net::pluggable::setup_bridges(
-        &text,
+        text,
         transport.as_deref(),
         &phantom_net::pluggable::default_search_dirs(),
     )
     .map_err(|error| error.to_string())?;
     if let Some(setup) = phantom_net::pluggable::installed_bridges() {
         if !setup.all_obfuscated() {
-            eprintln!(
-                "phantom: attenzione: alcuni ponti non hanno un trasporto offuscato: \
-                 chi osserva la rete può ancora riconoscere Tor"
+            tell(
+                "attenzione: alcuni ponti non hanno un trasporto offuscato: chi osserva la rete \
+                 può ancora riconoscere Tor",
             );
         }
     }
     Ok(runtime)
 }
 
-fn print_usage() {
-    println!(
+fn usage() -> String {
+    format!(
         "phantom {} — comunicazione effimera via Tor\n\
          \n\
          Uso:\n\
@@ -224,7 +238,7 @@ fn print_usage() {
                                       (di solito trovato da solo)\n\
            -h, --help                 questo aiuto",
         env!("CARGO_PKG_VERSION")
-    );
+    )
 }
 
 #[cfg(test)]
@@ -232,7 +246,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Options, String> {
-        Options::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        Options::parse(&args.iter().map(OsString::from).collect::<Vec<_>>())
     }
 
     #[test]
@@ -248,6 +262,7 @@ mod tests {
             ]),
             Ok(Options {
                 demo: false,
+                require_locked_secrets: false,
                 cover: true,
                 multipath: true,
                 bridges: Some("/a/b.txt".into()),
@@ -261,6 +276,20 @@ mod tests {
         assert!(parse(&["--demo", "--rumore"]).is_err());
         assert!(parse(&["--demo", "--percorsi"]).is_err());
         assert!(parse(&["--boh"]).is_err());
-        assert!(parse(&["--demo", "--require-locked-secrets"]).is_ok_and(|o| o.demo));
+        assert!(parse(&["--demo", "--require-locked-secrets"])
+            .is_ok_and(|options| options.demo && options.require_locked_secrets));
+    }
+
+    /// Linux accepts names that are not text.
+    #[cfg(unix)]
+    #[test]
+    fn any_file_name_is_accepted() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let odd = OsString::from_vec(b"ponti-\xff.txt".to_vec());
+        let options = Options::parse(&["--ponti".into(), odd.clone()]).expect("options");
+        assert_eq!(options.bridges, Some(PathBuf::from(&odd)));
+        let refused = Options::parse(&[odd]).expect_err("not an option");
+        assert!(refused.contains("opzione sconosciuta"), "{refused}");
     }
 }

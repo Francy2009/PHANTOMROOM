@@ -145,11 +145,11 @@ pub fn probe_memory_tier(bytes: usize) -> MemorySecurityTier {
 /// Secret allocation failures. All variants are fail-closed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SecretAllocError {
-    #[error("secret allocation of {requested} bytes exceeds the {limit}-byte limit")]
+    #[error("{requested} byte sono troppi (massimo {limit})")]
     TooLarge { requested: usize, limit: usize },
-    #[error("secret allocation length overflow")]
+    #[error("dimensione non valida")]
     LengthOverflow,
-    #[error("secret allocation failed: {0}")]
+    #[error("memoria non concessa dal sistema ({0})")]
     AllocationFailed(&'static str),
 }
 
@@ -726,6 +726,16 @@ mod tests {
     fn secret_vec_falls_back_to_guarded_heap_when_mlock_denied() {
         if std::env::var_os("PHANTOM_MLOCK_CHILD").is_some() {
             DISABLE_TIER1.store(true, Ordering::Relaxed);
+
+            // The limit does not bind the administrator.
+            // SAFETY: scalar arguments only, in a process of its own.
+            let rc = unsafe {
+                match libc::geteuid() {
+                    0 => libc::setresuid(65_534, 65_534, 65_534),
+                    _ => 0,
+                }
+            };
+            assert_eq!(rc, 0, "setresuid: {}", std::io::Error::last_os_error());
 
             let mut current = libc::rlimit {
                 rlim_cur: 0,

@@ -281,9 +281,7 @@ pub fn engage_kernel_cage(rules: &CageRules) -> KernelResult<CageReport> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = rules;
-        Err(KernelError::Unavailable(
-            "Landlock and Seccomp require Linux",
-        ))
+        Err(KernelError::Unavailable("serve Linux"))
     }
 }
 
@@ -342,10 +340,10 @@ fn landlock_files(rules: &CageRules) -> KernelResult<bool> {
 
     match status.ruleset {
         RulesetStatus::FullyEnforced => Ok(true),
-        RulesetStatus::PartiallyEnforced => Err(KernelError::Rejected(
-            "landlock only partially enforced; refusing a partial cage",
-        )),
-        RulesetStatus::NotEnforced => Err(KernelError::Unavailable("Landlock not enforced")),
+        // A partial cage is refused as well.
+        RulesetStatus::PartiallyEnforced | RulesetStatus::NotEnforced => Err(
+            KernelError::Unavailable("serve Linux 6.2 o più recente, con Landlock attivo"),
+        ),
     }
 }
 
@@ -379,7 +377,7 @@ fn apply_seccomp(rules: &CageRules) -> KernelResult<()> {
 
     let target_arch: TargetArch = std::env::consts::ARCH
         .try_into()
-        .map_err(|_| KernelError::Unavailable("unsupported seccomp architecture"))?;
+        .map_err(|_| KernelError::Unavailable("processore non previsto"))?;
     // Fail-closed: a filter installed only on the calling thread would leave
     // the threads of the async runtime unconfined.
     let install = |rules: BTreeMap<i64, Vec<SeccompRule>>, errno: i32| {

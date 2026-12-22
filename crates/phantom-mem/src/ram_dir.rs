@@ -29,23 +29,24 @@ const SUFFIX_BYTES: usize = 8;
 /// Attempts before giving up on a name collision.
 const ATTEMPTS: usize = 8;
 
-/// Failures while creating or validating a RAM directory.
+/// Failures while creating or validating a RAM directory. The messages are shown
+/// to the person.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RamDirError {
     /// The parent directory does not exist or is not writable.
-    #[error("cannot create a private directory in {parent}")]
+    #[error("impossibile creare una cartella privata in {parent}")]
     Create {
         /// Parent directory that was used.
         parent: String,
     },
     /// The directory exists but is not a RAM filesystem.
-    #[error("{path} is not a RAM-backed filesystem")]
+    #[error("{path} non è in RAM")]
     NotRamBacked {
         /// Path that failed the check.
         path: String,
     },
     /// The directory is not reserved to its owner.
-    #[error("{path} is not reserved to its owner")]
+    #[error("{path} non è riservata al proprietario")]
     Permissions {
         /// Path that failed the check.
         path: String,

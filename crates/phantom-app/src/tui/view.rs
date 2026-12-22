@@ -7,13 +7,14 @@ use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, EventStream,
 };
 use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType};
+use crossterm::terminal::{enable_raw_mode, Clear, ClearType, EnterAlternateScreen};
 use futures::StreamExt;
+use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear as ClearWidget, Paragraph, Wrap};
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::{DefaultTerminal, Frame, Terminal};
 
 use super::rows::{drawn, end_of, one_row, RowIndex, Rows};
 use super::{
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::app_state::{ChatLine, ChatParty, Delivery, FileEntry, Screen};
 use crate::cover::CoverStatus;
+use crate::hardening::tell;
 use crate::observers::Severity;
 use phantom_crypto::multipath::PATHS;
 use phantom_wasm_cdr::CdrKind;
@@ -46,9 +48,42 @@ pub fn restore_terminal() {
     let _ = ratatui::try_restore();
 }
 
+/// Takes the whole terminal. `ratatui::init` would do the same, but also put a
+/// hook of its own in front of [`end_quietly_on_internal_errors`].
+fn take_terminal() -> std::io::Result<DefaultTerminal> {
+    enable_raw_mode()?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
+    Terminal::new(CrosstermBackend::new(stdout()))
+}
+
+/// From here on an internal error, in any thread, ends the program like an
+/// emergency: nothing of it stays in RAM or on the screen.
+///
+/// Only the place of the error is printed. The message of Rust may quote what
+/// the program was handling: "byte index 3 is not a char boundary; it is inside
+/// 'è' (bytes 2..4) of `…`", with the text of a message in it.
+pub fn end_quietly_on_internal_errors() {
+    std::panic::set_hook(Box::new(|info| {
+        // Before anything that could fail in turn.
+        phantom_mem::wipe_scratch();
+        restore_terminal();
+        let place = info
+            .location()
+            .map_or_else(String::new, |place| format!(" ({place})"));
+        tell(format_args!(
+            "errore interno{place}: tutto è stato cancellato e il programma si è chiuso"
+        ));
+        std::process::abort();
+    }));
+}
+
 pub async fn run(app: &mut TuiApp) -> std::io::Result<()> {
-    let mut terminal = ratatui::init();
-    let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
+    let mut terminal = take_terminal().inspect_err(|_| restore_terminal())?;
     let result = event_loop(&mut terminal, app).await;
     // First of all: if the terminal was closed, `Terminal` stops the program
     // when it is dropped, because it cannot show the cursor again.
@@ -1380,6 +1415,51 @@ mod render_tests {
             app.status().contains("Un invio non risulta arrivato."),
             "{}",
             app.status()
+        );
+    }
+
+    /// The message of an internal error may quote a conversation, and with it
+    /// the program would leave the state of Tor behind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_internal_error_shows_and_leaves_nothing() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD: &str = "PHANTOM_INTERNAL_ERROR";
+        if std::env::var_os(CHILD).is_some() {
+            end_quietly_on_internal_errors();
+            let scratch = phantom_mem::claim_scratch().expect("scratch");
+            std::fs::write(scratch.join("state"), "x").expect("state");
+            println!("{}", scratch.display());
+            let text = "perché no".to_owned();
+            // Halfway through a letter.
+            let wrong = std::thread::spawn(move || text[..6].len());
+            panic!("still running: {:?}", wrong.join());
+        }
+
+        let module = module_path!();
+        let module = module.strip_prefix("phantom_app::").unwrap_or(module);
+        let output = std::process::Command::new(std::env::current_exe().expect("binary"))
+            .arg("--exact")
+            .arg(format!(
+                "{module}::an_internal_error_shows_and_leaves_nothing"
+            ))
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .expect("child");
+        assert_eq!(output.status.signal(), Some(6), "{}", output.status);
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let scratch = printed
+            .lines()
+            .find_map(|line| line.find("/dev/shm/").map(|at| &line[at..]))
+            .expect("directory");
+        assert!(!std::path::Path::new(scratch).exists());
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains("errore interno ("), "{told}");
+        assert!(
+            !told.contains("perch") && !told.contains("running"),
+            "{told}"
         );
     }
 

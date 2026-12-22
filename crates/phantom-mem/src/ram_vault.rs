@@ -46,19 +46,19 @@ const AAD_BLOB: &[u8] = b"blob";
 /// Vault failures. Every variant is fail-closed: no partial plaintext escapes.
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
-    #[error("vault quota exceeded: requested {requested} bytes, limit {limit} bytes")]
+    #[error("spazio esaurito: servono {requested} byte, il massimo è {limit}")]
     QuotaExceeded { requested: usize, limit: usize },
-    #[error("vault blob not found: {0}")]
+    #[error("il contenuto {0} non c'è")]
     NotFound(u64),
-    #[error("vault blob authentication failed")]
+    #[error("il contenuto è stato alterato")]
     AuthenticationFailed,
-    #[error("vault is sealed")]
+    #[error("è già stata cancellata")]
     Sealed,
-    #[error("vault blob already exists: {0}")]
+    #[error("il contenuto {0} c'è già")]
     AlreadyExists(u64),
-    #[error("vault crypto failure")]
+    #[error("cifratura non riuscita")]
     Crypto,
-    #[error("vault secret allocation failed: {0}")]
+    #[error(transparent)]
     Allocation(#[from] SecretAllocError),
 }
 
