@@ -57,7 +57,8 @@ with the help of an artificial intelligence.
   whoever builds it.
 - `scripts/tor-testnet.sh` and `crates/phantom-app/tests/tor_network.rs`: a
   private Tor network on localhost and end-to-end sessions over it, relays
-  killed and frozen included (`test-network` feature, never in releases).
+  killed and frozen and an obfs4 bridge included (`test-network` feature, never
+  in releases).
 - Continuous checks on every branch and once a week (`ci.yml`, `TESTING.md`):
   seven fuzz targets on everything that arrives from outside, known-answer
   vectors computed by an independent Python program, AddressSanitizer and

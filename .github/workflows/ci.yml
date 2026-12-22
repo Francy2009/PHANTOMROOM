@@ -178,7 +178,7 @@ jobs:
       - name: Install Rust and Tor
         run: |
           rustup toolchain install "$STABLE" --profile minimal -t wasm32-unknown-unknown && rustup default "$STABLE"
-          sudo apt-get update && sudo apt-get install -y tor iproute2
+          sudo apt-get update && sudo apt-get install -y tor obfs4proxy iproute2
           # The package starts a client of the public network: not needed.
           sudo systemctl disable --now tor.service tor@default.service || true
       - name: Build

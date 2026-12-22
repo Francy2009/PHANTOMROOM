@@ -27,7 +27,7 @@ if the repository becomes public.
 | Tests | yes | yes | The whole workspace; the sandbox, the cryptography and the wiping of the memory also with the optimisations of the releases |
 | Fuzzing | saved inputs + 30 s per target | saved inputs + 10 min per target | Nothing that arrives from outside crashes the application or breaks a rule |
 | Memory errors | yes | yes | The `unsafe` code under AddressSanitizer and Valgrind |
-| Private Tor network | no | yes | Real conversations over Tor circuits, with relays killed and frozen; keys and messages that do not stay in memory, with optimisations too |
+| Private Tor network | no | yes | Real conversations over Tor circuits, with relays killed and frozen, and through an obfs4 bridge; keys and messages that do not stay in memory, with optimisations too |
 | Coverage and complete vectors | no | yes | A report of the lines run by the tests; also the 64 MiB Argon2id computed in Python |
 
 Tags go through `reproducible-release.yml`, which repeats the checks on the
@@ -47,6 +47,7 @@ commit that gets signed.
 | Records the connection to the first relay, for the day of the quantum computers | It was agreed on with X25519MLKEM768 | `the_first_relay_is_offered_post_quantum_keys` |
 | Watches sizes and times | Always 4096 bytes, at a fixed rhythm | `traffic_is_always_4096_and_never_stops`, `noise_and_session_have_the_same_volume` (Tor) |
 | Watches when the noise of `--rumore` stops | It does not: a conversation goes through the same Tor client, and the noise fills what it leaves empty | `a_session_waits_for_the_tor_client_of_the_noise`, `a_conversation_uses_the_tor_client_of_the_noise` (Tor) |
+| Looks at who connects to Tor, or blocks it | With `--ponti` the program reaches nothing but the client of the bridge, and does not start without it | `a_conversation_through_a_bridge` (Tor), `connections_only_reach_the_listed_ports`, `a_failing_or_silent_transport_is_refused` |
 | Controls one of the three circuits | Reads nothing, blocks nothing, is reported | `one_share_is_uniform_whatever_the_cell_is`, `an_altered_path_is_closed_and_reported`, fuzz `paths` |
 | Wants the session to use one circuit only | An error, never a silent fallback | `no_silent_fallback_to_one_path`, `an_altered_offer_is_refused` |
 | Connects to the address without knowing the code | Cannot become a path, cannot block the opening | `strangers_cannot_become_a_path`, `a_flood_of_strangers_ends_the_opening`, fuzz `strangers` |
@@ -168,8 +169,8 @@ The script says which tests each tool cannot run, and why. Miri cannot be used o
 
 ### Private Tor network
 
-Fifteen Tor processes on this machine; nothing touches the public network. It
-needs the packages `tor` and `iproute2`.
+Fifteen Tor relays and a bridge on this machine; nothing touches the public
+network. It needs the packages `tor`, `obfs4proxy` and `iproute2`.
 
 ```bash
 scripts/tor-testnet.sh start /tmp/tor-net

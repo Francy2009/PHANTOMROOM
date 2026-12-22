@@ -818,8 +818,9 @@ mod tests {
         ));
     }
 
-    /// Runs against a real obfs4 client when one is installed (CI images
-    /// usually have none; the managed protocol is covered above).
+    /// Runs against a real obfs4 client when one is installed. The CI has one
+    /// only for the conversations of `phantom-app/tests/tor_network.rs`, which
+    /// go through a real bridge too.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_obfs4_client_reports_a_loopback_socks_port() {

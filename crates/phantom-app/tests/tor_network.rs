@@ -13,6 +13,7 @@
 #![cfg(all(feature = "test-network", target_os = "linux"))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use phantom_app::session::{OnlineOptions, SessionEvent, SessionHandle};
 use phantom_crypto::multipath::PathPolicy;
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
+use phantom_net::pluggable::{default_search_dirs, installed_bridges, setup_bridges, BridgeSetup};
 use phantom_net::{ArtiTorProvider, MetronomeGear, PathStatus};
 use phantom_wasm_cdr::CdrKind;
 use tokio::sync::mpsc;
@@ -417,18 +419,31 @@ async fn session_over_three_circuits() {
         .expect("emergency wipe");
 }
 
-/// The kernel cage is for the whole process, so the conversation takes place in
-/// another one: started, closed in and cleaned up like the application.
 #[test]
 fn a_conversation_inside_the_kernel_cage() {
+    talk_in_the_cage("a_conversation_inside_the_kernel_cage", None);
+}
+
+/// As with `--ponti`, through a real obfs4 bridge: of everything that listens
+/// on this computer, the relays included, the cage lets the program reach only
+/// the client of the bridge.
+#[test]
+fn a_conversation_through_a_bridge() {
+    let bridge = std::fs::read_to_string(network().join("bridge.txt")).expect("bridge");
+    talk_in_the_cage("a_conversation_through_a_bridge", Some(&bridge));
+}
+
+/// The kernel cage is for the whole process, so the conversation takes place in
+/// another one, which runs only `test` and gets here again: started, closed in
+/// and cleaned up like the application.
+fn talk_in_the_cage(test: &str, bridge: Option<&str>) {
     const DOCUMENT: &str = "PHANTOM_CAGE_DOCUMENT";
     let text = "Letto da un programma che non può scrivere.\n".repeat(1_000);
     let Some(document) = std::env::var_os(DOCUMENT).map(PathBuf::from) else {
         let document = std::env::temp_dir().join(format!("nota-{}.txt", std::process::id()));
         std::fs::write(&document, &text).expect("document");
         let status = Command::new(std::env::current_exe().expect("test program"))
-            .args(["--exact", "a_conversation_inside_the_kernel_cage"])
-            .args(["--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env(DOCUMENT, &document)
             .status();
         std::fs::remove_file(&document).expect("still there");
@@ -436,9 +451,18 @@ fn a_conversation_inside_the_kernel_cage() {
         return;
     };
     phantom_mem::apply_early_hardening().expect("early hardening");
-    let cage = engage_kernel_cage(None, Vec::new()).expect("kernel cage");
+    let scratch = phantom_mem::claim_scratch().expect("scratch");
+    let mut transport =
+        bridge.map(|lines| setup_bridges(lines, None, &default_search_dirs()).expect("transport"));
+    let ports = installed_bridges().map(BridgeSetup::ports);
+    assert_eq!(ports.as_ref().map(Vec::len), bridge.map(|_| 1));
+    let processes = transport.as_ref().map(|t| t.process_ids());
+    let cage = engage_kernel_cage(ports, processes.unwrap_or_default()).expect("kernel cage");
     assert!(cage.is_some_and(|cage| cage.fully_enforced()));
-    let scratch = phantom_mem::scratch();
+    if let Some(transport) = &mut transport {
+        transport.start_draining();
+        TcpStream::connect(("127.0.0.1", OR_BASE)).expect_err("only through the bridge");
+    }
     std::fs::remove_file(&document).expect_err("the cage is closed");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -448,7 +472,12 @@ fn a_conversation_inside_the_kernel_cage() {
     runtime.block_on(async {
         let (mut host, mut joiner) = meet(MetronomeGear::Balanced, PathPolicy::Request).await;
         assert_eq!(joiner.paths.map(|paths| paths.live()), Some(3));
-        assert_eq!(std::fs::read_dir(scratch).expect("scratch").count(), 2);
+        // One for each client of Tor, and that of the transport.
+        let folders = 2 + usize::from(bridge.is_some());
+        assert_eq!(
+            std::fs::read_dir(scratch).expect("scratch").count(),
+            folders
+        );
         let mut times = talk(&mut host, &mut joiner, "ciao", 10)
             .await
             .expect("chat");

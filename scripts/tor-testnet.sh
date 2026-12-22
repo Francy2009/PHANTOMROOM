@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Private Tor network on 127.0.0.1, for the end-to-end tests that need real
-# Tor circuits and onion services (3 directory authorities + 12 relays).
+# Tor circuits and onion services (3 directory authorities + 12 relays), and
+# an obfs4 bridge to enter it.
 #
 #   scripts/tor-testnet.sh start  DIR   build and start the network, wait for it
 #   scripts/tor-testnet.sh stop   DIR   stop only the processes started from DIR
 #   scripts/tor-testnet.sh status DIR   show the relays in the consensus
 #
-# DIR/network.txt is what `ArtiTorProvider::new_on_test_network` reads.
-# Needs `tor` and `tor-gencert` (Debian/Ubuntu package `tor`). Nothing here
-# touches the public Tor network.
+# DIR/network.txt is what `ArtiTorProvider::new_on_test_network` reads, and
+# DIR/bridge.txt is a file for `--ponti`.
+# Needs `tor`, `tor-gencert` and `obfs4proxy` (Debian/Ubuntu packages `tor` and
+# `obfs4proxy`). Nothing here touches the public Tor network.
 set -euo pipefail
 
 AUTHORITIES=3
@@ -17,8 +19,9 @@ RELAYS=${TESTNET_RELAYS:-12}
 FIRST_VOTES=40
 OR_BASE=${TESTNET_OR_BASE:-27000}
 DIR_BASE=${TESTNET_DIR_BASE:-28000}
+BRIDGE_PORT=${TESTNET_BRIDGE_PORT:-29000}
 
-usage() { sed -n '2,12p' "$0"; exit 2; }
+usage() { sed -n '2,13p' "$0"; exit 2; }
 [ $# -eq 2 ] || usage
 action=$1
 mkdir -p "$2"
@@ -48,6 +51,9 @@ CONF
 }
 
 start() {
+  for program in tor tor-gencert obfs4proxy; do
+    command -v "$program" > /dev/null || { echo "missing: $program" >&2; exit 1; }
+  done
   [ ! -e "$root/authorities" ] || { echo "already built: $root" >&2; exit 1; }
   : > "$root/authorities"
   : > "$root/network.txt"
@@ -108,11 +114,40 @@ CONF
   printf 'waiting for a consensus with every relay'
   for ((t = 0; t < 180; t++)); do
     if [ "$(consensus_relays)" -ge $((AUTHORITIES + RELAYS)) ]; then
-      echo; status; return
+      echo; status; start_bridge; return
     fi
     printf .; sleep 1
   done
   echo; echo "timeout: $(consensus_relays) relays in the consensus" >&2; exit 1
+}
+
+# One more relay, that only the file for `--ponti` names.
+start_bridge() {
+  local dir line; dir=$(node_dir $((AUTHORITIES + RELAYS)))
+  mkdir -p -m 700 "$dir"
+  { common_config $((AUTHORITIES + RELAYS)) | grep -v '^Exit'
+    cat "$root/authorities"
+    cat <<CONF
+BridgeRelay 1
+PublishServerDescriptor 0
+ExtORPort auto
+ServerTransportPlugin obfs4 exec $(command -v obfs4proxy)
+ServerTransportListenAddr obfs4 127.0.0.1:$BRIDGE_PORT
+CONF
+  } > "$dir/torrc"
+  tor -f "$dir/torrc" --quiet
+  for ((t = 0; t < 60; t++)); do
+    # The transport writes the line with its key, not where it is and whose.
+    line=$(grep '^Bridge ' "$dir/pt_state/obfs4_bridgeline.txt" 2>/dev/null || true)
+    if [ -n "$line" ] && [ -s "$dir/fingerprint" ]; then
+      line=${line/<IP ADDRESS>:<PORT>/127.0.0.1:$BRIDGE_PORT}
+      line=${line/<FINGERPRINT>/$(awk '{ print $2 }' "$dir/fingerprint")}
+      echo "$line" > "$root/bridge.txt"
+      echo "bridge ready"; return
+    fi
+    sleep 1
+  done
+  echo "timeout: no bridge" >&2; exit 1
 }
 
 consensus_relays() {

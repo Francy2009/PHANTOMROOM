@@ -260,7 +260,7 @@ impl ArtiTorProvider {
     /// to exercise real circuits and onion services offline.
     #[cfg(all(feature = "test-network", target_os = "linux"))]
     pub async fn new_on_test_network(description: &str) -> Result<Self, NetError> {
-        let (mut builder, ram_dir) = Self::ram_config(None)?;
+        let (mut builder, ram_dir) = Self::ram_config(crate::pluggable::installed_bridges())?;
         crate::test_network::apply(&mut builder, description)
             .ok_or(NetError::TransportInit("descrizione della rete di prova"))?;
         Self::bootstrap(builder, ram_dir).await
