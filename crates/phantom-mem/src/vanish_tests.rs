@@ -36,7 +36,7 @@ fn returned_call() {
 fn leave_secrets_and_vanish() -> ! {
     let mut large = vec![0; 4 << 20];
     large[3 << 20..][..32].copy_from_slice(&secret(1));
-    std::mem::forget((black_box(secret(0).to_vec()), large));
+    std::mem::forget(black_box((secret(0).to_vec(), large)));
     let threads: [fn(); 3] = [
         || std::thread::sleep(Duration::from_secs(3600)),
         || {
