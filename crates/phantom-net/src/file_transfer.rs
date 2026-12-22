@@ -445,12 +445,26 @@ async fn send_control(
     send_cell(sender, cell_type, stream_id, Vec::new()).await
 }
 
+/// Characters that reorder or hide the text around them: a name or a message
+/// could look like another one (`photo<U+202E>gnp.exe` shows `photoexe.png`).
+#[must_use]
+pub const fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn sanitize_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("file");
     let mut out = String::with_capacity(base.len().min(128));
     for character in base
         .chars()
-        .filter(|character| !character.is_control())
+        .filter(|character| !character.is_control() && !is_bidi_control(*character))
         .take(128)
     {
         out.push(character);
@@ -741,5 +755,18 @@ mod tests {
             defer(&mut deferred, cell),
             Err(NetError::Backpressure)
         ));
+    }
+
+    #[test]
+    fn a_received_name_shows_what_it_is() {
+        assert_eq!(sanitize_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_name("C:\\Users\\a\\b.txt"), "b.txt");
+        assert_eq!(sanitize_name("a\x1b[2J\n\u{9b}b"), "a[2Jb");
+        // Would show as "photoexe.png".
+        assert_eq!(sanitize_name("photo\u{202E}gnp.exe"), "photognp.exe");
+        assert_eq!(sanitize_name("a\u{200B}\u{2066}b\u{FEFF}"), "ab");
+        assert_eq!(sanitize_name("\u{202E}"), "file");
+        assert_eq!(sanitize_name("dir/"), "file");
+        assert_eq!(sanitize_name(&"è".repeat(500)).chars().count(), 128);
     }
 }

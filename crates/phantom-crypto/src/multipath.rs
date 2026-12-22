@@ -609,4 +609,53 @@ mod tests {
         }
         assert_eq!(PathPolicy::from_byte(3), None);
     }
+
+    #[test]
+    fn matches_the_independent_reference() {
+        use crate::vectors;
+
+        let cell = vectors::bytes("paths.cell");
+        let shares: Vec<Vec<u8>> = (0..PATHS)
+            .map(|path| vectors::bytes(&format!("paths.share_{path}")))
+            .collect();
+        for (a, b) in [(0, 1), (0, 2), (1, 2), (2, 0)] {
+            let joined = join_cell(a, &shares[a], b, &shares[b]);
+            assert_eq!(joined.as_ref(), Some(&cell), "paths {a} and {b}");
+        }
+
+        let root = vectors::array("handshake.root_key");
+        let host = LinkKeys::new(&root, Side::Initiator);
+        let joiner = LinkKeys::new(&root, Side::Responder);
+        let nonces = LinkNonces {
+            initiator: vectors::array("paths.nonce_i"),
+            responder: vectors::array("paths.nonce_r"),
+        };
+        assert_eq!(
+            host.offer(PathPolicy::Request, &nonces.initiator),
+            vectors::array("paths.offer_host")
+        );
+        assert_eq!(
+            joiner.offer(PathPolicy::Allow, &nonces.responder),
+            vectors::array("paths.offer_joiner")
+        );
+        assert_eq!(
+            joiner.attach(2, &nonces.responder),
+            vectors::array("paths.attach")
+        );
+        assert_eq!(host.accept(2, &nonces), vectors::array("paths.accept"));
+        assert_eq!(joiner.confirm(2, &nonces), vectors::array("paths.confirm"));
+        assert_eq!(host.start(0b101), vectors::array("paths.start"));
+
+        let share = vectors::bytes("paths.whole_share");
+        for (name, end) in [("host", &host), ("joiner", &joiner)] {
+            let (mut sealer, _) = end.path_keys(2, &nonces);
+            for sequence in 0..2 {
+                let frame = sealer.seal(share.clone());
+                assert_eq!(
+                    frame[CELL_WIRE_LEN..],
+                    vectors::array::<SHARE_TAG_LEN>(&format!("paths.tag_{name}_{sequence}"))
+                );
+            }
+        }
+    }
 }

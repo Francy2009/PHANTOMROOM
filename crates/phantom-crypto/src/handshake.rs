@@ -633,4 +633,91 @@ mod tests {
         assert_eq!(&*first.secret, &*second.secret);
         assert_ne!(first.public, [0u8; 32]);
     }
+
+    /// Gives SPAKE2 the bytes of a vector instead of random ones.
+    struct FixedRng(std::vec::IntoIter<u8>);
+
+    impl rand_core::RngCore for FixedRng {
+        fn next_u32(&mut self) -> u32 {
+            unimplemented!("SPAKE2 only fills buffers")
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            unimplemented!("SPAKE2 only fills buffers")
+        }
+
+        fn fill_bytes(&mut self, buffer: &mut [u8]) {
+            for byte in buffer {
+                *byte = self.0.next().expect("enough bytes in the vector");
+            }
+        }
+
+        fn try_fill_bytes(&mut self, buffer: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(buffer);
+            Ok(())
+        }
+    }
+
+    impl rand_core::CryptoRng for FixedRng {}
+
+    #[test]
+    fn spake2_matches_the_independent_reference() {
+        use crate::vectors;
+
+        let password = Password::new(vectors::array::<32>("code.pake_secret"));
+        let host = Identity::new(b"phantomroom-host");
+        let joiner = Identity::new(b"phantomroom-joiner");
+        let rng = |name| FixedRng(vectors::bytes(name).into_iter());
+        let (a, message_a) =
+            Spake2::start_a_with_rng(&password, &host, &joiner, rng("pake.entropy_a"));
+        let (b, message_b) =
+            Spake2::start_b_with_rng(&password, &host, &joiner, rng("pake.entropy_b"));
+        assert_eq!(message_a, vectors::bytes("pake.message_a"));
+        assert_eq!(message_b, vectors::bytes("pake.message_b"));
+        for (state, message) in [(a, message_b), (b, message_a)] {
+            let key = pake_finish(PakeState(state), &message).expect("key");
+            assert_eq!(*key, vectors::array("pake.key"));
+        }
+    }
+
+    #[test]
+    fn handshake_matches_the_independent_reference() {
+        use crate::vectors;
+
+        let k_pake: [u8; 32] = vectors::array("pake.key");
+        let init_wire = vectors::bytes("handshake.init");
+        let resp_wire = vectors::bytes("handshake.resp");
+        let init: HandshakeInit = postcard::from_bytes(&init_wire).expect("init");
+        let resp: HandshakeResp = postcard::from_bytes(&resp_wire).expect("resp");
+        assert_eq!(postcard::to_allocvec(&init), Ok(init_wire));
+        assert_eq!(postcard::to_allocvec(&resp), Ok(resp_wire));
+
+        assert_eq!(verify_init_mac(&k_pake, &init), Ok(()));
+        assert_eq!(verify_resp_mac(&k_pake, &init, &resp), Ok(()));
+        let nonce_i = vectors::array("handshake.reveal");
+        assert_eq!(commit_sas_nonce(&nonce_i), init.sas_commitment);
+
+        let seed: [u8; 64] = vectors::array("handshake.mlkem_seed");
+        let dk = DecapsulationKey::<MlKem768>::from_seed(seed.into());
+        let kem_shared = pq::decapsulate(&dk, &resp.mlkem_ct).expect("decapsulate");
+        assert_eq!(kem_shared, vectors::array("handshake.mlkem_shared"));
+        let secret_i = vectors::array("handshake.x25519_secret_i");
+        let secret_r = vectors::array("handshake.x25519_secret_r");
+        let x_shared = pq::x25519_shared_bytes(&secret_i, resp.x25519_public).expect("X25519");
+        assert_eq!(
+            pq::x25519_shared_bytes(&secret_r, init.x25519_public),
+            Some(x_shared)
+        );
+
+        let root = derive_root_key(&k_pake, &x_shared, &kem_shared, &init, &resp);
+        assert_eq!(*root, vectors::array("handshake.root_key"));
+        // What the two people read to each other.
+        let sas = derive_sas(&root, &nonce_i, &resp.sas_nonce);
+        assert_eq!(sas.emoji().concat(), vectors::text("handshake.sas_emoji"));
+        assert_eq!(sas.digits_string(), vectors::text("handshake.sas_digits"));
+        assert_eq!(
+            derive_tor_client_auth(&k_pake).public,
+            vectors::array("handshake.tor_auth_public")
+        );
+    }
 }

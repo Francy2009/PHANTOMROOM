@@ -30,6 +30,10 @@ All notable changes to PHANTOMROOM are documented here.
 - `scripts/tor-testnet.sh` and `crates/phantom-app/tests/tor_network.rs`: a
   private Tor network on localhost and end-to-end sessions over it, relays
   killed and frozen included (`test-network` feature, never in releases).
+- Continuous checks on every branch and once a week (`ci.yml`, `TESTING.md`):
+  eight fuzz targets on everything that arrives from outside, known-answer
+  vectors computed by an independent Python program, AddressSanitizer and
+  Valgrind on the `unsafe` code, the private Tor network, a coverage report.
 - `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
   progress: no lemma is proven yet.
 
@@ -40,6 +44,8 @@ All notable changes to PHANTOMROOM are documented here.
   seeing the responder's. **Breaking:** both people need this version.
 - Room codes are stretched with Argon2id, expire after 15 minutes and serve
   one connection; the onion key is then removed from memory.
+- The name of a received file could contain invisible characters that reverse
+  the text: `photo…gnp.exe` was shown as `photoexe.png`. Found by fuzzing.
 - Tor's vanguards are enabled. `arti-client` leaves them out unless asked, and
   without them onion-service circuits resist less to someone looking for the
   entry guard.
@@ -49,6 +55,11 @@ All notable changes to PHANTOMROOM are documented here.
   -0650, -0659).
 
 ### Fixed
+- In builds without optimisations, receiving an ordinary picture overflowed the
+  stack of the sandbox and closed the whole application. Releases were not
+  affected. Found by fuzzing.
+- Pressing Tab after pasting a code with a non-breaking space, which some chat
+  programs insert, closed the application. Found by fuzzing.
 - The last piece of every cell stayed in Arti's buffer until the next one:
   messages, and the emergency wipe, arrived one metronome tick late.
 - A code-only host ignored connections until Tor reported its service as

@@ -128,8 +128,10 @@ stop() {
   for pidfile in "$root"/node*/pid; do
     [ -f "$pidfile" ] || continue
     pid=$(cat "$pidfile")
-    # Only a tor process that runs from this directory.
-    if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$root/"; then
+    # Only a tor process that runs from this directory: after a restart of the
+    # machine the number may be nobody's, or belong to another program.
+    [ -r "/proc/$pid/cmdline" ] || continue
+    if { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null | grep -qF -- "$root/"; then
       kill "$pid"
     fi
   done

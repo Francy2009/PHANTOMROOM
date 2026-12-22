@@ -26,7 +26,7 @@ use phantom_crypto::transcript::{Direction, Transcript, TranscriptFingerprint, T
 use phantom_crypto::RatchetCheckpoint;
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
-use phantom_net::file_transfer::peer_stream;
+use phantom_net::file_transfer::{is_bidi_control, peer_stream};
 use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
     is_valid_mailbox_host, onion_address_from_seed, validate_mailbox_endpoints, ArtiTorProvider,
@@ -1863,17 +1863,6 @@ pub fn sanitize_chat_text(bytes: &[u8]) -> String {
         emitted += 1;
     }
     out
-}
-
-fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 #[cfg(test)]

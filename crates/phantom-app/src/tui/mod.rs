@@ -1395,8 +1395,9 @@ pub fn code_hint(input: &str) -> CodeHint {
 #[must_use]
 pub fn complete_last_word(input: &str) -> String {
     let start = input
-        .rfind(|character: char| character.is_whitespace() || character == '-')
-        .map_or(0, |index| index + 1);
+        .char_indices()
+        .rfind(|(_, character)| character.is_whitespace() || *character == '-')
+        .map_or(0, |(index, character)| index + character.len_utf8());
     let (head, last) = input.split_at(start);
     let last = last.to_ascii_lowercase();
     if start == 0 || last.is_empty() {

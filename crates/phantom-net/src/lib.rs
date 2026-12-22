@@ -25,6 +25,9 @@ pub mod tcp_transport;
 #[cfg(all(feature = "test-network", target_os = "linux"))]
 mod test_network;
 pub mod tor_engine;
+#[cfg(test)]
+#[path = "../../phantom-crypto/testdata/vectors.rs"]
+mod vectors;
 
 pub use cell::{
     Cell, CellType, CELL_CIPHERTEXT_LEN, CELL_DATA_LEN, CELL_HEADER_LEN, CELL_NONCE_LEN,

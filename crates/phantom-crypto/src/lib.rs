@@ -27,6 +27,10 @@ pub mod pq_ratchet;
 pub mod shamir;
 pub mod transcript;
 
+#[cfg(test)]
+#[path = "../testdata/vectors.rs"]
+mod vectors;
+
 pub use code::{CodeError, RoomCode};
 pub use handshake::{
     HandshakeError, HandshakeInit, HandshakeResp, HandshakeReveal, HandshakeSecrets, PakeState,

@@ -510,4 +510,19 @@ mod tests {
         assert_eq!(first.slot_tag(), first.slot_tag());
         assert_eq!(&*first.pake_secret(), &*first.pake_secret());
     }
+
+    #[test]
+    fn matches_the_independent_reference() {
+        use crate::vectors;
+
+        let code = RoomCode::parse(vectors::text("code")).expect("code");
+        assert_eq!(code.slot_tag(), vectors::array("code.slot_tag"));
+        assert_eq!(*code.pake_secret(), vectors::array("code.pake_secret"));
+        let stretched = code.stretch().expect("stretch");
+        assert_eq!(*stretched.onion_seed(), vectors::array("code.onion_seed"));
+        assert_eq!(
+            *stretched.pake_secret(),
+            vectors::array("code.stretched_pake_secret")
+        );
+    }
 }

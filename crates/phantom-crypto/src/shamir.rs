@@ -342,4 +342,42 @@ mod tests {
         assert_eq!(interpolate(1, &[y_a], 1, &[y_b]), None);
         assert_eq!(interpolate(1, &[y_a], 2, &[y_b, 0]), None);
     }
+
+    #[test]
+    fn matches_the_independent_reference() {
+        use crate::vectors;
+
+        let secret = vectors::array("code.pake_secret");
+        let shares: Vec<Vec<u8>> = (1..=SHARE_COUNT)
+            .map(|x| vectors::bytes(&format!("shamir.share_{x}")))
+            .collect();
+        for (a, b) in [(0, 1), (0, 2), (1, 2), (2, 1)] {
+            let pair = [shares[a].clone(), shares[b].clone()];
+            let descriptor = recover_descriptor(&pair, &secret).expect("recover");
+            assert_eq!(*descriptor, vectors::text("shamir.descriptor"));
+        }
+    }
+
+    /// Every product and every inverse, against the definition: carry-less
+    /// multiplication followed by long division by the AES polynomial.
+    #[test]
+    fn field_arithmetic_is_exact() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                let mut wide = (0..8)
+                    .filter(|bit| b >> bit & 1 == 1)
+                    .fold(0u16, |sum, bit| sum ^ u16::from(a) << bit);
+                for bit in (8..16).rev() {
+                    if wide >> bit & 1 == 1 {
+                        wide ^= 0x11B << (bit - 8);
+                    }
+                }
+                assert_eq!(u16::from(gf_mul(a, b)), wide, "{a} * {b}");
+            }
+            assert_eq!(
+                gf_inv(a).map(|inverse| gf_mul(a, inverse)),
+                (a != 0).then_some(1)
+            );
+        }
+    }
 }

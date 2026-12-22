@@ -1023,4 +1023,64 @@ mod tests {
             })
         );
     }
+
+    /// Cells written by the independent reference open here, and a re-key it
+    /// answers leads both to the same keys.
+    #[test]
+    fn matches_the_independent_reference() {
+        use crate::vectors;
+
+        let root = vectors::array("handshake.root_key");
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        assert_eq!(
+            joiner.checkpoint().fingerprint,
+            vectors::array("ratchet.checkpoint_0")
+        );
+        let first = joiner.decrypt(&vectors::bytes("ratchet.host_cell_0"));
+        assert_eq!(
+            first.expect("cell 0").cell,
+            RatchetCell {
+                cell_type: CELL_CHAT_MSG,
+                stream_id: 7,
+                payload: "ciao, è una prova".as_bytes().to_vec(),
+            }
+        );
+        // Cell 1 was lost; cell 2 is as full as a cell can be.
+        let third = joiner.decrypt(&vectors::bytes("ratchet.host_cell_2"));
+        let third = third.expect("cell 2").cell;
+        assert_eq!(third.stream_id, u32::MAX);
+        assert_eq!(third.payload.len(), CELL_DATA_LEN);
+        let rekey = vectors::bytes("ratchet.rekey_init");
+        let answer = joiner.decrypt(&rekey).expect("re-key");
+        assert_eq!(answer.cell.cell_type, CELL_RATCHET_KEM_INIT);
+        assert_eq!(answer.outgoing.len(), 1);
+
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let seed: [u8; 64] = vectors::array("ratchet.rekey_mlkem_seed");
+        host.pending_rekey = Some(InitiatorRekey {
+            x_secret: Zeroizing::new(vectors::array("ratchet.rekey_x25519_secret")),
+            mlkem_dk: DecapsulationKey::from_seed(seed.into()),
+            init_wire: rekey,
+            started_at: Instant::now(),
+        });
+        let answer = host.decrypt(&vectors::bytes("ratchet.rekey_resp"));
+        assert_eq!(
+            answer.expect("answer").cell.cell_type,
+            CELL_RATCHET_KEM_RESP
+        );
+        assert_eq!(host.generation(), 1);
+        assert_eq!(*host.root_key, vectors::array("ratchet.root_after_rekey"));
+        let next = host.decrypt(&vectors::bytes("ratchet.joiner_cell_after_rekey"));
+        assert_eq!(next.expect("new keys").cell.payload, b"new keys");
+
+        let checkpoint = RatchetCheckpoint::derive(&host.root_key, 8);
+        assert_eq!(
+            checkpoint.fingerprint,
+            vectors::array("ratchet.checkpoint_8")
+        );
+        assert_eq!(
+            crate::transcript::digest_words(&checkpoint.fingerprint, 3).join(" "),
+            vectors::text("ratchet.checkpoint_8_words")
+        );
+    }
 }

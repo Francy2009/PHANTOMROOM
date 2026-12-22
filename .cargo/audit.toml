@@ -55,7 +55,9 @@ ignore = [
     # when the crate is compiled with a *nightly* rustc. Releases and CI are
     # built with the pinned stable toolchain (reproducible-release.yml) and
     # the repository sets no `curve25519_dalek_backend` cfg, so the serial /
-    # AVX2 backends are used. Remove when spake2 moves to curve25519-dalek 5.
+    # AVX2 backends are used. The fuzzing (fuzz/, never released) needs a
+    # nightly compiler and selects the serial backend by hand, in
+    # .github/scripts/fuzz.sh. Remove when spake2 moves to curve25519-dalek 5.
     "RUSTSEC-2026-0620",
 ]
 

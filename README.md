@@ -179,23 +179,16 @@ imports** (no WASI, filesystem, network, clock or environment access).
 
 ## Tests
 
-```text
-phantom-mem        13 tests   secret tiers, vault rotation/quota, Landlock/Seccomp
-phantom-crypto    20 unit + 3 integration   SPAKE2, Shamir, ML-KEM handshake, SAS,
-                                             1000-cell PQ ratchet with re-keying
-phantom-wasm-cdr   4 unit + 5 + 3 integration   memory wiping, host limits,
-                                                PNG EXIF removal, ANSI/bidi text,
-                                                CDR bomb <200ms
-phantom-mailboxd   8 unit          PoW binding, TTL, request budget, wire protocol v2
-phantom-net        14 unit + 3 + 3 + 1 integration   quorum chaos, CBR 4096B invariance,
-                                                   file CDR+vault, decoy session,
-                                                   TCP transport (onion test ignored)
-phantom-tripwire   17 unit          fail-closed USB baseline, direct panic event,
-                                         clipboard scrub generations
-phantom-app        18 unit + 5 integration
-                                          flow, focus-lock, panic, real TCP session
-                                          (handshake/chat/file/panic), Tor parsing
+```bash
+cargo test --workspace
 ```
+
+Every push is checked by [`ci.yml`](.github/workflows/ci.yml): the test suite,
+fuzzing of everything that arrives from outside, known-answer vectors computed
+again by an independent Python program, memory checks on the `unsafe` code, and
+once a week real conversations over a private Tor network.
+[`TESTING.md`](TESTING.md) says which attack each test stands for and how to run
+everything on your own machine.
 
 ---
 
@@ -258,9 +251,10 @@ phantom-app        18 unit + 5 integration
 - The CDR guest uses the Rust `std` shim for pure-Rust decoders, but has **zero
   Wasm imports** and no WASI access. The `wasmi` engine/module is immutable and
   shared; the sandbox state (`Store` + `Instance` + memory) is fresh per file.
-- Live Tor integration is not exercised by CI; the CI gate uses local TCP and
-  the deterministic in-memory transport. The ignored `tor_onion_service_roundtrip`
-  test validates the onion service manually on Linux with network access.
+- The public Tor network is not exercised by CI, which uses a private Tor
+  network once a week and in-memory or local transports on every push. The
+  ignored `tor_onion_service_roundtrip` test validates the onion service on the
+  public network, manually, on Linux.
 - `/dev/shm` is RAM-backed but is still a filesystem namespace; on systems
   without `/dev/shm` the Arti provider fails closed.
 
@@ -353,9 +347,10 @@ connection, and oversized responses are rejected by clients before allocation.
 
 **Platform note:** the real Arti provider needs Linux `/dev/shm` for its
 RAM-backed state/cache. On Windows and macOS it fails closed instead of
-writing Tor state to disk; the GUI still runs in local Phase A mode. Live Tor
-is not exercised by CI; `cargo test -p phantom-net --test step9 -- --ignored`
-runs the onion-service round-trip manually on a Linux host with network access.
+writing Tor state to disk; the GUI still runs in local Phase A mode. The public
+Tor network is not exercised by CI: `cargo test -p phantom-net --test step9 --
+--ignored` runs the onion-service round-trip manually on a Linux host with
+network access.
 
 ## Reproducible releases
 

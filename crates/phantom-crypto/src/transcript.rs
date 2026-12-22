@@ -312,4 +312,27 @@ mod tests {
             .all(|word| crate::code::word_index(word).is_some()));
         assert_eq!(words, digest_words(&[0u8; 32], 3));
     }
+
+    #[test]
+    fn matches_the_independent_reference() {
+        use crate::vectors;
+
+        let mut transcript = Transcript::new(&vectors::array("handshake.root_key"));
+        let host = Direction::InitiatorToResponder;
+        let joiner = Direction::ResponderToInitiator;
+        transcript.append(host, TranscriptItem::Chat(b"ciao"));
+        transcript.append(joiner, TranscriptItem::Chat("sì".as_bytes()));
+        transcript.append(host, TranscriptItem::Chat(b""));
+        transcript.append(
+            host,
+            TranscriptItem::File(*blake3::hash(b"a file").as_bytes()),
+        );
+        transcript.append(joiner, TranscriptItem::Chat(&[b'x'; 4049]));
+        let digest = transcript.fingerprint().digest;
+        assert_eq!(digest, vectors::array("transcript.digest"));
+        assert_eq!(
+            digest_words(&digest, 4).join(" "),
+            vectors::text("transcript.words")
+        );
+    }
 }

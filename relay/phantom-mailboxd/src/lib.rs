@@ -463,6 +463,10 @@ pub fn apply(mailbox: &Mailbox, request: &WireRequest, now_minute: u64) -> WireR
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
+#[path = "../../../crates/phantom-crypto/testdata/vectors.rs"]
+mod vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -664,6 +668,26 @@ mod tests {
         assert_eq!(
             WireResponse::header_payload_len(&encoded[..RESPONSE_HEADER_LEN]),
             Some(7)
+        );
+    }
+
+    #[test]
+    fn matches_the_independent_reference() {
+        let tag = vectors::array("code.slot_tag");
+        let request = WireRequest::put(
+            tag,
+            vectors::bytes("shamir.share_1"),
+            PowProof {
+                minute: 29_000_000,
+                nonce: vectors::text("mailbox.pow_nonce").parse().expect("nonce"),
+            },
+        );
+        let wire = vectors::bytes("mailbox.put");
+        assert_eq!(request.encode(), wire);
+        assert_eq!(WireRequest::decode(&wire), Some(request));
+        assert_eq!(
+            WireRequest::get(tag).encode(),
+            vectors::bytes("mailbox.get")
         );
     }
 }

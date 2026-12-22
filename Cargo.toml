@@ -16,7 +16,7 @@ members = [
     "relay/phantom-mailboxd",
 ]
 # The CDR guest is a freestanding `no_std` wasm32 module with its own workspace.
-exclude = ["wasm-guests/cdr-guest"]
+exclude = ["wasm-guests/cdr-guest", "fuzz"]
 
 [workspace.package]
 version = "3.0.5"
@@ -83,7 +83,11 @@ zeroize = { version = "1.9", features = ["derive"] }
 
 # ---- Wasm sandbox --------------------------------------------------------------
 # wasmi 2.0.2 was yanked; 2.0.3 is the non-yanked patch with the same API.
+# `auto-dispatch`: without optimisations the default way of running
+# instructions grows the stack at each one, and a received picture would crash
+# the application; with this feature such builds use a loop instead.
 wasmi = { version = "=2.0.3", default-features = false, features = [
+    "auto-dispatch",
     "std",
     "deterministic",
     "validate",

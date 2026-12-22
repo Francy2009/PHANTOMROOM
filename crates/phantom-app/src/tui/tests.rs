@@ -41,6 +41,18 @@ fn tab_completes_an_unambiguous_word() {
         format!("12 {word} ")
     );
     assert_eq!(complete_last_word("12"), "12");
+    // Spaces that chat programs put in place of the ordinary one: they take
+    // more than a byte.
+    for space in ['\u{A0}', '\u{2000}', '\u{3000}'] {
+        assert_eq!(
+            complete_last_word(&format!("12{space}{prefix}")),
+            format!("12{space}{word} ")
+        );
+        assert_eq!(
+            complete_last_word(&format!("12{space}")),
+            format!("12{space}")
+        );
+    }
 }
 
 #[test]

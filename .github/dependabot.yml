@@ -1,0 +1,8 @@
+# The actions are pinned to a commit: without this, nobody would notice that
+# one of them has been fixed. Rust dependencies are followed by `cargo audit`.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

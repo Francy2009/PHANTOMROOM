@@ -855,8 +855,14 @@ mod tests {
         }
         assert!(!silence.has_changed().expect("running"));
 
+        // The limits (on the simulated clock) turn a missing report into a
+        // failure instead of a test that never ends.
+        let limit = SILENCE_ALERT * 2;
         let last = tokio::time::Instant::now();
-        silence.changed().await.expect("running");
+        tokio::time::timeout(limit, silence.changed())
+            .await
+            .expect("the silence is reported")
+            .expect("running");
         assert!(*silence.borrow_and_update());
         assert_eq!(last.elapsed().as_secs(), SILENCE_ALERT.as_secs());
         // Half a cell is not a cell, and nothing of it is lost.
@@ -865,7 +871,10 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!silence.has_changed().expect("running"));
         server.write_all(&wire[100..]).await.expect("write");
-        silence.changed().await.expect("running");
+        tokio::time::timeout(limit, silence.changed())
+            .await
+            .expect("the end of the silence is reported")
+            .expect("running");
         assert!(!*silence.borrow_and_update());
         receiver.recv().await.expect("the same cell");
         tasks.abort();

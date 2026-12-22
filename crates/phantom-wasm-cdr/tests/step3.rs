@@ -120,3 +120,27 @@ fn cdr_bomb_is_stopped_within_budget() {
         "bomb containment took {elapsed:?}"
     );
 }
+
+/// The interpreter runs each instruction as a call that must not leave
+/// anything on the stack. Optimised builds do it in another way than the
+/// others: run this with `--release` too. If the stack grows, the whole
+/// process ends here, as it would for a person who receives a picture.
+#[test]
+fn a_long_decoding_does_not_consume_the_stack() {
+    let scale = if cfg!(debug_assertions) { 1 } else { 4 };
+    let (width, height) = (160_u32 * scale, 120_u32 * scale);
+    // Noise: nothing to compress, every pixel goes through the decoder.
+    let mut state = 0x9E37_79B9_u32;
+    let rgba: Vec<u8> = (0..width * height * 4)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let png = encode_png(&rgba, width, height);
+    let output = CdrEngine::sanitize(&png, CdrKind::Png).expect("a real picture");
+    assert_eq!((output.width, output.height), (width, height));
+    assert_eq!(output.payload.as_slice(), rgba);
+}

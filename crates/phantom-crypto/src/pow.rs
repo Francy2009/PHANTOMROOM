@@ -202,4 +202,20 @@ mod tests {
         hash[0] = 0b1000_0000;
         assert_eq!(leading_zero_bits(&hash), 0);
     }
+
+    #[test]
+    fn matches_the_independent_reference() {
+        use crate::vectors;
+
+        let context = context(
+            0,
+            &vectors::array("code.slot_tag"),
+            "mailbox.onion:7001",
+            &vectors::bytes("shamir.share_1"),
+        );
+        assert_eq!(context, vectors::array("mailbox.pow_context"));
+        let nonce = vectors::text("mailbox.pow_nonce").parse().expect("nonce");
+        // The first nonce that works, so both agree on all the smaller ones.
+        assert_eq!(solve(&context, 29_000_000, 10), Ok(nonce));
+    }
 }

@@ -756,4 +756,95 @@ mod tests {
             .expect("spawn mlock child");
         assert!(status.success(), "mlock child failed: {status}");
     }
+
+    /// `smaps` entry of the mapping that contains `address`.
+    #[cfg(target_os = "linux")]
+    fn smaps_flags(address: usize) -> String {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+        let mut inside = false;
+        for line in smaps.lines() {
+            let range = line.split(' ').next().and_then(|range| {
+                let (start, end) = range.split_once('-')?;
+                let parse = |text| usize::from_str_radix(text, 16).ok();
+                Some(parse(start)?..parse(end)?)
+            });
+            if let Some(range) = range {
+                inside = range.contains(&address);
+            } else if let (true, Some(flags)) = (inside, line.strip_prefix("VmFlags:")) {
+                return flags.to_owned();
+            }
+        }
+        panic!("address {address:#x} is not mapped");
+    }
+
+    /// Guarded allocation, whatever the machine offers.
+    #[cfg(target_os = "linux")]
+    fn guarded(len: usize) -> SecretVec {
+        SecretVec {
+            storage: Storage::Mapped(allocate_guarded(len, true).expect("allocation")),
+            len,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secrets_are_left_out_of_core_dumps() {
+        for secret in [SecretVec::new(5000).expect("allocation"), guarded(5000)] {
+            let start = secret.as_ptr() as usize;
+            for address in [start, start + 4999] {
+                let flags = smaps_flags(address);
+                assert!(
+                    flags.split_whitespace().any(|flag| flag == "dd"),
+                    "{}: {flags}",
+                    secret.tier().as_str()
+                );
+            }
+        }
+    }
+
+    /// Reading just outside a guarded allocation kills the process instead of
+    /// giving whatever is there: tried for real, in a child process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guard_pages_stop_reads_outside_the_secret() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CHILD: &str = "PHANTOM_GUARD_CHILD";
+        let page = page_size();
+        if let Some(side) = std::env::var_os(CHILD) {
+            let secret = guarded(page);
+            let start = secret.as_ptr();
+            let address = match side.to_str() {
+                Some("before") => start.wrapping_sub(1),
+                Some("after") => start.wrapping_add(page),
+                _ => start.wrapping_add(page - 1),
+            };
+            // SAFETY: none for "before" and "after": the kernel must stop them.
+            let byte = unsafe { std::ptr::read_volatile(address) };
+            assert_eq!(byte, 0);
+            return;
+        }
+        for (side, signal) in [
+            ("inside", None),
+            ("before", Some(libc::SIGSEGV)),
+            ("after", Some(libc::SIGSEGV)),
+        ] {
+            let module = module_path!();
+            let module = module.strip_prefix("phantom_mem::").unwrap_or(module);
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "--test-threads=1"])
+                .arg(format!(
+                    "{module}::guard_pages_stop_reads_outside_the_secret"
+                ))
+                .env(CHILD, side)
+                // Let a sanitizer die like any other program.
+                .env("ASAN_OPTIONS", "handle_segv=0")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("child");
+            assert_eq!(status.signal(), signal, "{side}: {status}");
+            assert_eq!(status.success(), signal.is_none(), "{side}: {status}");
+        }
+    }
 }

@@ -1,10 +1,10 @@
 name: reproducible-release
 
+# Branches are checked by ci.yml. Here only what is released, from a tag, with
+# every check repeated on the exact commit that gets signed.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -59,7 +59,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        run: |
+          cargo test --locked --workspace --all-targets --no-fail-fast
+          # The interpreter of the sandbox works in another way when optimised.
+          cargo test --locked --release -p phantom-wasm-cdr
 
       - name: Publish dry-run (crates.io metadata gate)
         run: |
@@ -79,45 +82,8 @@ jobs:
             --manifest-path wasm-guests/cdr-guest/Cargo.toml \
             --target wasm32-unknown-unknown --release
 
-      - name: Audit forbidden GPU/WebView/JIT dependencies
-        run: |
-          if grep -nE '^name = "(wgpu|wry|tauri|webkit2gtk|cranelift|wasmtime)"' \
-            Cargo.lock wasm-guests/cdr-guest/Cargo.lock; then
-            echo "forbidden dependency detected"
-            exit 1
-          fi
-
-      - name: Audit unsafe confinement
-        run: |
-          # Actual `unsafe` code outside phantom-mem is a failure.
-          # Matches `unsafe {`, `unsafe fn/impl/trait/extern/mod/static`,
-          # `unsafe(...)`, `#[unsafe(...)]` and legacy `#[no_mangle]`.
-          # Allowlisted: wasm-guests/cdr-guest-abi is an audited no_std macro
-          # shim whose `#[no_mangle]` export contains no `unsafe` block
-          # (see its module docs); the crate itself forbids unsafe_code.
-          if grep -RIn --include='*.rs' -E '\bunsafe[[:space:]]*(\{|\(|\[|fn|impl|trait|extern|mod|static|opaque|auto)|#\[unsafe\(|#\[no_mangle\]' crates relay wasm-guests \
-            | grep -v '^crates/phantom-mem/' \
-            | grep -v '^wasm-guests/cdr-guest-abi/'; then
-            echo "unsafe outside phantom-mem"
-            exit 1
-          fi
-
-      - name: Audit zero-disk application code
-        run: |
-          # Runtime disk writes are forbidden. Allowlisted:
-          # - crates/phantom-wasm-cdr/build.rs copies the compiled guest into
-          #   OUT_DIR at build time only (never at runtime);
-          # - crates/phantom-net/src/tor_engine.rs creates 0700 directories
-          #   only under RAM-backed /dev/shm for Arti state/cache
-          #   (fails closed when /dev/shm is absent).
-          if grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir|std::fs::write|tokio::fs::(write|copy|rename|create_dir)|std::fs::(copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
-            --include='*.rs' --exclude='*_tests.rs' crates relay wasm-guests \
-            | grep -v '^crates/phantom-mem/' \
-            | grep -v '^crates/phantom-wasm-cdr/build.rs' \
-            | grep -v '^crates/phantom-net/src/tor_engine.rs'; then
-            echo "disk-write API in application crate"
-            exit 1
-          fi
+      - name: Rules about the source
+        run: .github/scripts/source-audit.sh
 
       - name: Build release binary
         if: startsWith(github.ref, 'refs/tags/')

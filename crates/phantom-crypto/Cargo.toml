@@ -23,3 +23,8 @@ subtle.workspace = true
 zeroize.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The test vectors: the wire encoding, and SPAKE2 with known randomness.
+postcard.workspace = true
+rand_core = "0.6"

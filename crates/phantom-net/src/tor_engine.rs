@@ -839,6 +839,7 @@ impl TransportProvider for ArtiTorProvider {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+    use crate::vectors;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -898,5 +899,25 @@ mod identity_tests {
         assert_eq!(address.len(), 56 + ".onion".len());
         assert_ne!(address, onion_address_from_seed(&[8u8; 32]));
         assert!(is_valid_mailbox_host(&address));
+    }
+
+    /// The address both ends compute from the code, and RFC 8032's first key.
+    #[test]
+    fn onion_address_matches_the_independent_reference() {
+        let seed = vectors::array("code.onion_seed");
+        assert_eq!(
+            onion_address_from_seed(&seed),
+            vectors::text("code.onion_address")
+        );
+        let seed = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
+            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
+            0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let public = tor_hscrypto::pk::HsIdKey::from(&identity_keypair_from_seed(&seed));
+        assert_eq!(
+            public.id().as_ref()[..8],
+            [0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7]
+        );
     }
 }

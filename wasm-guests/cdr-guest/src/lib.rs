@@ -96,7 +96,9 @@ phantom_abi::export!(phantom_input_clear() {
     drop(lock(&INPUT).take());
 });
 
-fn process(input: &[u8], kind: u32) -> Option<Zeroizing<Vec<u8>>> {
+/// Rebuilds one file: what [`phantom_process`] runs in the sandbox. Public so
+/// that `fuzz/` can run the decoders natively.
+pub fn process(input: &[u8], kind: u32) -> Option<Zeroizing<Vec<u8>>> {
     match kind {
         KIND_TEXT => sanitize_text(input),
         KIND_PNG => sanitize_png(input),
@@ -144,10 +146,7 @@ fn sanitize_text(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
                 }
                 Some(']') => {
                     chars.next();
-                    loop {
-                        let Some(next) = chars.next() else {
-                            break;
-                        };
+                    while let Some(next) = chars.next() {
                         if next == '\x07' {
                             break;
                         }
@@ -230,7 +229,7 @@ fn to_rgba(
             if bytes.len() < expected {
                 return None;
             }
-            for chunk in bytes[..expected].chunks_exact(3) {
+            for chunk in bytes[..expected].as_chunks::<3>().0 {
                 out.extend_from_slice(chunk);
                 out.push(255);
             }
@@ -248,7 +247,7 @@ fn to_rgba(
             if bytes.len() < expected {
                 return None;
             }
-            for chunk in bytes[..expected].chunks_exact(2) {
+            for chunk in bytes[..expected].as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
         }
@@ -303,7 +302,7 @@ fn sanitize_webp(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
             .ok()?
             .checked_mul(usize::try_from(height).ok()?)?;
         let mut out = Zeroizing::new(Vec::with_capacity(pixels.checked_mul(4)?));
-        for chunk in buffer.chunks_exact(3) {
+        for chunk in buffer.as_chunks::<3>().0 {
             out.extend_from_slice(chunk);
             out.push(255);
         }
