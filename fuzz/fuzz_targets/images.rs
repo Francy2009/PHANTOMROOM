@@ -20,6 +20,16 @@ const HEADER: usize = 13;
 /// draw sixteen million pixels would take minutes.
 const QUICK: Duration = Duration::from_millis(100);
 
+/// An animation with transparency. `image-webp` 0.2.4 and 0.2.5 panic when a
+/// frame has not the size that it declares, and here a panic ends everything.
+/// In the application it ends the sandbox and the file is refused, as the test
+/// `a_picture_that_stops_the_decoder_is_refused` checks. To be removed when the
+/// library is corrected.
+fn known_to_panic(kind: CdrKind, data: &[u8]) -> bool {
+    let has = |name: &[u8; 4]| data.windows(4).any(|bytes| bytes == name);
+    matches!(kind, CdrKind::WebP) && has(b"ANMF") && has(b"ALPH")
+}
+
 fn check(kind: CdrKind, output: &[u8]) {
     assert_eq!(&output[..4], b"CDR1");
     let word = |at: usize| u32::from_le_bytes(output[at..at + 4].try_into().expect("word"));
@@ -57,6 +67,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let code = u32::from(kind % 4);
     let kind = CdrKind::from_code(code).expect("kind");
+    if known_to_panic(kind, data) {
+        return check_filter(kind, data, None);
+    }
     let started = Instant::now();
     let native = cdr_guest::process(data, code);
     let quick = started.elapsed() < QUICK;

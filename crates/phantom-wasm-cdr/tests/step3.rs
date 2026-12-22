@@ -121,6 +121,17 @@ fn cdr_bomb_is_stopped_within_budget() {
     );
 }
 
+/// The first frame says 6 by 1 pixels and has 6 by 6: `image-webp` 0.2.4 looks
+/// for what is not there and panics. Found by fuzzing.
+#[test]
+fn a_picture_that_stops_the_decoder_is_refused() {
+    let hostile = include_bytes!("pictures/mismatched.webp");
+    assert!(CdrEngine::sanitize(hostile, CdrKind::WebP).is_err());
+    // The next file is not affected.
+    let good = include_bytes!("pictures/animated.webp");
+    assert!(CdrEngine::sanitize(good, CdrKind::WebP).is_ok());
+}
+
 /// The interpreter runs each instruction as a call that must not leave
 /// anything on the stack. Optimised builds do it in another way than the
 /// others: run this with `--release` too. If the stack grows, the whole
