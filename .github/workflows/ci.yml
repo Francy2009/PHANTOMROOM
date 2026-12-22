@@ -104,6 +104,8 @@ jobs:
         run: rustup toolchain install "$STABLE" --profile minimal -t wasm32-unknown-unknown && rustup default "$STABLE"
       - name: Tests
         run: cargo test --locked --workspace --all-targets --no-fail-fast
+      - name: What the program needs from the computer
+        run: .github/scripts/binary-audit.sh target/debug/phantom 2.35
       # The interpreter works in another way when it is optimised.
       - name: The sandbox as it is in the releases
         run: cargo test --locked --release -p phantom-wasm-cdr

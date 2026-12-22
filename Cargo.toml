@@ -58,6 +58,9 @@ arti-client = { version = "0.48", default-features = false, features = [
     "vanguards",
     "tokio",
     "rustls",
+    # SQLite (list of the Tor relays) inside the program, in the version of
+    # Cargo.lock, instead of whatever the computer of the user has, if any.
+    "static-sqlite",
 ] }
 tor-proto = "0.48"
 tor-rtcompat = { version = "0.48", features = ["tokio", "rustls"] }

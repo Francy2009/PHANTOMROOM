@@ -284,7 +284,8 @@ chmod +x "$asset"
 ```
 
 The binary is a plain dynamically linked executable: it needs glibc 2.35 or
-newer and nothing else. The checksum only finds a damaged download; the
+newer and libgcc, which every distribution based on glibc has, and nothing
+else. The checksum only finds a damaged download; the
 signature, below, says who built it.
 
 **Platform note:** Tor needs `/dev/shm` for its RAM-backed state. Without it (on

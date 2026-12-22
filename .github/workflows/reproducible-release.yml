@@ -84,6 +84,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           cargo build --locked --release -p phantom-app --bin phantom
+          .github/scripts/binary-audit.sh target/release/phantom 2.35
           sha256sum target/release/phantom > target/release/phantom.sha256
 
       # actions/upload-artifact@v4

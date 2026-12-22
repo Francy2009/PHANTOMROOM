@@ -77,6 +77,8 @@ All notable changes to PHANTOMROOM are documented here.
   messages, and the emergency wipe, arrived one metronome tick late.
 - A code-only host ignored connections until Tor reported its service as
   published, up to three minutes; it now accepts them from the start.
+- The program needed the SQLite library of the system and did not start without
+  it. It is now inside the program, in the version fixed by `Cargo.lock`.
 - `/velocita` had no effect: the new speed lasted for one cell.
 - Messages longer than a cell (4049 bytes; about 2000 letters if all accented)
   disappeared without a word. The app now stops at the limit and says so.
