@@ -401,18 +401,13 @@ struct Board {
 impl Board {
     /// The path is no longer used in either direction.
     fn close(&self, path: usize, altered: bool) {
-        self.mark(path, altered);
-        self.tokens[path].cancel();
-    }
-
-    /// The path cannot send any more, but may still deliver.
-    fn mark(&self, path: usize, altered: bool) {
         self.status.send_if_modified(|status| {
             let before = *status;
             status.open[path] = false;
             status.altered[path] |= altered;
             *status != before
         });
+        self.tokens[path].cancel();
     }
 }
 

@@ -33,6 +33,20 @@ fn an_argument_that_is_not_text_is_refused() {
     assert!(told(&output).contains("opzione sconosciuta"), "{output:?}");
 }
 
+/// The name of a file may come from somebody else.
+#[test]
+fn what_is_refused_does_not_command_the_terminal() {
+    let output = phantom()
+        .arg("\x1b]0;title\x07\x1b[2Jodd")
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        told(&output).starts_with("phantom: opzione sconosciuta: odd "),
+        "{output:?}"
+    );
+}
+
 /// `phantom --help | head -1`.
 #[test]
 fn the_help_may_be_read_halfway() {

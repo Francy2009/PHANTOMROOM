@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use crate::cover::SharedTor;
 use crate::delivery::{decode_receipt, encode_receipt, Inbox, Outbox, Shown};
 
 /// Maximum accepted handshake frame (init is ~1.3 KiB).
@@ -219,9 +220,10 @@ pub enum ProgressStep {
 pub struct OnlineOptions {
     /// Metronome gear.
     pub gear: MetronomeGear,
-    /// Reuses an already bootstrapped Tor client (same guard as the cover
-    /// traffic); `None` boots a fresh one.
-    pub shared: Option<Arc<ArtiTorProvider>>,
+    /// The Tor client of the background noise, to be waited for if it is still
+    /// starting (see [`crate::cover::CoverTraffic::provider`]). `None` starts
+    /// one for this session only.
+    pub shared: Option<SharedTor>,
     /// Whether to run over several paths (see [`phantom_net::multipath`]).
     pub paths: PathPolicy,
 }
@@ -541,19 +543,27 @@ impl SessionHandle {
     }
 }
 
-/// Returns the shared Tor client, or boots a fresh RAM-only one.
+/// The shared Tor client as soon as it has started, or a new one in RAM.
 async fn tor_provider(
-    shared: Option<Arc<ArtiTorProvider>>,
+    shared: Option<SharedTor>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> Result<Arc<ArtiTorProvider>, SessionError> {
-    if let Some(provider) = shared {
-        return Ok(provider);
+    if let Some(ready) = shared.as_ref().and_then(|shared| shared.borrow().clone()) {
+        return Ok(ready);
     }
     let _ = event_tx
         .send(SessionEvent::Progress(ProgressStep::BootstrappingTor))
         .await;
-    let provider = or_say_it_is_slow(ArtiTorProvider::new(), event_tx).await?;
-    Ok(Arc::new(provider))
+    let start = async {
+        let Some(mut shared) = shared else {
+            return Ok(Arc::new(ArtiTorProvider::new().await?));
+        };
+        let ready = shared.wait_for(Option::is_some).await.ok();
+        ready
+            .and_then(|ready| ready.clone())
+            .ok_or(SessionError::Closed)
+    };
+    or_say_it_is_slow(start, event_tx).await
 }
 
 /// Waits for Tor to start. Where it is blocked Arti goes on trying for hours:
@@ -1570,6 +1580,23 @@ pub fn sanitize_chat_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Tor client of the noise may still be starting: another one would
+    /// give the conversation away.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_waits_for_the_tor_client_of_the_noise() {
+        let (event_tx, mut events) = mpsc::channel(8);
+        let (noise, shared) = tokio::sync::watch::channel(None);
+        let mut session = std::pin::pin!(tor_provider(Some(shared), &event_tx));
+        let hour = Duration::from_secs(3600);
+        assert!(tokio::time::timeout(hour, &mut session).await.is_err());
+        for step in [ProgressStep::BootstrappingTor, ProgressStep::TorSlow] {
+            let told = events.try_recv().expect("told");
+            assert!(matches!(told, SessionEvent::Progress(now) if now == step));
+        }
+        drop(noise);
+        assert!(matches!(session.await, Err(SessionError::Closed)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_start_of_tor_is_told() {

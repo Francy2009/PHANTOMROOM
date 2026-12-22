@@ -75,7 +75,9 @@ numbered: if one went missing, the app would say so and stop confirming.
   provides the same rate. This costs about 1.4 GB per day in each direction,
   plus Tor overhead. It reduces, but does not eliminate, what the timing of
   your traffic reveals. What you *receive* follows the other person's speed:
-  for it to match as well, they must use `--rumore` too.
+  for it to match as well, they must use `--rumore` too. The noise hides when a
+  conversation starts only if it was already there: wait until the header says
+  `● rumore` before you go online or connect.
 - **Several paths** (`--percorsi`). Every encrypted cell is split 2-of-3 over
   three Tor circuits. A single circuit carries only random bytes, one of the
   three may fail without losing anything, and a circuit that alters data is

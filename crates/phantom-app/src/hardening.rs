@@ -124,6 +124,11 @@ fn may_be_sent(path: &Path, home: Option<&Path>) -> bool {
 pub fn tell(message: impl std::fmt::Display) {
     use std::io::Write;
 
+    // It may quote the name of a file or a line of the bridge file, which can
+    // hold commands for the terminal.
+    let message: String = phantom_text::visible(&message.to_string())
+        .filter(|character| *character != '\r')
+        .collect();
     let _ = writeln!(std::io::stderr(), "phantom: {message}");
 }
 

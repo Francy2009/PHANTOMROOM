@@ -422,6 +422,11 @@ async fn a_confirmation_that_does_not_leave_is_not_given() {
     type_text(&mut app, "/ok");
     app.on_event(&key(KeyCode::Enter));
     assert!(last_line(&app).contains("Invio non riuscito"));
+
+    let before = app.state().gear();
+    app.set_gear("veloce");
+    assert!(last_line(&app).contains("Velocità non cambiata"));
+    assert_eq!(app.state().gear(), before);
 }
 
 #[tokio::test]
@@ -587,6 +592,16 @@ async fn path_policy_follows_the_options() {
     let mut demo = TuiApp::new(None, true).expect("app");
     demo.enable_multipath();
     assert_eq!(demo.path_policy(), PathPolicy::Allow);
+}
+
+/// Also when it is still starting: see [`CoverTraffic::provider`].
+#[tokio::test]
+async fn a_conversation_uses_the_tor_client_of_the_noise() {
+    let mut app = TuiApp::new(None, false).expect("app");
+    assert!(app.online_options().shared.is_none());
+    app.cover = Some(CoverTraffic::detached(MetronomeGear::Stealth, 1));
+    let shared = app.online_options().shared.expect("the one of the noise");
+    assert!(shared.borrow().is_none(), "not ready yet");
 }
 
 /// Conversation and noise together always send three cells per tick.

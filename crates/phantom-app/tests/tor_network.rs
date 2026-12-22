@@ -218,7 +218,7 @@ async fn meet(gear: MetronomeGear, paths: PathPolicy) -> (Person, Person) {
         let (event_tx, events) = mpsc::channel(256);
         let options = OnlineOptions {
             gear,
-            shared: Some(Arc::clone(&tor)),
+            shared: Some(tokio::sync::watch::channel(Some(Arc::clone(&tor))).1),
             paths,
         };
         let session = if host {

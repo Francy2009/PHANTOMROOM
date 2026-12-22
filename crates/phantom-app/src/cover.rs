@@ -34,7 +34,7 @@
 //! watching both people can still see both of them running the app.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use phantom_crypto::Key;
@@ -56,6 +56,9 @@ const LOOP_CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Delay between two attempts to reach the freshly published service.
 const LOOP_CONNECT_RETRY: Duration = Duration::from_secs(10);
+
+/// The Tor client of the noise: `None` while it is starting.
+pub type SharedTor = watch::Receiver<Option<Arc<ArtiTorProvider>>>;
 
 /// The rhythm of the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,7 +247,7 @@ async fn run_loop_once(
 pub struct CoverTraffic {
     control: watch::Sender<CoverControl>,
     status: watch::Receiver<CoverStatus>,
-    provider: Arc<OnceLock<Arc<ArtiTorProvider>>>,
+    provider: SharedTor,
     /// Paths of the sessions to imitate.
     lanes: u8,
     task: tokio::task::JoinHandle<()>,
@@ -269,8 +272,7 @@ impl CoverTraffic {
     fn start_on(ready: Option<Arc<ArtiTorProvider>>, gear: MetronomeGear, lanes: u8) -> Self {
         let (control_tx, control_rx) = watch::channel(CoverControl::new(gear, lanes));
         let (status_tx, status_rx) = watch::channel(CoverStatus::Starting);
-        let slot = Arc::new(OnceLock::new());
-        let shared = Arc::clone(&slot);
+        let (provider_tx, provider_rx) = watch::channel(ready.clone());
         let task = tokio::spawn(async move {
             let boot = async {
                 loop {
@@ -288,7 +290,7 @@ impl CoverTraffic {
                 Some(provider) => provider,
                 None => boot.await,
             };
-            let _ = shared.set(Arc::clone(&provider));
+            let _ = provider_tx.send(Some(Arc::clone(&provider)));
             loop {
                 let _ = status_tx.send(CoverStatus::Starting);
                 let _ = run_loop_once(&provider, &control_rx, &status_tx).await;
@@ -299,17 +301,19 @@ impl CoverTraffic {
         Self {
             control: control_tx,
             status: status_rx,
-            provider: slot,
+            provider: provider_rx,
             lanes,
             task,
         }
     }
 
-    /// The bootstrapped Tor client, once ready: sessions reuse it, so the
-    /// guard stays the same and no second bootstrap is visible.
+    /// The Tor client that conversations have to use too. With another one they
+    /// would enter Tor through another guard: whoever watches the connection
+    /// would see the noise stop on one side while something starts on the
+    /// other.
     #[must_use]
-    pub fn provider(&self) -> Option<Arc<ArtiTorProvider>> {
-        self.provider.get().cloned()
+    pub fn provider(&self) -> SharedTor {
+        self.provider.clone()
     }
 
     /// No session is running: the loop provides all the traffic.
@@ -347,7 +351,7 @@ impl CoverTraffic {
         Self {
             control: watch::channel(CoverControl::new(gear, lanes)).0,
             status: watch::channel(CoverStatus::Established).1,
-            provider: Arc::new(OnceLock::new()),
+            provider: watch::channel(None).1,
             lanes,
             task: tokio::spawn(async {}),
         }

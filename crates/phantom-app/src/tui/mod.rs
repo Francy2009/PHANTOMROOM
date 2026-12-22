@@ -851,10 +851,11 @@ impl TuiApp {
                 return;
             }
         };
-        self.state.set_gear(gear);
-        if let Some(session) = &self.session {
-            let _ = session.set_gear(gear);
+        if let Some(Err(error)) = self.session.as_ref().map(|s| s.set_gear(gear)) {
+            self.system(format!("Velocità non cambiata: {error}"));
+            return;
         }
+        self.state.set_gear(gear);
         self.balance_cover();
         self.system(format!("Velocità impostata: {}", gear_label(gear)));
     }
@@ -994,19 +995,21 @@ impl TuiApp {
         true
     }
 
+    /// How the next conversation uses the network.
+    fn online_options(&self) -> OnlineOptions {
+        OnlineOptions {
+            gear: self.state.gear(),
+            shared: self.cover.as_ref().map(CoverTraffic::provider),
+            paths: self.path_policy(),
+        }
+    }
+
     fn start_session(&mut self, code: RoomCode, joining: bool) {
         let (event_tx, event_rx) = mpsc::channel(256);
-        let gear = self.state.gear();
-        // Reuse the Tor client of the background noise once it is ready.
-        let shared = self.cover.as_ref().and_then(CoverTraffic::provider);
         self.abandon_jobs();
-        let options = OnlineOptions {
-            gear,
-            shared,
-            paths: self.path_policy(),
-        };
+        let options = self.online_options();
         let session = if self.demo {
-            SessionHandle::decoy(code, gear, event_tx)
+            SessionHandle::decoy(code, options.gear, event_tx)
         } else if joining {
             SessionHandle::connect_with_code(code, options, event_tx)
         } else {
@@ -1128,7 +1131,11 @@ impl TuiApp {
             }
             SessionEvent::PeerConnected => {
                 self.peer_connected = true;
-                self.status = "Richiesta di connessione in arrivo: verifica in corso…".to_owned();
+                self.status = if self.state.is_joining() {
+                    "Trovata l'altra persona: verifica in corso…".to_owned()
+                } else {
+                    "Richiesta di connessione in arrivo: verifica in corso…".to_owned()
+                };
             }
             SessionEvent::PeerRejected(reason) => {
                 self.peer_connected = false;
