@@ -21,8 +21,8 @@
 //!
 //! The Seccomp filter is a denylist rather than a full allowlist because Arti
 //! and the async runtime use a large, version-dependent syscall surface. Where
-//! the application needs few cases of a system call (`ioctl`, `socket`), only
-//! those are allowed.
+//! the application needs few cases of a system call (`ioctl`, `fcntl`,
+//! `socket`), only those are allowed.
 
 use std::path::{Path, PathBuf};
 
@@ -112,10 +112,14 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_fspick,
     libc::SYS_mount_setattr,
     SYS_OPEN_TREE_ATTR,
-    // Files opened behind the back of Landlock, and watching all of them.
+    // Files opened behind the back of Landlock, and watching what others do
+    // with theirs.
     libc::SYS_open_by_handle_at,
     libc::SYS_name_to_handle_at,
     libc::SYS_fanotify_init,
+    libc::SYS_inotify_init,
+    libc::SYS_inotify_init1,
+    libc::SYS_inotify_add_watch,
     // Asynchronous I/O that can bypass the intended syscall surface.
     libc::SYS_io_uring_setup,
     libc::SYS_io_uring_enter,
@@ -186,6 +190,25 @@ pub const ALLOWED_IOCTLS: &[u64] = &[
     libc::FIONBIO,
     libc::FIOCLEX,
     libc::FIONCLEX,
+];
+
+/// The only commands `fcntl` takes: copies and flags of a descriptor, and the
+/// locks that SQLite puts on its own files.
+///
+/// Out of all the others, `F_SETOWN` has the kernel send a signal, chosen with
+/// `F_SETSIG`, to any program of the same user, and `F_SETLEASE` holds up
+/// whoever opens a file.
+#[cfg(target_os = "linux")]
+pub const ALLOWED_FCNTLS: &[u64] = &[
+    libc::F_DUPFD as u64,
+    libc::F_DUPFD_CLOEXEC as u64,
+    libc::F_GETFD as u64,
+    libc::F_SETFD as u64,
+    libc::F_GETFL as u64,
+    libc::F_SETFL as u64,
+    libc::F_GETLK as u64,
+    libc::F_SETLK as u64,
+    libc::F_SETLKW as u64,
 ];
 
 /// What stays possible inside the cage.
@@ -479,6 +502,7 @@ fn argument_rules(children: &[u32]) -> KernelResult<Vec<(i64, Vec<seccompiler::S
         // A thread, never a process.
         (libc::SYS_clone, vec![lacks(0, libc::CLONE_THREAD)?]),
         (libc::SYS_ioctl, vec![none_of(1, ALLOWED_IOCTLS)?]),
+        (libc::SYS_fcntl, vec![none_of(1, ALLOWED_FCNTLS)?]),
         (libc::SYS_socket, socket),
         (libc::SYS_socketpair, socketpair),
         // Sending while connecting: Landlock looks only at `connect`.

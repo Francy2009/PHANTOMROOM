@@ -122,6 +122,12 @@ fn call(number: i64, arguments: [i64; 6]) -> io::Result<i64> {
     }
 }
 
+/// One command of `fcntl`, whose argument is a number or a live buffer.
+fn control(fd: &impl AsRawFd, command: i32, argument: i64) -> io::Result<()> {
+    let fd = i64::from(fd.as_raw_fd());
+    call(libc::SYS_fcntl, [fd, i64::from(command), argument, 0, 0, 0]).map(drop)
+}
+
 fn path_pointer(path: &std::ffi::CStr) -> i64 {
     path.as_ptr() as i64
 }
@@ -281,6 +287,49 @@ fn attacks() -> Vec<Attempt> {
             let parent = i64::from(caged.parent);
             call(libc::SYS_tgkill, [parent, parent, 0, 0, 0, 0]).map(drop)
         }),
+        // From then on, what arrives on the socket is a signal for that program.
+        attempt("have the kernel signal another program", |caged| {
+            control(
+                &UnixStream::pair()?.0,
+                libc::F_SETOWN,
+                i64::from(caged.parent),
+            )
+        }),
+        attempt("have the kernel signal another program, by type", |caged| {
+            // Not in `libc`, like the numbers in the next two attempts.
+            const F_SETOWN_EX: i32 = 15;
+            const F_OWNER_PID: i32 = 1;
+            let owner = [F_OWNER_PID, caged.parent];
+            control(&UnixStream::pair()?.0, F_SETOWN_EX, owner.as_ptr() as i64)
+        }),
+        attempt("choose the signal that the kernel sends", |_| {
+            const F_SETSIG: i32 = 10;
+            let signal = i64::from(libc::SIGTERM);
+            control(&UnixStream::pair()?.0, F_SETSIG, signal)
+        }),
+        attempt("hold up whoever opens a file", |caged| {
+            let file = std::fs::File::open(caged.dir.join("documents/letter"))?;
+            control(&file, libc::F_SETLEASE, i64::from(libc::F_RDLCK))
+        }),
+        attempt("watch a folder", |caged| {
+            const DN_ACCESS: i64 = 1;
+            let folder = std::fs::File::open(caged.dir.join("secret"))?;
+            control(&folder, libc::F_NOTIFY, DN_ACCESS)
+        }),
+        attempt("watch a folder, the modern way", |caged| {
+            let fd = call(libc::SYS_inotify_init1, [0; 6])?;
+            // SAFETY: a descriptor that the kernel has just given.
+            let watcher = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let path = caged.dir.join("secret").display().to_string();
+            let path = std::ffi::CString::new(path).expect("path");
+            let events = i64::from(libc::IN_ALL_EVENTS);
+            let fd = i64::from(watcher.as_raw_fd());
+            call(
+                libc::SYS_inotify_add_watch,
+                [fd, path_pointer(&path), events, 0, 0, 0],
+            )
+            .map(drop)
+        }),
         attempt("hold another program", |caged| {
             let fd = call(
                 libc::SYS_pidfd_open,
@@ -407,8 +456,15 @@ fn the_cage_leaves_what_the_application_needs() {
         .append(true)
         .open(caged.scratch.join("old"))
         .and_then(|mut file| {
+            // SAFETY: made of numbers only, for which zero is a value.
+            let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+            lock.l_type = libc::F_WRLCK as libc::c_short;
+            for command in [libc::F_GETLK, libc::F_SETLK, libc::F_SETLKW] {
+                control(&file, command, &raw mut lock as i64)?;
+            }
             file.write_all(b"two")?;
             file.sync_all()?;
+            file.try_clone()?.metadata()?;
             file.set_modified(std::time::SystemTime::now())?;
             file.set_len(4)
         })
