@@ -5,6 +5,7 @@ use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use super::linux::own_memory;
@@ -46,15 +47,21 @@ fn leave_secrets_and_vanish() -> ! {
             black_box(vec![1u8; 100_000]);
         },
     ];
+    // Whoever looks at this program must not come before the threads.
+    let ready = Arc::new(Barrier::new(threads.len() + 1));
     for (place, step) in [2, 3, 6].into_iter().zip(threads) {
+        let ready = ready.clone();
         std::thread::spawn(move || {
             let held = secret(place);
+            black_box(&held);
+            ready.wait();
             loop {
                 black_box(&held);
                 step();
             }
         });
     }
+    ready.wait();
     let held = secret(4);
     // What the application does before it has anything to hide.
     engage_kernel_cage(&CageRules {
