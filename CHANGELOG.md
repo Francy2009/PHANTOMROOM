@@ -65,7 +65,7 @@ All notable changes to PHANTOMROOM are documented here.
 - Arti state directories are created with mode 0700; with 0755 Arti refused
   to start, so real Tor mode did not work.
 - `serde_json` 1.0.157 and `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620, -0649,
-  -0650, -0659).
+  -0650, -0659); arti 0.49 with SQLite 3.54.1 (RUSTSEC-2026-0459).
 
 ### Fixed
 - In builds without optimisations, receiving an ordinary picture overflowed the

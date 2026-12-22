@@ -61,13 +61,12 @@ dishonest: two together can deny the rendezvous or correlate its users.
 
 `cargo audit` runs on the lockfiles of the workspace, of the CDR guest and of
 the fuzzing crate in every CI build and fails on any advisory that is not listed in
-[`.cargo/audit.toml`](.cargo/audit.toml). Four advisories are tracked there
+[`.cargo/audit.toml`](.cargo/audit.toml). Three advisories are tracked there
 because the fix is upstream and not yet released; each entry records why it is
 not reachable here:
 
 | Advisory | Crate | Why it does not apply |
 | --- | --- | --- |
-| RUSTSEC-2026-0459 | `libsqlite3-sys` (via arti) | Needs an attacker-written database + `-wal` pair. Arti's cache lives in a private, freshly created mode-0700 directory under `/dev/shm`. Fixed by moving to arti 0.49. |
 | RUSTSEC-2023-0071 | `rsa` (via arti's ssh-key fork) | Marvin attack requires an RSA decryption oracle. We only generate ed25519 onion keys in an in-RAM keystore and never parse untrusted RSA/SSH keys. |
 | RUSTSEC-2026-0387 | `crypto-bigint` (via arti's ssh-key fork) | Timing variability affects secret ECDSA arithmetic. No secret ECDSA keys are handled; onion identity is ed25519. |
 | RUSTSEC-2026-0620 | `curve25519-dalek` 4.1.3 (via `spake2`) | The affected AVX-512 backend of 4.0.0-4.1.3 is only selected by a nightly compiler; releases use pinned stable Rust, and the fuzzing selects the serial backend. The 5.x copy is patched. |
