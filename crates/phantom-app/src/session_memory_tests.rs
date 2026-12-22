@@ -63,31 +63,35 @@ async fn keys_and_messages_do_not_stay_in_memory() {
         Wanted::new("the first key", &host.root_key[..]),
     ];
     drop(k_pake);
-    let (host, mut host_rx) = person(near, host, TunnelRole::Initiator);
-    let (joiner, mut joiner_rx) = person(far, joiner, TunnelRole::Responder);
-    host.confirm_sas().expect("confirm");
-    joiner.confirm_sas().expect("confirm");
-    for rx in [&mut host_rx, &mut joiner_rx] {
+    let mut people = [
+        person(near, host, TunnelRole::Initiator),
+        person(far, joiner, TunnelRole::Responder),
+    ];
+    for (person, _) in &people {
+        person.confirm_sas().expect("confirm");
+    }
+    for (_, rx) in &mut people {
         event(rx, |event| matches!(event, SessionEvent::PeerSasConfirmed)).await;
     }
 
-    for (from, to, what) in [
-        (&host, &mut joiner_rx, "the message of the host"),
-        (&joiner, &mut host_rx, "the message of the joiner"),
-    ] {
+    for what in ["the message of the host", "the message of the joiner"] {
+        let [(from, from_rx), (_, to_rx)] = &mut people;
         let line = Zeroizing::new(format!("ci vediamo {:032x}", rand::random::<u128>()));
         wanted.push(Wanted::new(what, line.as_bytes()));
         from.send_chat(line.as_str()).expect("send");
-        let received = event(to, |event| matches!(event, SessionEvent::Chat { .. })).await;
+        let received = event(to_rx, |event| matches!(event, SessionEvent::Chat { .. })).await;
         let SessionEvent::Chat { mut text, shown } = received else {
             unreachable!();
         };
         assert_eq!(text, *line);
         text.zeroize();
         shown.confirm();
-    }
-    for rx in [&mut host_rx, &mut joiner_rx] {
-        event(rx, |event| matches!(event, SessionEvent::ChatDelivered(_))).await;
+        // Before the answer: `event` drops everything that it does not look for.
+        event(from_rx, |event| {
+            matches!(event, SessionEvent::ChatDelivered(_))
+        })
+        .await;
+        people.reverse();
     }
     let found = copies(&wanted);
     assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");

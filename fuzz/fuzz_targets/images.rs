@@ -1,17 +1,24 @@
 //! The decoders that rebuild received files. In the application they run
 //! inside the WebAssembly sandbox; here they run natively, which is much
-//! faster, and one input in 32 also goes through the sandbox: it must give
-//! the same result or refuse.
+//! faster, and one in 32 of the quick inputs also goes through the sandbox: it
+//! must give the same result or refuse.
 //!
 //! Before that, the filter that takes position, camera and the rest off the
 //! pictures that are sent: it must leave the same picture or refuse.
 #![no_main]
+
+use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
 use phantom_text::is_deceptive;
 use phantom_wasm_cdr::{strip_metadata, CdrEngine, CdrKind};
 
 const HEADER: usize = 13;
+
+/// What takes longer does not go through the sandbox, which here has the checks
+/// of the fuzzer inside and is about thirty times slower: two kilobytes that
+/// draw sixteen million pixels would take minutes.
+const QUICK: Duration = Duration::from_millis(100);
 
 fn check(kind: CdrKind, output: &[u8]) {
     assert_eq!(&output[..4], b"CDR1");
@@ -50,12 +57,14 @@ fuzz_target!(|data: &[u8]| {
     };
     let code = u32::from(kind % 4);
     let kind = CdrKind::from_code(code).expect("kind");
+    let started = Instant::now();
     let native = cdr_guest::process(data, code);
+    let quick = started.elapsed() < QUICK;
     if let Some(output) = &native {
         check(kind, output);
     }
     check_filter(kind, data, native.as_ref().map(|output| &output[..]));
-    if blake3::hash(data).as_bytes()[0] < 8 {
+    if quick && blake3::hash(data).as_bytes()[0] < 8 {
         if let Ok(output) = CdrEngine::sanitize(data, kind) {
             let native = native.expect("the sandbox accepts what the decoder refuses");
             assert_eq!(output.payload.as_slice(), &native[HEADER..]);

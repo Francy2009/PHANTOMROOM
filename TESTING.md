@@ -139,7 +139,7 @@ RUSTUP_TOOLCHAIN=nightly-2026-12-15 .github/scripts/fuzz.sh 60
 | `paths` | Messages and shares of the three circuits |
 | `strangers` | Whoever connects without being invited |
 | `files` | An authenticated but malicious person who sends a file |
-| `images` | The PNG, JPEG, WebP and text decoders; one input in 32 goes through the sandbox too, which must agree |
+| `images` | The PNG, JPEG, WebP and text decoders; one in 32 of the quick inputs goes through the sandbox too, which must agree |
 
 When an input breaks something, CI prints it as base64. To try it again:
 
