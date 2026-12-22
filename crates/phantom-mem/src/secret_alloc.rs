@@ -3,15 +3,17 @@
 //! The allocator attempts, in order:
 //!
 //! 1. [`MemorySecurityTier::SecretMemfd`] — Linux >= 5.14 `memfd_secret(2)`,
-//!    pages removed from the kernel direct map.
-//! 2. [`MemorySecurityTier::MlockedGuarded`] — anonymous pages surrounded by
-//!    `PROT_NONE` guard pages, locked with `mlock` / `VirtualLock`, excluded
-//!    from core dumps with `MADV_DONTDUMP`.
-//! 3. [`MemorySecurityTier::GuardedHeap`] — guard pages + `MADV_DONTDUMP`
-//!    without a hard lock, used when `RLIMIT_MEMLOCK` denies non-root users.
+//!    pages removed from the kernel direct map (on by default since 6.5).
+//! 2. [`MemorySecurityTier::MlockedGuarded`] — anonymous pages locked with
+//!    `mlock` / `VirtualLock`.
+//! 3. [`MemorySecurityTier::GuardedHeap`] — the same without a hard lock.
 //!
-//! Every mapping is deterministically zeroed with volatile writes and a
-//! `SeqCst` compiler fence before the pages are released.
+//! The first two count against `RLIMIT_MEMLOCK`, which is often 8 MiB for who
+//! is not root: what goes over it ends up in the third.
+//!
+//! Every mapping is surrounded by `PROT_NONE` guard pages, excluded from core
+//! dumps with `MADV_DONTDUMP`, and deterministically zeroed with volatile
+//! writes and a `SeqCst` compiler fence before the pages are released.
 
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -78,11 +80,6 @@ pub const DEFAULT_MAX_SECRET_BYTES: usize = 256 * 1024 * 1024;
 
 /// Number of `PROT_NONE` guard pages placed before and after a secret mapping.
 pub const GUARD_PAGES_PER_SIDE: usize = 1;
-
-/// Test-only switch used to exercise the Tier 3 fallback on kernels where
-/// `memfd_secret` is available (and would otherwise bypass `mlock`).
-#[cfg(all(test, target_os = "linux"))]
-static DISABLE_TIER1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Secret allocation failures. All variants are fail-closed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -356,60 +353,27 @@ fn allocate_storage(len: usize, exclude_from_wer: bool) -> Result<Storage, Secre
 
 #[cfg(target_os = "linux")]
 fn allocate_tier1(len: usize) -> Option<Mapping> {
-    #[cfg(test)]
-    if DISABLE_TIER1.load(Ordering::Relaxed) {
-        return None;
-    }
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let page = page_size();
-    let data_span = round_up(len, page)?;
-    // SAFETY: `memfd_secret` is a plain syscall with a single flags argument.
-    let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, libc::FD_CLOEXEC) };
+    let (_, _, total) = guard_layout(len, page_size()).ok()?;
+    // The kernel takes the flag of `open`, not the one of `fcntl` that the
+    // manual page names: with that one it always answers `EINVAL`.
+    // SAFETY: a number is the only argument.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, libc::O_CLOEXEC) };
     if fd < 0 {
         return None;
     }
-    let fd = fd as libc::c_int;
-    // SAFETY: `fd` is a freshly created memfd_secret descriptor.
-    let truncated = unsafe { libc::ftruncate(fd, data_span as libc::off_t) };
-    if truncated != 0 {
-        // SAFETY: `fd` is owned by this function.
-        unsafe {
-            libc::close(fd);
-        }
+    // SAFETY: a new descriptor, that nobody else owns.
+    let file = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    // SAFETY: `file` is open.
+    if unsafe { libc::ftruncate(file.as_raw_fd(), total as libc::off_t) } != 0 {
         return None;
     }
-    // SAFETY: the descriptor is valid; MAP_SHARED is required by secretmem.
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            data_span,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    // The mapping stays valid after closing the descriptor.
-    // SAFETY: `fd` is owned by this function.
-    unsafe {
-        libc::close(fd);
-    }
-    if ptr == libc::MAP_FAILED {
-        return None;
-    }
-    let base = NonNull::new(ptr.cast::<u8>())?;
-    // SAFETY: `ptr` is a live mapping of `data_span` bytes.
-    unsafe {
-        libc::madvise(ptr, data_span, libc::MADV_DONTDUMP);
-    }
-    Some(Mapping {
-        base,
-        data: base,
-        mapped_len: data_span,
-        data_span,
-        tier: MemorySecurityTier::SecretMemfd,
-        locked: false,
-    })
+    // Refused over the limit of locked memory. The mapping stays valid after
+    // the descriptor is closed.
+    let mut mapping = map_between_guards(len, Some(&file)).ok()?;
+    mapping.tier = MemorySecurityTier::SecretMemfd;
+    Some(mapping)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -434,69 +398,67 @@ fn guard_layout(len: usize, page: usize) -> Result<(usize, usize, usize), Secret
     Ok((data_span, guard, total))
 }
 
+/// A mapping of `file`, which it must fill, or of ordinary memory, with a page
+/// on each side that can be neither read nor written.
 #[cfg(unix)]
-fn allocate_guarded(len: usize, _exclude_from_wer: bool) -> Result<Mapping, SecretAllocError> {
-    let (data_span, guard, total) = guard_layout(len, page_size())?;
+fn map_between_guards(
+    len: usize,
+    file: Option<&std::os::fd::OwnedFd>,
+) -> Result<Mapping, SecretAllocError> {
+    use std::os::fd::AsRawFd;
 
-    // SAFETY: standard anonymous mmap; the result is checked against MAP_FAILED.
-    let base_ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            total,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
+    let (data_span, guard, total) = guard_layout(len, page_size())?;
+    let (flags, fd) = match file {
+        Some(file) => (libc::MAP_SHARED, file.as_raw_fd()),
+        None => (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1),
     };
-    if base_ptr == libc::MAP_FAILED {
-        return Err(SecretAllocError::AllocationFailed("mmap guard region"));
+    // SAFETY: a new mapping, away from all the others.
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), total, libc::PROT_NONE, flags, fd, 0) };
+    if base == libc::MAP_FAILED {
+        return Err(SecretAllocError::AllocationFailed("mmap"));
     }
-    let base = NonNull::new(base_ptr.cast::<u8>())
+    let base = NonNull::new(base.cast::<u8>())
         .ok_or(SecretAllocError::AllocationFailed("mmap returned null"))?;
-    // SAFETY: `guard < total` by construction.
-    let data_ptr = unsafe { base_ptr.cast::<u8>().add(guard) };
-    // SAFETY: the data range lies inside the mapping.
-    let protected = unsafe {
+    // From here on, whoever drops it gives the memory back.
+    let mut mapping = Mapping {
+        base,
+        // SAFETY: the guard is shorter than the mapping.
+        data: unsafe { base.add(guard) },
+        mapped_len: total,
+        data_span: 0,
+        tier: MemorySecurityTier::GuardedHeap,
+        locked: false,
+    };
+    // SAFETY: the data pages lie inside the mapping.
+    let writable = unsafe {
         libc::mprotect(
-            data_ptr.cast(),
+            mapping.data.as_ptr().cast(),
             data_span,
             libc::PROT_READ | libc::PROT_WRITE,
         )
     };
-    if protected != 0 {
-        // SAFETY: `base_ptr`/`total` describe the mapping created above.
-        unsafe {
-            libc::munmap(base_ptr, total);
-        }
+    if writable != 0 {
         return Err(SecretAllocError::AllocationFailed("mprotect data pages"));
     }
+    mapping.data_span = data_span;
 
     #[cfg(target_os = "linux")]
-    // SAFETY: `base_ptr`/`total` describe a live mapping.
+    // SAFETY: a live mapping of `total` bytes.
     unsafe {
-        libc::madvise(base_ptr, total, libc::MADV_DONTDUMP);
+        libc::madvise(base.as_ptr().cast(), total, libc::MADV_DONTDUMP);
     }
+    Ok(mapping)
+}
 
-    // SAFETY: the data range is inside the mapping and writable.
-    let locked = unsafe { libc::mlock(data_ptr.cast(), data_span) } == 0;
-    let tier = if locked {
-        MemorySecurityTier::MlockedGuarded
-    } else {
-        MemorySecurityTier::GuardedHeap
-    };
-    let data = NonNull::new(data_ptr).ok_or(SecretAllocError::AllocationFailed(
-        "guard offset returned null",
-    ))?;
-
-    Ok(Mapping {
-        base,
-        data,
-        mapped_len: total,
-        data_span,
-        tier,
-        locked,
-    })
+#[cfg(unix)]
+fn allocate_guarded(len: usize, _exclude_from_wer: bool) -> Result<Mapping, SecretAllocError> {
+    let mut mapping = map_between_guards(len, None)?;
+    // SAFETY: the data pages are mapped and writable.
+    mapping.locked = unsafe { libc::mlock(mapping.data.as_ptr().cast(), mapping.data_span) } == 0;
+    if mapping.locked {
+        mapping.tier = MemorySecurityTier::MlockedGuarded;
+    }
+    Ok(mapping)
 }
 
 #[cfg(windows)]
@@ -617,15 +579,53 @@ mod tests {
 
             secret.zeroize();
             assert!(secret.iter().all(|&byte| byte == 0));
+        }
+    }
 
-            let tier = secret.tier();
-            eprintln!("SecretVec({len}) allocated with tier: {}", tier.as_str());
-            assert!(matches!(
-                tier,
-                MemorySecurityTier::SecretMemfd
-                    | MemorySecurityTier::MlockedGuarded
-                    | MemorySecurityTier::GuardedHeap
-            ));
+    /// Runs the test `name` alone in a process of its own, with `variable` set
+    /// to `value`.
+    #[cfg(unix)]
+    fn alone(name: &str, variable: &str, value: &str) -> std::process::ExitStatus {
+        let module = module_path!();
+        let module = module.strip_prefix("phantom_mem::").unwrap_or(module);
+        std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args(["--exact", "--test-threads=1", "--nocapture"])
+            .arg(format!("{module}::{name}"))
+            .env(variable, value)
+            // Let a sanitizer die like any other program.
+            .env("ASAN_OPTIONS", "handle_segv=0:detect_leaks=0")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("child")
+    }
+
+    /// A request that the system refuses goes unnoticed, and leaves a weaker
+    /// memory in its place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_strongest_memory_is_used_where_there_is_one() {
+        const CHILD: &str = "PHANTOM_STRONGEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The other tests may be using all the memory that can be locked.
+            let status = alone(
+                "the_strongest_memory_is_used_where_there_is_one",
+                CHILD,
+                "1",
+            );
+            assert!(status.success(), "{status}");
+            return;
+        }
+        // SAFETY: a number is the only argument.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_secret, 0) };
+        let expected = if fd < 0 {
+            MemorySecurityTier::MlockedGuarded
+        } else {
+            // SAFETY: a new descriptor, that nobody else owns.
+            unsafe { libc::close(fd as libc::c_int) };
+            MemorySecurityTier::SecretMemfd
+        };
+        for len in [1, 4096, 1 << 20] {
+            assert_eq!(SecretVec::new(len).expect("allocation").tier(), expected);
         }
     }
 
@@ -660,8 +660,6 @@ mod tests {
     #[test]
     fn secret_vec_falls_back_to_guarded_heap_when_mlock_denied() {
         if std::env::var_os("PHANTOM_MLOCK_CHILD").is_some() {
-            DISABLE_TIER1.store(true, Ordering::Relaxed);
-
             // The limit does not bind the administrator.
             // SAFETY: scalar arguments only, in a process of its own.
             let rc = unsafe {
@@ -687,22 +685,26 @@ mod tests {
             let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
             assert_eq!(rc, 0, "setrlimit: {}", std::io::Error::last_os_error());
 
-            let secret = SecretVec::new(4096).expect("allocation must still succeed");
-            assert_eq!(secret.tier(), MemorySecurityTier::GuardedHeap);
+            // What was refused leaves nothing behind.
+            let mappings = || {
+                let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
+                maps.lines().count()
+            };
+            let before = mappings();
+            for _ in 0..100 {
+                let secret = SecretVec::new(4096).expect("allocation must still succeed");
+                assert_eq!(secret.tier(), MemorySecurityTier::GuardedHeap);
+            }
+            let after = mappings();
+            assert!(after < before + 20, "{before} mappings, then {after}");
             return;
         }
 
-        let exe = std::env::current_exe().expect("current test binary");
-        let module = module_path!();
-        let module = module.strip_prefix("phantom_mem::").unwrap_or(module);
-        let filter = format!("{module}::secret_vec_falls_back_to_guarded_heap_when_mlock_denied");
-        let status = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg(filter)
-            .arg("--nocapture")
-            .env("PHANTOM_MLOCK_CHILD", "1")
-            .status()
-            .expect("spawn mlock child");
+        let status = alone(
+            "secret_vec_falls_back_to_guarded_heap_when_mlock_denied",
+            "PHANTOM_MLOCK_CHILD",
+            "1",
+        );
         assert!(status.success(), "mlock child failed: {status}");
     }
 
@@ -760,12 +762,16 @@ mod tests {
 
         const CHILD: &str = "PHANTOM_GUARD_CHILD";
         let page = page_size();
-        if let Some(side) = std::env::var_os(CHILD) {
-            let secret = guarded(page);
+        if let Ok(place) = std::env::var(CHILD) {
+            let (kind, side) = place.split_once(' ').expect("kind and side");
+            let secret = match kind {
+                "best" => SecretVec::new(page).expect("allocation"),
+                _ => guarded(page),
+            };
             let start = secret.as_ptr();
-            let address = match side.to_str() {
-                Some("before") => start.wrapping_sub(1),
-                Some("after") => start.wrapping_add(page),
+            let address = match side {
+                "before" => start.wrapping_sub(1),
+                "after" => start.wrapping_add(page),
                 _ => start.wrapping_add(page - 1),
             };
             // SAFETY: none for "before" and "after": the kernel must stop them.
@@ -774,24 +780,14 @@ mod tests {
             return;
         }
         for (side, signal) in [
-            ("inside", None),
-            ("before", Some(libc::SIGSEGV)),
-            ("after", Some(libc::SIGSEGV)),
+            ("best inside", None),
+            ("best before", Some(libc::SIGSEGV)),
+            ("best after", Some(libc::SIGSEGV)),
+            ("other inside", None),
+            ("other before", Some(libc::SIGSEGV)),
+            ("other after", Some(libc::SIGSEGV)),
         ] {
-            let module = module_path!();
-            let module = module.strip_prefix("phantom_mem::").unwrap_or(module);
-            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args(["--exact", "--test-threads=1"])
-                .arg(format!(
-                    "{module}::guard_pages_stop_reads_outside_the_secret"
-                ))
-                .env(CHILD, side)
-                // Let a sanitizer die like any other program.
-                .env("ASAN_OPTIONS", "handle_segv=0")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("child");
+            let status = alone("guard_pages_stop_reads_outside_the_secret", CHILD, side);
             assert_eq!(status.signal(), signal, "{side}: {status}");
             assert_eq!(status.success(), signal.is_none(), "{side}: {status}");
         }
