@@ -240,7 +240,7 @@ fn install_rustls_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -508,6 +508,43 @@ mod identity_tests {
             .await
             .expect("arti client with bridges");
         drop(provider);
+    }
+
+    /// Who records the traffic with the first relay must not be able to open it
+    /// with the computers of the future.
+    #[tokio::test]
+    async fn the_first_relay_is_offered_post_quantum_keys() {
+        use tokio::io::AsyncReadExt;
+        use tor_rtcompat::tls::TlsConnector;
+        use tor_rtcompat::{NetStreamProvider, TlsProvider};
+
+        install_rustls_provider();
+        let runtime = tor_rtcompat::PreferredRuntime::current().expect("runtime");
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = relay.local_addr().expect("address");
+        let client = async {
+            let stream = runtime
+                .connect(&address, &Default::default())
+                .await
+                .expect("connected");
+            let tls = runtime.tls_connector();
+            let answer = tls.negotiate_unvalidated(stream, "example.com").await;
+            assert!(answer.is_err(), "nobody answers");
+        };
+        let relay = async {
+            let (mut stream, _) = relay.accept().await.expect("accepted");
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).await.expect("header");
+            let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            stream.read_exact(&mut hello).await.expect("hello");
+            hello
+        };
+        let ((), hello) = tokio::join!(client, relay);
+        // The key of X25519MLKEM768 (0x11EC), 1216 bytes long.
+        let share = [0x11, 0xEC, 0x04, 0xC0];
+        assert!(hello.windows(share.len()).any(|bytes| bytes == share));
     }
 
     #[test]

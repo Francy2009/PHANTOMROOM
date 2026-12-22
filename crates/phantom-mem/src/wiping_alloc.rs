@@ -14,8 +14,8 @@ use zeroize::optimization_barrier;
 ///
 /// It does nothing for what is not freed: whoever keeps a secret for long has
 /// to wipe it as soon as it is no longer needed. What C code asks for does not
-/// pass from here either; the only one is SQLite, which keeps the public list
-/// of the Tor relays.
+/// pass from here either: SQLite, which keeps the public list of the Tor
+/// relays, and AWS-LC, which wipes what it frees by itself.
 pub struct WipingAllocator<A = System>(A);
 
 impl WipingAllocator {
