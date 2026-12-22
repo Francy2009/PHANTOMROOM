@@ -4,6 +4,14 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+A different program from 3.0.5: it runs in the terminal, only through Tor, and
+does not talk to older versions. The number of the next release has still to be
+chosen.
+
+No professional has audited this version. Where this file speaks of reviews and
+audits, here and further down, it means work done by the author of the project
+with the help of an artificial intelligence.
+
 ### Added
 - `phantom`: a full-screen terminal app (ratatui/crossterm) with a linear flow
   — go online, connect with a code, verify six words and digits, chat and
@@ -24,14 +32,29 @@ All notable changes to PHANTOMROOM are documented here.
   circuit alone carries nothing readable and any one of them may fail. Paths
   are authenticated with the handshake's root key and opened before the tunnel
   starts; fewer than two is an error, never a silent fallback. Design, review
-  of the original plan and measurements in `docs/MULTIPATH.md`. **Breaking:**
-  code-only sessions exchange one more message, so both people need this
-  version.
+  of the original plan and measurements in `docs/MULTIPATH.md`.
 - Delivery ticks next to every message and file: `✓` on its way, `✓✓` it has
   appeared in the other person's app, `✗` not arrived. Leaving a conversation
   says how many do not appear to have arrived. One new cell type
   (`0x05 CHAT_RECEIPT`), sent in place of a noise cell. Messages are numbered: a
-  missing one raises an alarm. **Breaking:** both people need this version.
+  missing one raises an alarm.
+- A much tighter kernel cage (Landlock and Seccomp). Whoever took control of the
+  program could still read every file of the user, type commands into the
+  terminal, talk to local services such as the session bus or the SSH agent, stop
+  other programs, use UDP, wait for connections and turn data into code. The tests
+  now try 35 ways out, and all are closed. System calls that newer versions of Linux
+  add, such as `fchroot`, are refused too. With `--ponti` the program only reaches
+  the ports of the bridges, and with `--demo` none. **Hidden files and folders can
+  no longer be sent**, nor files outside the personal folder, `/tmp`, connected
+  disks and the folder where the app was started.
+- `phantom --licenze`: the licence of the program and those of everything inside it,
+  which releases carry too. They ask for that, and it was not done. A library that
+  does not go together with the AGPL is refused by the checks.
+- Clear warnings at the top of the README, on the home page, in `--help` and in the
+  releases: as is and without warranty, no professional audit, a scientific project,
+  its authors are against any illegal use.
+- `scripts/build-release.sh`: the program no longer contains the names of the folders of
+  whoever builds it.
 - `scripts/tor-testnet.sh` and `crates/phantom-app/tests/tor_network.rs`: a
   private Tor network on localhost and end-to-end sessions over it, relays
   killed and frozen included (`test-network` feature, never in releases).
@@ -39,15 +62,6 @@ All notable changes to PHANTOMROOM are documented here.
   seven fuzz targets on everything that arrives from outside, known-answer
   vectors computed by an independent Python program, AddressSanitizer and
   Valgrind on the `unsafe` code, the private Tor network, a coverage report.
-- A much tighter kernel cage (Landlock and Seccomp). Whoever took control of the
-  program could still read every file of the user, type commands into the
-  terminal, talk to local services such as the session bus or the SSH agent, stop
-  other programs, use UDP, wait for connections and turn data into code: 23 of
-  the 29 ways out that the tests now try were open, and all are closed. With
-  `--ponti` the program only reaches the ports of the bridges, and with `--demo`
-  none. **Hidden files and folders can no longer be sent**, nor files outside the
-  personal folder, `/tmp`, connected disks and the folder where the app was
-  started.
 - `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
   progress: no lemma is proven yet.
 
@@ -56,20 +70,54 @@ All notable changes to PHANTOMROOM are documented here.
   and every way to connect without Tor: sessions over local TCP
   (`--listen` / `--connect`), mailbox sessions (`--tor-host` / `--tor-join`) and
   `PHANTOM1|...` strings. The only program is now `phantom`, and tagged releases
-  publish it. **Breaking.**
+  publish it.
 - The mailboxes, which the code-only rendezvous had replaced: `phantom-mailboxd`,
   its client and its proof of work, and SPAKE2, which only they used. With SPAKE2
   goes the last vulnerable copy of `curve25519-dalek` (RUSTSEC-2026-0620).
+- What nothing used any more: the watcher of the clipboard, the enumeration of the USB
+  devices through `nusb`, the rotation of the key of the vault.
 
 ### Security fixes
+
+What can be read, now or later:
 - The verification words had no commitment: a man in the middle who knew the
   room code could search offline for a response giving both people the same
   words (about 2^42 attempts). The initiator now commits to a nonce before
-  seeing the responder's. **Breaking:** both people need this version.
+  seeing the responder's.
 - Room codes are stretched with Argon2id, expire after 15 minutes and serve
   one connection; the onion key is then removed from memory.
+- Whoever had stolen keys from one of the two people could sit in the middle and make
+  both see the same rotating words, or the same words of `/impronta`: 33 seconds on a
+  common computer for the latter. They now cost an Argon2id for each attempt, and
+  `/impronta` has six words instead of four.
+- The keys that open a conversation stayed in memory as long as it lasted, in 34 copies,
+  and so did the messages. Keys now live in one place and go as soon as they have been
+  used, and whatever the program gives back to the system is wiped first.
+- After the end of the program the last keys pressed and the last screen stayed in the
+  RAM. Every end, with `F12` too, now wipes all the memory of the program.
+- The most protected memory that Linux has (`memfd_secret`) was asked for in a way that
+  the system always refuses, and a weaker one was used without a word.
+- With a swap area on the disk the system could copy messages and keys there, while the
+  app said that they were only in RAM. It now says when this can happen, and
+  `--require-locked-secrets` refuses to start.
+- The key that finds the onion service of the other person stayed in memory for as long
+  as Tor was in use.
+- The connection to the first Tor relay used keys that a quantum computer could one day
+  find. It now offers X25519MLKEM768 first.
+
+What somebody can do to the program or to who uses it:
 - The name of a received file could contain invisible characters that reverse
-  the text: `photo…gnp.exe` was shown as `photoexe.png`. Found by fuzzing.
+  the text: `photo…gnp.exe` was shown as `photoexe.png`. Found by fuzzing. The same rule
+  now holds for messages and documents, and a message cannot show a row that looks like
+  the beginning of another one.
+- Photos left with their position, date, camera and previews, which only the app of the
+  other person removed. They are now removed before sending.
+- Six ways out of the kernel cage through `fcntl` and `inotify`, among them sending any
+  signal to any program of the user.
+- What a launcher had left open stayed open inside the cage.
+- An internal error printed on the terminal what the program was handling.
+- With `--rumore`, going online too early started a second Tor client: the noise stopped
+  exactly when the conversation started.
 - Tor's vanguards are enabled. `arti-client` leaves them out unless asked, and
   without them onion-service circuits resist less to someone looking for the
   entry guard.
@@ -79,6 +127,13 @@ All notable changes to PHANTOMROOM are documented here.
   -0650, -0659); arti 0.49 with SQLite 3.54.1 (RUSTSEC-2026-0459).
 
 ### Fixed
+- On a computer with no USB device plugged in no conversation could start.
+- Almost every real photo was refused: the sandbox had too little time for it.
+- Two files one after the other could be confused, and then one that had arrived was
+  reported as lost and the two fingerprints of the conversation differed.
+- `Enter` confirmed the words of the verification. Only `S` does now.
+- Keys that could not be renewed in time were reported as a flood of forged data.
+- A bridge program that did not answer blocked the start for ever.
 - In builds without optimisations, receiving an ordinary picture overflowed the
   stack of the sandbox and closed the whole application. Releases were not
   affected. Found by fuzzing.
@@ -112,14 +167,15 @@ All notable changes to PHANTOMROOM are documented here.
   be given up. The time that the other person has to answer now runs only while
   cells arrive. A connection that is really lost, for example by changing Wi-Fi
   network, still ends the conversation.
+- Two checks of the CI could not fail, whatever they found.
 
 ### Changed
 - Background noise now has the rhythm of a real session, one cell per path at
   each tick, and fills what a session does not send.
 - Shamir sharing no longer draws a quadratic amount of randomness and its
   multiplication has no data-dependent branches.
-- Kernel-cage and memory-tier startup checks moved to `phantom_app::hardening`
-  and are shared by both binaries.
+- What the app says is in Italian everywhere, errors included, and says why a
+  conversation ended.
 
 ## [3.0.5] — 2026-11-25
 
@@ -153,6 +209,9 @@ when upgrading from an older release.
   publishes the prebuilt artifact with Cosign.
 
 ## [3.0.4] — 2026-11-21
+
+*Note added later: no professional has ever audited this program. The “external
+audit” named here was not one.*
 
 Security release from an external audit plus a UI rewrite. Protocol changes:
 Shamir shares now use an in-crate GF(256) dealer, and a mailbox refuses to

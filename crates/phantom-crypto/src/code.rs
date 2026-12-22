@@ -79,7 +79,8 @@ pub const FIRST_HALF_WORDS: usize = 4;
 /// Domain separation context for the checksum word.
 pub const KDF_CONTEXT_CHECKSUM: &str = "phantomroom 2026 code checksum v1";
 
-/// Embedded newline-separated wordlist.
+/// Embedded newline-separated wordlist: the large one that Joseph Bonneau made
+/// for the Electronic Frontier Foundation (CC BY 4.0), with four words changed.
 pub static WORDLIST_TEXT: &str = include_str!("../wordlist.txt");
 
 /// Returns the word at `index`, if the index is inside the wordlist.
