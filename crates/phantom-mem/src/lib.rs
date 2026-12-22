@@ -10,6 +10,7 @@
 //! * the at-rest-in-RAM [`ram_vault`];
 //! * early process hardening ([`hardening`]);
 //! * private RAM-backed scratch directories ([`ram_dir`]);
+//! * the allocator that wipes every block that is freed ([`wiping_alloc`]);
 //! * Landlock + Seccomp-BPF confinement ([`kernel_cage`]).
 //!
 //! The workspace forbids `unsafe_code`; the opt-out is declared in this
@@ -22,6 +23,7 @@ pub mod kernel_cage;
 pub mod ram_dir;
 pub mod ram_vault;
 pub mod secret_alloc;
+pub mod wiping_alloc;
 
 pub use hardening::{apply_early_hardening, KernelError, KernelResult};
 pub use kernel_cage::{engage_kernel_cage, CageReport, CageRules};
@@ -33,3 +35,4 @@ pub use secret_alloc::{
     active_memory_tier, probe_memory_tier, raise_memlock_limit, MemorySecurityTier,
     SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES, PAGE_SIZE_FALLBACK,
 };
+pub use wiping_alloc::WipingAllocator;

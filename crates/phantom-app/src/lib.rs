@@ -8,6 +8,8 @@ pub mod app_state;
 pub mod cover;
 pub mod delivery;
 pub mod hardening;
+#[cfg(all(test, target_os = "linux"))]
+mod memory_search;
 pub mod observers;
 pub mod outgoing_file;
 pub mod session;
@@ -20,3 +22,8 @@ pub use app_state::{
 pub use session::{
     FileFailure, ProgressStep, SessionCommand, SessionError, SessionEvent, SessionHandle,
 };
+
+/// Keys, messages and file contents go through many buffers, also in the
+/// libraries: none is given back as it was.
+#[global_allocator]
+static ALLOCATOR: phantom_mem::WipingAllocator = phantom_mem::WipingAllocator::new();

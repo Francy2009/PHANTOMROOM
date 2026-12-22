@@ -20,8 +20,8 @@
 //! the two people compare protect every path.
 
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
 
+use crate::key::{without_traces, Key};
 use crate::pq_ratchet::CELL_WIRE_LEN;
 use crate::shamir::{self, SHARE_COUNT, THRESHOLD};
 
@@ -100,16 +100,13 @@ pub fn join_cell(path_a: usize, a: &[u8], path_b: usize, b: &[u8]) -> Option<Vec
 }
 
 /// MAC key of one direction of one path.
-struct ShareKey(Zeroizing<[u8; 32]>);
+struct ShareKey(Key);
 
 impl ShareKey {
     fn derive(root_key: &[u8; 32], sender: Side, path: u8, nonces: &LinkNonces) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key(KDF_CONTEXT_SHARE);
-        hasher.update(root_key);
-        hasher.update(&[sender.label(), path]);
-        hasher.update(&nonces.initiator);
-        hasher.update(&nonces.responder);
-        Self(Zeroizing::new(*hasher.finalize().as_bytes()))
+        let place = [sender.label(), path];
+        let parts: [&[u8]; 4] = [root_key, &place, &nonces.initiator, &nonces.responder];
+        Self(without_traces(|| Key::derive(KDF_CONTEXT_SHARE, &parts)))
     }
 
     fn tag(&self, sequence: u64, share: &[u8]) -> [u8; SHARE_TAG_LEN] {
@@ -252,9 +249,9 @@ enum Message {
 /// Each end has its own key, so no message can be reflected.
 pub struct LinkKeys {
     side: Side,
-    root_key: Zeroizing<[u8; 32]>,
-    own: Zeroizing<[u8; 32]>,
-    peer: Zeroizing<[u8; 32]>,
+    root_key: Key,
+    own: Key,
+    peer: Key,
 }
 
 impl LinkKeys {
@@ -262,14 +259,11 @@ impl LinkKeys {
     #[must_use]
     pub fn new(root_key: &[u8; 32], side: Side) -> Self {
         let key = |side: Side| {
-            let mut hasher = blake3::Hasher::new_derive_key(KDF_CONTEXT_LINK);
-            hasher.update(root_key);
-            hasher.update(&[side.label()]);
-            Zeroizing::new(*hasher.finalize().as_bytes())
+            without_traces(|| Key::derive(KDF_CONTEXT_LINK, &[root_key, &[side.label()]]))
         };
         Self {
             side,
-            root_key: Zeroizing::new(*root_key),
+            root_key: Key::new(root_key),
             own: key(side),
             peer: key(side.peer()),
         }

@@ -23,13 +23,11 @@
 //! about 2^-42 whatever the computing power. A Tamarin model of this handshake
 //! is in `formal/`; its lemmas are **not proven yet** (see its header).
 
-use ml_kem::{DecapsulationKey, MlKem768};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
 
-use crate::pq;
+use crate::key::{without_traces, Key};
+use crate::pq::{self, MlKemSecret};
 
 /// Number of emoji displayed in the SAS.
 pub const SAS_EMOJI_COUNT: usize = 6;
@@ -74,8 +72,8 @@ pub const SAS_EMOJI: [&str; 16] = [
 
 /// Deterministic Tor v3 client-auth X25519 keypair derived from `K_pake`.
 pub struct TorClientAuth {
-    /// Secret X25519 key; zeroized on drop.
-    pub secret: Zeroizing<[u8; 32]>,
+    /// Secret X25519 key.
+    pub secret: Key,
     /// Public X25519 key.
     pub public: [u8; 32],
 }
@@ -83,14 +81,11 @@ pub struct TorClientAuth {
 /// Derives the deterministic Tor v3 client-auth keypair from `K_pake`.
 #[must_use]
 pub fn derive_tor_client_auth(k_pake: &[u8; 32]) -> TorClientAuth {
-    let mut derived = blake3::derive_key(KDF_CONTEXT_TOR_CLIENT_AUTH, k_pake);
-    let secret = StaticSecret::from(derived);
-    let public = PublicKey::from(&secret);
-    derived.zeroize();
-    TorClientAuth {
-        secret: Zeroizing::new(secret.to_bytes()),
-        public: public.to_bytes(),
-    }
+    without_traces(|| {
+        let secret = Key::derive(KDF_CONTEXT_TOR_CLIENT_AUTH, &[k_pake]);
+        let public = pq::x25519_public(&secret);
+        TorClientAuth { secret, public }
+    })
 }
 
 /// First handshake message (initiator -> responder).
@@ -131,16 +126,16 @@ pub struct HandshakeReveal {
 
 /// Initiator state kept between the two handshake messages.
 pub struct InitiatorState {
-    x_secret: EphemeralSecret,
-    mlkem_dk: DecapsulationKey<MlKem768>,
+    x_secret: Key,
+    mlkem_dk: MlKemSecret,
     init: HandshakeInit,
-    sas_nonce: Zeroizing<[u8; SAS_NONCE_LEN]>,
-    k_pake: Zeroizing<[u8; 32]>,
+    sas_nonce: Key,
+    k_pake: Key,
 }
 
 /// Responder state kept until the initiator opens its commitment.
 pub struct ResponderState {
-    root_key: Zeroizing<[u8; 32]>,
+    root_key: Key,
     sas_commitment: [u8; 32],
     sas_nonce: [u8; SAS_NONCE_LEN],
     tor_client_auth: TorClientAuth,
@@ -149,7 +144,7 @@ pub struct ResponderState {
 /// Shared handshake output.
 pub struct HandshakeSecrets {
     /// Hybrid root key for the double ratchet.
-    pub root_key: Zeroizing<[u8; 32]>,
+    pub root_key: Key,
     /// Human-verifiable SAS.
     pub sas: SasCode,
     /// Tor v3 client-auth keypair.
@@ -224,28 +219,27 @@ impl SasCode {
 /// Starts the initiator side of the hybrid tunnel handshake.
 #[must_use]
 pub fn handshake_initiator_start(k_pake: &[u8; 32]) -> (InitiatorState, HandshakeInit) {
-    let x_secret = EphemeralSecret::random();
-    let x_public = PublicKey::from(&x_secret);
-    let (mlkem_dk, ek_bytes) = pq::generate_keypair();
-    let sas_nonce = Zeroizing::new(rand::random::<[u8; SAS_NONCE_LEN]>());
-    let sas_commitment = commit_sas_nonce(&sas_nonce);
-    let mac = compute_init_mac(k_pake, &x_public.to_bytes(), &ek_bytes, &sas_commitment);
-    let init = HandshakeInit {
-        x25519_public: x_public.to_bytes(),
-        mlkem_ek: ek_bytes,
-        sas_commitment,
-        mac,
-    };
-    (
-        InitiatorState {
+    without_traces(|| {
+        let (x_secret, x25519_public) = pq::x25519_keypair();
+        let (mlkem_dk, mlkem_ek) = pq::generate_keypair();
+        let sas_nonce = Key::random();
+        let sas_commitment = commit_sas_nonce(&sas_nonce);
+        let mac = compute_init_mac(k_pake, &x25519_public, &mlkem_ek, &sas_commitment);
+        let init = HandshakeInit {
+            x25519_public,
+            mlkem_ek,
+            sas_commitment,
+            mac,
+        };
+        let state = InitiatorState {
             x_secret,
             mlkem_dk,
             init: init.clone(),
             sas_nonce,
-            k_pake: Zeroizing::new(*k_pake),
-        },
-        init,
-    )
+            k_pake: Key::new(k_pake),
+        };
+        (state, init)
+    })
 }
 
 /// Responder side: verifies the init MAC, encapsulates ML-KEM and returns the
@@ -257,39 +251,32 @@ pub fn handshake_responder_respond(
     k_pake: &[u8; 32],
     init: &HandshakeInit,
 ) -> Result<(ResponderState, HandshakeResp), HandshakeError> {
-    verify_init_mac(k_pake, init)?;
+    without_traces(|| {
+        verify_init_mac(k_pake, init)?;
 
-    let x_secret = EphemeralSecret::random();
-    let x_public = PublicKey::from(&x_secret);
+        let ek =
+            pq::parse_encapsulation_key(&init.mlkem_ek).ok_or(HandshakeError::InvalidKemKey)?;
+        let (mlkem_ct, mlkem_shared) = pq::encapsulate(&ek);
+        let (x_secret, x25519_public) = pq::x25519_keypair();
+        let x_shared = pq::x25519_shared(&x_secret, init.x25519_public)
+            .ok_or(HandshakeError::InvalidX25519Key)?;
 
-    let ek = pq::parse_encapsulation_key(&init.mlkem_ek).ok_or(HandshakeError::InvalidKemKey)?;
-    let (ct_bytes, mlkem_shared_bytes) = pq::encapsulate(&ek);
-    let mlkem_shared = Zeroizing::new(mlkem_shared_bytes);
-
-    let sas_nonce = rand::random::<[u8; SAS_NONCE_LEN]>();
-    let mac = compute_resp_mac(k_pake, init, &x_public.to_bytes(), &ct_bytes, &sas_nonce);
-    let resp = HandshakeResp {
-        x25519_public: x_public.to_bytes(),
-        mlkem_ct: ct_bytes,
-        sas_nonce,
-        mac,
-    };
-
-    let x_shared = Zeroizing::new(
-        pq::x25519_shared(x_secret, init.x25519_public).ok_or(HandshakeError::InvalidX25519Key)?,
-    );
-
-    let root_key = derive_root_key(k_pake, &x_shared, &mlkem_shared, init, &resp);
-
-    Ok((
-        ResponderState {
-            root_key,
+        let sas_nonce = rand::random::<[u8; SAS_NONCE_LEN]>();
+        let mac = compute_resp_mac(k_pake, init, &x25519_public, &mlkem_ct, &sas_nonce);
+        let resp = HandshakeResp {
+            x25519_public,
+            mlkem_ct,
+            sas_nonce,
+            mac,
+        };
+        let state = ResponderState {
+            root_key: derive_root_key(k_pake, &x_shared, &mlkem_shared, init, &resp),
             sas_commitment: init.sas_commitment,
             sas_nonce,
             tor_client_auth: derive_tor_client_auth(k_pake),
-        },
-        resp,
-    ))
+        };
+        Ok((state, resp))
+    })
 }
 
 /// Responder side: checks the opened commitment and derives the SAS.
@@ -301,7 +288,7 @@ pub fn handshake_responder_finish(
     if !bool::from(expected.as_slice().ct_eq(state.sas_commitment.as_slice())) {
         return Err(HandshakeError::CommitmentMismatch);
     }
-    let sas = derive_sas(&state.root_key, &reveal.sas_nonce, &state.sas_nonce);
+    let sas = without_traces(|| derive_sas(&state.root_key, &reveal.sas_nonce, &state.sas_nonce));
     Ok(HandshakeSecrets {
         root_key: state.root_key,
         sas,
@@ -318,37 +305,31 @@ pub fn handshake_initiator_finish(
     state: InitiatorState,
     resp: &HandshakeResp,
 ) -> Result<(HandshakeSecrets, HandshakeReveal), HandshakeError> {
-    verify_resp_mac(&state.k_pake, &state.init, resp)?;
+    without_traces(|| {
+        let InitiatorState {
+            x_secret,
+            mlkem_dk,
+            init,
+            sas_nonce,
+            k_pake,
+        } = state;
+        verify_resp_mac(&k_pake, &init, resp)?;
 
-    let InitiatorState {
-        x_secret,
-        mlkem_dk,
-        init,
-        sas_nonce,
-        k_pake,
-    } = state;
-
-    let mlkem_shared = Zeroizing::new(
-        pq::decapsulate(&mlkem_dk, &resp.mlkem_ct).ok_or(HandshakeError::InvalidKemKey)?,
-    );
-    let x_shared = Zeroizing::new(
-        pq::x25519_shared(x_secret, resp.x25519_public).ok_or(HandshakeError::InvalidX25519Key)?,
-    );
-
-    let root_key = derive_root_key(&k_pake, &x_shared, &mlkem_shared, &init, resp);
-
-    let sas = derive_sas(&root_key, &sas_nonce, &resp.sas_nonce);
-    let tor_client_auth = derive_tor_client_auth(&k_pake);
-    Ok((
-        HandshakeSecrets {
+        let mlkem_shared =
+            pq::decapsulate(&mlkem_dk, &resp.mlkem_ct).ok_or(HandshakeError::InvalidKemKey)?;
+        let x_shared = pq::x25519_shared(&x_secret, resp.x25519_public)
+            .ok_or(HandshakeError::InvalidX25519Key)?;
+        let root_key = derive_root_key(&k_pake, &x_shared, &mlkem_shared, &init, resp);
+        let secrets = HandshakeSecrets {
+            sas: derive_sas(&root_key, &sas_nonce, &resp.sas_nonce),
             root_key,
-            sas,
-            tor_client_auth,
-        },
-        HandshakeReveal {
+            tor_client_auth: derive_tor_client_auth(&k_pake),
+        };
+        let reveal = HandshakeReveal {
             sas_nonce: *sas_nonce,
-        },
-    ))
+        };
+        Ok((secrets, reveal))
+    })
 }
 
 fn commit_sas_nonce(nonce: &[u8; SAS_NONCE_LEN]) -> [u8; 32] {
@@ -361,14 +342,13 @@ fn compute_init_mac(
     ek: &[u8],
     sas_commitment: &[u8; 32],
 ) -> [u8; MAC_LEN] {
-    let mut key = blake3::derive_key(KDF_CONTEXT_TRANSCRIPT_MAC, k_pake);
+    let key = Key::derive(KDF_CONTEXT_TRANSCRIPT_MAC, &[k_pake]);
     let mut hasher = blake3::Hasher::new_keyed(&key);
     hasher.update(b"phantomroom-init-v2");
     hasher.update(x_public);
     hasher.update(&(ek.len() as u64).to_le_bytes());
     hasher.update(ek);
     hasher.update(sas_commitment);
-    key.zeroize();
     *hasher.finalize().as_bytes()
 }
 
@@ -379,7 +359,7 @@ fn compute_resp_mac(
     ct: &[u8],
     sas_nonce: &[u8; SAS_NONCE_LEN],
 ) -> [u8; MAC_LEN] {
-    let mut key = blake3::derive_key(KDF_CONTEXT_TRANSCRIPT_MAC, k_pake);
+    let key = Key::derive(KDF_CONTEXT_TRANSCRIPT_MAC, &[k_pake]);
     let mut hasher = blake3::Hasher::new_keyed(&key);
     hasher.update(b"phantomroom-resp-v2");
     hasher.update(&init.x25519_public);
@@ -391,7 +371,6 @@ fn compute_resp_mac(
     hasher.update(&(ct.len() as u64).to_le_bytes());
     hasher.update(ct);
     hasher.update(sas_nonce);
-    key.zeroize();
     *hasher.finalize().as_bytes()
 }
 
@@ -450,16 +429,12 @@ fn derive_root_key(
     mlkem_shared: &[u8; 32],
     init: &HandshakeInit,
     resp: &HandshakeResp,
-) -> Zeroizing<[u8; 32]> {
+) -> Key {
     let transcript = transcript_hash(init, resp);
-    let mut material = Vec::with_capacity(32 * 4);
-    material.extend_from_slice(k_pake);
-    material.extend_from_slice(x_shared);
-    material.extend_from_slice(mlkem_shared);
-    material.extend_from_slice(&transcript);
-    let root = blake3::derive_key(KDF_CONTEXT_ROOT_KEY, &material);
-    material.zeroize();
-    Zeroizing::new(root)
+    Key::derive(
+        KDF_CONTEXT_ROOT_KEY,
+        &[k_pake, x_shared, mlkem_shared, &transcript],
+    )
 }
 
 fn derive_sas(
@@ -594,6 +569,8 @@ mod tests {
 
     #[test]
     fn handshake_matches_the_independent_reference() {
+        use ml_kem::{DecapsulationKey, MlKem768};
+
         use crate::vectors;
 
         let k_pake: [u8; 32] = vectors::array("code.stretched_pake_secret");
@@ -612,14 +589,12 @@ mod tests {
         let seed: [u8; 64] = vectors::array("handshake.mlkem_seed");
         let dk = DecapsulationKey::<MlKem768>::from_seed(seed.into());
         let kem_shared = pq::decapsulate(&dk, &resp.mlkem_ct).expect("decapsulate");
-        assert_eq!(kem_shared, vectors::array("handshake.mlkem_shared"));
+        assert_eq!(*kem_shared, vectors::array("handshake.mlkem_shared"));
         let secret_i = vectors::array("handshake.x25519_secret_i");
         let secret_r = vectors::array("handshake.x25519_secret_r");
-        let x_shared = pq::x25519_shared_bytes(&secret_i, resp.x25519_public).expect("X25519");
-        assert_eq!(
-            pq::x25519_shared_bytes(&secret_r, init.x25519_public),
-            Some(x_shared)
-        );
+        let x_shared = pq::x25519_shared(&secret_i, resp.x25519_public).expect("X25519");
+        let other = pq::x25519_shared(&secret_r, init.x25519_public).expect("X25519");
+        assert_eq!(*x_shared, *other);
 
         let root = derive_root_key(&k_pake, &x_shared, &kem_shared, &init, &resp);
         assert_eq!(*root, vectors::array("handshake.root_key"));

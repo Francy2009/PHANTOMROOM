@@ -1023,7 +1023,7 @@ impl TuiApp {
             return;
         }
         self.state.generate_code();
-        let Some(code) = self.state.room_code().copied() else {
+        let Some(code) = self.state.room_code().cloned() else {
             return;
         };
         self.status = "Avvio di Tor…".to_owned();
@@ -1054,7 +1054,7 @@ impl TuiApp {
         if !self.sessions_allowed() || !self.ensure_tripwire_armed() {
             return;
         }
-        self.state.set_room_code(code);
+        self.state.set_room_code(code.clone());
         self.status = "Avvio di Tor…".to_owned();
         self.start_session(code, true);
     }

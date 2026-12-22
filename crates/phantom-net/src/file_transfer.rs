@@ -514,7 +514,7 @@ mod tests {
         let (initiator, responder) = duplex(1 << 20);
         let (initiator_connection, initiator_tasks) = IsochronousTunnel::spawn(
             initiator,
-            [root; 32],
+            &[root; 32],
             TunnelRole::Initiator,
             TunnelConfig {
                 gear: MetronomeGear::Burst,
@@ -523,7 +523,7 @@ mod tests {
         );
         let (responder_connection, responder_tasks) = IsochronousTunnel::spawn(
             responder,
-            [root; 32],
+            &[root; 32],
             TunnelRole::Responder,
             TunnelConfig {
                 gear: MetronomeGear::Burst,
@@ -968,7 +968,7 @@ mod tests {
         for (before, thinking) in [(0, 15), (50, 0), (100, 15)] {
             let (host, joiner, circuit) = circuit(Duration::from_millis(80));
             let tunnel = |stream, role| {
-                IsochronousTunnel::spawn(stream, [37; 32], role, TunnelConfig::default())
+                IsochronousTunnel::spawn(stream, &[37; 32], role, TunnelConfig::default())
             };
             let (host, _host_tasks) = tunnel(host, TunnelRole::Initiator);
             let (joiner, _joiner_tasks) = tunnel(joiner, TunnelRole::Responder);

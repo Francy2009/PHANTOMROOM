@@ -62,7 +62,7 @@ pub struct DecoyPeerActor;
 
 impl DecoyPeerActor {
     /// Starts the decoy peer over an already-authenticated stream.
-    pub fn spawn<S>(stream: S, root_key: [u8; 32], gear: MetronomeGear) -> DecoyTasks
+    pub fn spawn<S>(stream: S, root_key: &[u8; 32], gear: MetronomeGear) -> DecoyTasks
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {

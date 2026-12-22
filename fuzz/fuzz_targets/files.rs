@@ -101,7 +101,7 @@ fn cells(script: &Script) -> Vec<RatchetCell> {
 
 async fn run(script: Script<'_>) {
     let cells = cells(&script);
-    let mut peer = PqDoubleRatchet::new_initiator(ROOT);
+    let mut peer = PqDoubleRatchet::new_initiator(&ROOT);
     let mut wire = Vec::new();
     // Fewer than a re-key: this end never answers one.
     for cell in cells.iter().take(250) {
@@ -112,7 +112,7 @@ async fn run(script: Script<'_>) {
     remote.shutdown().await.expect("shutdown");
 
     let role = TunnelRole::Responder;
-    let (connection, tasks) = IsochronousTunnel::spawn(local, ROOT, role, TunnelConfig::default());
+    let (connection, tasks) = IsochronousTunnel::spawn(local, &ROOT, role, TunnelConfig::default());
     let (sender, mut receiver) = connection.split();
     let mut deferred = VecDeque::new();
     let mut asked = None;

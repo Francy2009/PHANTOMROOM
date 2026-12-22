@@ -18,7 +18,7 @@
 //! The chains are seeded from the session root key, so a fingerprint is bound
 //! to one authenticated session and reveals nothing about the messages.
 
-use zeroize::{Zeroize, Zeroizing};
+use crate::key::{without_traces, Key};
 
 /// Domain separation context for the chain seed.
 pub const KDF_CONTEXT_TRANSCRIPT_SEED: &str = "phantomroom 2026 transcript seed v1";
@@ -66,10 +66,10 @@ pub struct TranscriptFingerprint {
     pub digest: [u8; 32],
 }
 
-/// Per-session transcript state (four hash chains). Zeroized on drop.
+/// Per-session transcript state (four hash chains).
 #[derive(Clone)]
 pub struct Transcript {
-    chains: [Zeroizing<[u8; 32]>; CHAINS],
+    chains: [Key; CHAINS],
     counts: [u64; CHAINS],
 }
 
@@ -97,15 +97,16 @@ impl Transcript {
     /// Starts an empty transcript bound to the session root key.
     #[must_use]
     pub fn new(root_key: &[u8; 32]) -> Self {
-        let mut seed = blake3::derive_key(KDF_CONTEXT_TRANSCRIPT_SEED, root_key);
-        let start = |direction: u8, kind: u8| Zeroizing::new(link(&seed, direction | kind, 0, &[]));
-        let chains = [
-            start(TAG_I2R, TAG_CHAT),
-            start(TAG_I2R, TAG_FILE),
-            start(TAG_R2I, TAG_CHAT),
-            start(TAG_R2I, TAG_FILE),
-        ];
-        seed.zeroize();
+        let chains = without_traces(|| {
+            let seed = Key::derive(KDF_CONTEXT_TRANSCRIPT_SEED, &[root_key]);
+            let start = |direction: u8, kind: u8| link(&seed, direction | kind, &[]);
+            [
+                start(TAG_I2R, TAG_CHAT),
+                start(TAG_I2R, TAG_FILE),
+                start(TAG_R2I, TAG_CHAT),
+                start(TAG_R2I, TAG_FILE),
+            ]
+        });
         Self {
             chains,
             counts: [0; CHAINS],
@@ -119,36 +120,36 @@ impl Transcript {
             TranscriptItem::File(digest) => (TAG_FILE, digest.as_slice()),
         };
         let index = slot(direction, tag);
-        let next = link(&self.chains[index], tag, bytes.len() as u64, bytes);
-        *self.chains[index] = next;
+        self.chains[index] = without_traces(|| link(&self.chains[index], tag, bytes));
         self.counts[index] = self.counts[index].wrapping_add(1);
     }
 
     /// Current fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> TranscriptFingerprint {
-        let mut material = Zeroizing::new([0u8; CHAINS * 40]);
-        for index in 0..CHAINS {
-            material[index * 32..index * 32 + 32].copy_from_slice(&self.chains[index][..]);
-            let offset = CHAINS * 32 + index * 8;
-            material[offset..offset + 8].copy_from_slice(&self.counts[index].to_le_bytes());
-        }
+        let counts = self.counts.map(u64::to_le_bytes);
+        let [a, b, c, d] = &self.chains;
+        let digest = without_traces(|| {
+            Key::derive(
+                KDF_CONTEXT_TRANSCRIPT_SUMMARY,
+                &[&a[..], &b[..], &c[..], &d[..], counts.as_flattened()],
+            )
+        });
         TranscriptFingerprint {
             initiator_to_responder: self.counts[0].wrapping_add(self.counts[1]),
             responder_to_initiator: self.counts[2].wrapping_add(self.counts[3]),
-            digest: blake3::derive_key(KDF_CONTEXT_TRANSCRIPT_SUMMARY, &material[..]),
+            digest: *digest,
         }
     }
 }
 
-/// `link(prev, tag, len, bytes) = KDF(prev || tag || len_le || bytes)`.
-fn link(previous: &[u8; 32], tag: u8, length: u64, bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key(KDF_CONTEXT_TRANSCRIPT_LINK);
-    hasher.update(previous);
-    hasher.update(&[tag]);
-    hasher.update(&length.to_le_bytes());
-    hasher.update(bytes);
-    *hasher.finalize().as_bytes()
+/// `link(prev, tag, bytes) = KDF(prev || tag || len_le || bytes)`.
+fn link(previous: &[u8; 32], tag: u8, bytes: &[u8]) -> Key {
+    let length = (bytes.len() as u64).to_le_bytes();
+    Key::derive(
+        KDF_CONTEXT_TRANSCRIPT_LINK,
+        &[previous, &[tag], &length, bytes],
+    )
 }
 
 /// Renders a digest as `count` words of the embedded code wordlist.

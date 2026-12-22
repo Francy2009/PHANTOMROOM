@@ -14,8 +14,12 @@
 
 use std::fmt;
 
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use rand::RngExt;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::key::{without_traces, Key};
 
 /// Number of words in a code.
 pub const WORDS_PER_CODE: usize = 10;
@@ -101,25 +105,42 @@ pub fn word_index(word: &str) -> Option<usize> {
         .position(|candidate| candidate == word)
 }
 
-/// A validated room code.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RoomCode {
+/// A validated room code. Like a [`Key`] it never changes place, and it is
+/// wiped when it is dropped.
+#[derive(PartialEq, Eq)]
+pub struct RoomCode(Box<Zeroizing<Parts>>);
+
+#[derive(Default, PartialEq, Eq, Zeroize)]
+struct Parts {
     slot: u16,
     words: [u16; WORDS_PER_CODE],
 }
 
+/// Written here because the derived one goes through the stack.
+impl Clone for RoomCode {
+    fn clone(&self) -> Self {
+        let mut code = Self(Box::default());
+        code.0.slot = self.0.slot;
+        code.0.words.copy_from_slice(&self.0.words);
+        code
+    }
+}
+
 impl RoomCode {
-    /// Generates a fresh code from the OS CSPRNG.
+    /// Generates a fresh code, straight from the random numbers of the system:
+    /// a generator inside the program would remember what it gave.
     #[must_use]
     pub fn generate() -> Self {
-        let mut rng = rand::rng();
-        let slot = rng.random_range(SLOT_MIN..=SLOT_MAX);
-        let mut words = [0u16; WORDS_PER_CODE];
-        for word in &mut words[..RANDOM_WORDS] {
-            *word = rng.random_range(0..WORDLIST_SIZE as u16);
-        }
-        words[RANDOM_WORDS] = checksum_word(slot, &words[..RANDOM_WORDS]);
-        Self { slot, words }
+        without_traces(|| {
+            let mut rng = UnwrapErr(SysRng);
+            let mut code = Self(Box::default());
+            code.0.slot = rng.random_range(SLOT_MIN..=SLOT_MAX);
+            for word in &mut code.0.words[..RANDOM_WORDS] {
+                *word = rng.random_range(0..WORDLIST_SIZE as u16);
+            }
+            code.0.words[RANDOM_WORDS] = code.checksum_word();
+            code
+        })
     }
 
     /// Parses and validates a canonical code.
@@ -132,43 +153,41 @@ impl RoomCode {
             return Err(CodeError::WrongFieldCount);
         }
 
-        let slot: u16 = fields[0].parse().map_err(|_| CodeError::InvalidSlot)?;
-        if !(SLOT_MIN..=SLOT_MAX).contains(&slot) {
+        let mut code = Self(Box::default());
+        code.0.slot = fields[0].parse().map_err(|_| CodeError::InvalidSlot)?;
+        if !(SLOT_MIN..=SLOT_MAX).contains(&code.0.slot) {
             return Err(CodeError::InvalidSlot);
         }
-        if slot.to_string() != fields[0] {
+        if code.0.slot.to_string() != fields[0] {
             return Err(CodeError::NonCanonical);
         }
-
-        let mut words = [0u16; WORDS_PER_CODE];
         for (position, field) in fields[1..].iter().enumerate() {
-            let index = word_index(field).ok_or(CodeError::UnknownWord(position))?;
-            words[position] = u16::try_from(index).map_err(|_| CodeError::UnknownWord(position))?;
+            code.0.words[position] = word_index(field)
+                .and_then(|index| u16::try_from(index).ok())
+                .ok_or(CodeError::UnknownWord(position))?;
         }
-
-        if words[RANDOM_WORDS] != checksum_word(slot, &words[..RANDOM_WORDS]) {
+        if code.0.words[RANDOM_WORDS] != code.checksum_word() {
             return Err(CodeError::ChecksumMismatch);
         }
-        Ok(Self { slot, words })
+        Ok(code)
     }
 
     /// Room slot in `1..=9999`.
     #[must_use]
-    pub const fn slot(&self) -> u16 {
-        self.slot
+    pub fn slot(&self) -> u16 {
+        self.0.slot
     }
 
     /// Human-readable words, checksum word included.
     #[must_use]
     pub fn word_strings(&self) -> [&'static str; WORDS_PER_CODE] {
-        self.words
-            .map(|index| word_at(usize::from(index)).unwrap_or("?"))
+        std::array::from_fn(|at| word_at(usize::from(self.0.words[at])).unwrap_or("?"))
     }
 
     /// Canonical textual representation.
     #[must_use]
-    pub fn as_string(&self) -> String {
-        let mut output = self.slot.to_string();
+    pub fn as_string(&self) -> Zeroizing<String> {
+        let mut output = Zeroizing::new(self.0.slot.to_string());
         for word in self.word_strings() {
             output.push('-');
             output.push_str(word);
@@ -182,17 +201,19 @@ impl RoomCode {
     /// letter case and surrounding whitespace, then validates the canonical
     /// form with [`RoomCode::parse`] (checksum included).
     pub fn parse_lenient(input: &str) -> Result<Self, CodeError> {
-        let canonical = Zeroizing::new(
-            input
-                .split(|character: char| {
-                    character.is_whitespace() || matches!(character, '-' | ',' | '.' | ';' | '_')
-                })
-                .filter(|field| !field.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>()
-                .join("-"),
-        );
-        Self::parse(&canonical)
+        without_traces(|| {
+            let mut canonical = Zeroizing::new(String::with_capacity(input.len()));
+            for field in input.split(|character: char| {
+                character.is_whitespace() || matches!(character, '-' | ',' | '.' | ';' | '_')
+            }) {
+                if !canonical.is_empty() && !field.is_empty() {
+                    canonical.push('-');
+                }
+                canonical.push_str(field);
+            }
+            canonical.make_ascii_lowercase();
+            Self::parse(&canonical)
+        })
     }
 
     /// Stretches the code with Argon2id and derives the code-only Tor secrets.
@@ -205,25 +226,23 @@ impl RoomCode {
     pub fn stretch(&self) -> Result<StretchedCode, CodeError> {
         use argon2::{Algorithm, Argon2, Params, Version};
 
-        let params = Params::new(
-            STRETCH_MEMORY_KIB,
-            STRETCH_ITERATIONS,
-            STRETCH_PARALLELISM,
-            Some(32),
-        )
-        .map_err(|_| CodeError::Stretch)?;
-        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let canonical = Zeroizing::new(self.as_string());
-        let mut master = Zeroizing::new([0u8; 32]);
-        argon
-            .hash_password_into(canonical.as_bytes(), STRETCH_SALT, &mut master[..])
+        without_traces(|| {
+            let params = Params::new(
+                STRETCH_MEMORY_KIB,
+                STRETCH_ITERATIONS,
+                STRETCH_PARALLELISM,
+                Some(32),
+            )
             .map_err(|_| CodeError::Stretch)?;
-        Ok(StretchedCode {
-            onion_seed: Zeroizing::new(blake3::derive_key(KDF_CONTEXT_ONION_IDENTITY, &master[..])),
-            pake_secret: Zeroizing::new(blake3::derive_key(
-                KDF_CONTEXT_STRETCHED_PAKE,
-                &master[..],
-            )),
+            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let mut master = Zeroizing::new([0u8; 32]);
+            argon
+                .hash_password_into(self.as_string().as_bytes(), STRETCH_SALT, &mut master[..])
+                .map_err(|_| CodeError::Stretch)?;
+            Ok(StretchedCode {
+                onion_seed: Key::derive(KDF_CONTEXT_ONION_IDENTITY, &[&master[..]]),
+                pake_secret: Key::derive(KDF_CONTEXT_STRETCHED_PAKE, &[&master[..]]),
+            })
         })
     }
 
@@ -235,7 +254,7 @@ impl RoomCode {
     #[must_use]
     pub fn halves(&self) -> (Zeroizing<String>, Zeroizing<String>) {
         let words = self.word_strings();
-        let mut first = Zeroizing::new(self.slot.to_string());
+        let mut first = Zeroizing::new(self.0.slot.to_string());
         for word in &words[..FIRST_HALF_WORDS] {
             first.push(' ');
             first.push_str(word);
@@ -244,15 +263,34 @@ impl RoomCode {
         (first, second)
     }
 
+    /// What the last word must be.
+    fn checksum_word(&self) -> u16 {
+        const SIZE: u32 = WORDLIST_SIZE as u32;
+        /// Above this the first words of the list would be more likely.
+        const LIMIT: u32 = u32::MAX - u32::MAX % SIZE;
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(KDF_CONTEXT_CHECKSUM.as_bytes());
+        hasher.update(&self.0.slot.to_le_bytes());
+        for word in &self.0.words[..RANDOM_WORDS] {
+            hasher.update(&word.to_le_bytes());
+        }
+        loop {
+            let hash = hasher.finalize();
+            let first = hash.as_bytes().first_chunk().expect("32 bytes");
+            let value = u32::from_le_bytes(*first);
+            if value < LIMIT {
+                return (value % SIZE) as u16;
+            }
+            hasher.update(b"rejection");
+        }
+    }
+
     /// Handshake key taken from the code without stretching it: enough for the
-    /// practice room, where nothing leaves the process. Zeroized on drop.
+    /// practice room, where nothing leaves the process.
     #[must_use]
-    pub fn pake_secret(&self) -> Zeroizing<[u8; 32]> {
-        let canonical = Zeroizing::new(self.as_string());
-        Zeroizing::new(blake3::derive_key(
-            KDF_CONTEXT_PAKE_SECRET,
-            canonical.as_bytes(),
-        ))
+    pub fn pake_secret(&self) -> Key {
+        without_traces(|| Key::derive(KDF_CONTEXT_PAKE_SECRET, &[self.as_string().as_bytes()]))
     }
 }
 
@@ -269,35 +307,10 @@ impl fmt::Debug for RoomCode {
     }
 }
 
-fn checksum_word(slot: u16, words: &[u16]) -> u16 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(KDF_CONTEXT_CHECKSUM.as_bytes());
-    hasher.update(&slot.to_le_bytes());
-    for word in words {
-        hasher.update(&word.to_le_bytes());
-    }
-    let limit = (u32::MAX as usize + 1) / WORDLIST_SIZE * WORDLIST_SIZE;
-    loop {
-        let hash = hasher.finalize();
-        let value = u32::from_le_bytes([
-            hash.as_bytes()[0],
-            hash.as_bytes()[1],
-            hash.as_bytes()[2],
-            hash.as_bytes()[3],
-        ]) as usize;
-        if value < limit {
-            return (value % WORDLIST_SIZE) as u16;
-        }
-        hasher.update(b"rejection");
-    }
-}
-
 /// Secrets of a code-only Tor session, derived from the stretched code.
-///
-/// Both fields are zeroized on drop.
 pub struct StretchedCode {
-    onion_seed: Zeroizing<[u8; 32]>,
-    pake_secret: Zeroizing<[u8; 32]>,
+    onion_seed: Key,
+    pake_secret: Key,
 }
 
 impl StretchedCode {
@@ -309,8 +322,8 @@ impl StretchedCode {
 
     /// Tunnel PAKE secret (`K_pake` of the handshake and of Tor client auth).
     #[must_use]
-    pub fn pake_secret(&self) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(*self.pake_secret)
+    pub fn pake_secret(&self) -> Key {
+        self.pake_secret.clone()
     }
 }
 
@@ -475,7 +488,7 @@ mod tests {
         );
 
         assert_eq!(RoomCode::parse("1-a-b"), Err(CodeError::WrongFieldCount));
-        let invalid_slot = code.as_string().replacen(&code.slot.to_string(), "0", 1);
+        let invalid_slot = code.as_string().replacen(&code.slot().to_string(), "0", 1);
         assert_eq!(RoomCode::parse(&invalid_slot), Err(CodeError::InvalidSlot));
         let non_canonical = format!(" {code}");
         assert_eq!(
@@ -489,7 +502,7 @@ mod tests {
         let code = RoomCode::generate();
         let debug = format!("{code:?}");
         assert_eq!(debug, "RoomCode(<redacted>)");
-        assert!(!debug.contains(&code.slot.to_string()));
+        assert!(!debug.contains(&code.slot().to_string()));
     }
 
     #[test]

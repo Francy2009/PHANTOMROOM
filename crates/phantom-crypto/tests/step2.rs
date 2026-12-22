@@ -92,8 +92,8 @@ fn mitm_with_different_pake_secret_fails_closed() {
 #[test]
 fn continuous_pq_ratchet_1000_cells_with_three_rekeys() {
     let root_key = [0x42u8; 32];
-    let mut host = PqDoubleRatchet::new_initiator(root_key);
-    let mut joiner = PqDoubleRatchet::new_responder(root_key);
+    let mut host = PqDoubleRatchet::new_initiator(&root_key);
+    let mut joiner = PqDoubleRatchet::new_responder(&root_key);
 
     let mut host_cells = 0usize;
     let mut joiner_cells = 0usize;

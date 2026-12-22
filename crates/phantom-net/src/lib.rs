@@ -2,7 +2,6 @@
 //!
 //! Network layer of PHANTOMROOM:
 //!
-//! * [`cell`] — the universal exact-4096-byte wire cell;
 //! * [`tor_engine`] — ephemeral in-RAM Arti transport;
 //! * [`isochronous`] — constant-rate pull-based 4096-byte tunnel;
 //! * [`multipath`] — the same tunnel over three circuits, two of which are
@@ -10,7 +9,6 @@
 //! * [`decoy_loop`] — plausible-deniability decoy peer.
 #![forbid(unsafe_code)]
 
-pub mod cell;
 pub mod decoy_loop;
 pub mod file_transfer;
 pub mod isochronous;
@@ -23,10 +21,6 @@ pub mod tor_engine;
 #[path = "../../phantom-crypto/testdata/vectors.rs"]
 mod vectors;
 
-pub use cell::{
-    Cell, CellType, CELL_CIPHERTEXT_LEN, CELL_DATA_LEN, CELL_HEADER_LEN, CELL_NONCE_LEN,
-    CELL_TAG_LEN, CELL_WIRE_LEN,
-};
 pub use decoy_loop::{DecoyPeerActor, DecoyTasks, DECOY_DOCUMENT_COUNT};
 pub use file_transfer::{
     clean_name, FileTransfer, ReceivedFile, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
@@ -60,12 +54,6 @@ pub enum NetError {
     CdrRejected,
     #[error("vault operation failed")]
     VaultFailed,
-    #[error("cell payload of {0} bytes exceeds capacity")]
-    CellPayloadTooLarge(usize),
-    #[error("invalid cell length: expected {expected}, got {got}")]
-    CellInvalidLength { expected: usize, got: usize },
-    #[error("unknown cell type 0x{0:02X}")]
-    UnknownCellType(u8),
     #[error("tunnel transport closed")]
     Closed,
     #[error("tunnel backpressure deadline exceeded")]

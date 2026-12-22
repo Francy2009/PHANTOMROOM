@@ -365,8 +365,11 @@ impl AppState {
         self.joining = joining;
     }
 
-    /// Installs the SAS produced by the real handshake and opens the gate.
+    /// Installs the SAS produced by the real handshake and opens the gate. The
+    /// code is of no use any more.
     pub fn set_sas(&mut self, sas: SasCode) {
+        self.room_code = None;
+        self.join_input.clear();
         self.sas = Some(sas);
         self.local_sas_confirmed = false;
         self.peer_sas_confirmed = false;
@@ -605,8 +608,8 @@ impl AppState {
 
     /// Installs the code that was typed.
     pub fn set_room_code(&mut self, code: RoomCode) {
-        self.room_code = Some(code);
         self.join_input.replace(&code.as_string());
+        self.room_code = Some(code);
     }
 
     /// Returns `true` after a panic wipe.
@@ -719,8 +722,15 @@ mod tests {
         assert!(!typed.replace(&"a".repeat(17)));
         assert!(typed.replace("rana"));
         assert_eq!(*typed.text, "rana");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::memory_search::bytes_at(place, 16),
+            *b"rana\0\0\0\0\0\0\0\0\0\0\0\0"
+        );
         typed.clear();
-        assert!(typed.push(&"\0".repeat(16)), "the same room as before");
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::memory_search::bytes_at(place, 16), [0; 16]);
+        assert!(typed.push("sedici caratteri"), "the same room as before");
         assert_eq!(typed.text.as_ptr(), place);
     }
 

@@ -540,13 +540,13 @@ async fn the_encrypted_tunnel_survives_the_loss_of_a_path() {
     let (joiner, _) = MultipathTunnel::spawn(joiner);
     let (host, host_tasks) = IsochronousTunnel::spawn(
         host,
-        ROOT,
+        &ROOT,
         TunnelRole::Initiator,
         gear(MetronomeGear::Balanced),
     );
     let (joiner, _joiner_tasks) = IsochronousTunnel::spawn(
         joiner,
-        ROOT,
+        &ROOT,
         TunnelRole::Responder,
         gear(MetronomeGear::Balanced),
     );
@@ -596,7 +596,7 @@ async fn paths_carry_the_same_shape_whatever_is_said() {
         let start = Instant::now();
         let (host, host_tasks) = IsochronousTunnel::spawn(
             host,
-            ROOT,
+            &ROOT,
             TunnelRole::Initiator,
             gear(MetronomeGear::Balanced),
         );

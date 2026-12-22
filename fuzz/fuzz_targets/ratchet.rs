@@ -155,8 +155,8 @@ fuzz_target!(|steps: Vec<Step>| {
     let root = [0x52; 32];
     let mut world = World {
         ends: [
-            End::new(PqDoubleRatchet::new_initiator(root)),
-            End::new(PqDoubleRatchet::new_responder(root)),
+            End::new(PqDoubleRatchet::new_initiator(&root)),
+            End::new(PqDoubleRatchet::new_responder(&root)),
         ],
         sent: 0,
     };

@@ -25,7 +25,7 @@ use phantom_crypto::pq_ratchet::{
 };
 use phantom_crypto::transcript::{Direction, Transcript, TranscriptFingerprint, TranscriptItem};
 use phantom_crypto::RatchetCheckpoint;
-use phantom_crypto::RoomCode;
+use phantom_crypto::{Key, RoomCode};
 use phantom_mem::SecretVec;
 use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
@@ -597,7 +597,7 @@ async fn online_host_task(
 
 /// A code-only host whose service exists: everything after Tor.
 struct OnlineHost {
-    k_pake: Zeroizing<[u8; 32]>,
+    k_pake: Key,
     gear: MetronomeGear,
     paths: PathPolicy,
     /// When the code expires.
@@ -620,6 +620,8 @@ impl OnlineHost {
             let _ = event_tx.send(SessionEvent::CodeExpired).await;
             return Ok(());
         };
+        // The key of the code has done its job.
+        drop(self.k_pake);
         let link = open_link(
             stream,
             &secrets,
@@ -854,13 +856,15 @@ async fn online_join_task(
 async fn join_over(
     mut stream: BoxedPath,
     dialer: &dyn PathDialer,
-    k_pake: Zeroizing<[u8; 32]>,
+    k_pake: Key,
     gear: MetronomeGear,
     paths: PathPolicy,
     event_tx: mpsc::Sender<SessionEvent>,
     mut channels: SessionChannels,
 ) -> Result<(), SessionError> {
     let secrets = authenticate(&mut stream, &k_pake, TunnelRole::Responder).await?;
+    // The key of the code has done its job.
+    drop(k_pake);
     let link = open_link(stream, &secrets, paths, PathSource::Dial(dialer), &event_tx).await?;
     run_authenticated(
         link,
@@ -882,6 +886,7 @@ async fn decoy_task(
 ) -> Result<(), SessionError> {
     let (mut local, mut peer) = tokio::io::duplex(256 * 1024);
     let k_pake = code.pake_secret();
+    drop(code);
 
     // The decoy peer answers the same handshake the real peer would, then keeps
     // the tunnel alive with plausible traffic. Its tasks stop when the handle is
@@ -889,10 +894,10 @@ async fn decoy_task(
     let peer_k_pake = k_pake.clone();
     let peer_task = tokio::spawn(async move {
         let secrets = handshake_responder(&mut peer, &peer_k_pake).await.ok()?;
-        let root_key = *secrets.root_key;
         // Keep the handle alive for the whole session: aborting the task drops
         // it, and `DecoyTasks::drop` stops the decoy tunnel and actor.
-        let _decoy = DecoyPeerActor::spawn(peer, root_key, gear);
+        let _decoy = DecoyPeerActor::spawn(peer, &secrets.root_key, gear);
+        drop((secrets, peer_k_pake));
         std::future::pending::<()>().await;
         Some(())
     });
@@ -900,6 +905,7 @@ async fn decoy_task(
     let role = TunnelRole::Initiator;
     let result = async {
         let secrets = authenticate(&mut local, &k_pake, role).await?;
+        drop(k_pake);
         let link = Link::single(local);
         run_authenticated(link, secrets, gear, role, &event_tx, &mut channels).await
     }
@@ -943,11 +949,9 @@ async fn run_authenticated(
     event_tx: &mpsc::Sender<SessionEvent>,
     channels: &mut SessionChannels,
 ) -> Result<(), SessionError> {
-    let sas = secrets.sas;
-    let root_key = *secrets.root_key;
     let (connection, tunnel_tasks) = IsochronousTunnel::spawn(
         link.stream,
-        root_key,
+        &secrets.root_key,
         role,
         TunnelConfig {
             gear,
@@ -964,8 +968,12 @@ async fn run_authenticated(
     if let Some((_, now)) = &paths {
         let _ = event_tx.send(SessionEvent::Paths(*now)).await;
     }
-    let _ = event_tx.send(SessionEvent::Sas(sas)).await;
-    let gate = SasGate::with_ledger(&root_key, role);
+    let gate = SasGate::with_ledger(&secrets.root_key, role);
+    let _ = event_tx.send(SessionEvent::Sas(secrets.sas)).await;
+    // This key opens the first minute of the conversation: from here on each
+    // part keeps only what it still needs.
+    drop(secrets.root_key);
+    drop(secrets.tor_client_auth);
     let control_gate = gate.clone();
     let file_gate = gate.clone();
     let file_sender = sender.clone();
@@ -1569,7 +1577,7 @@ mod tests {
         let root = [61u8; 32];
         let (local_connection, local_tasks) = IsochronousTunnel::spawn(
             local,
-            root,
+            &root,
             TunnelRole::Initiator,
             TunnelConfig {
                 gear: MetronomeGear::Burst,
@@ -1578,7 +1586,7 @@ mod tests {
         );
         let (remote_connection, remote_tasks) = IsochronousTunnel::spawn(
             remote,
-            root,
+            &root,
             TunnelRole::Responder,
             TunnelConfig {
                 gear: MetronomeGear::Burst,
@@ -1732,3 +1740,7 @@ mod paths_tests;
 #[cfg(test)]
 #[path = "session_talk_tests.rs"]
 mod talk_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "session_memory_tests.rs"]
+mod memory_tests;

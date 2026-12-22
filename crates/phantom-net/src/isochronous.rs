@@ -12,14 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phantom_crypto::pq_ratchet::{
-    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_DATA_LEN, CELL_FILE_CHUNK,
-    CELL_FILE_COMPLETE, CELL_PANIC_WIPE, CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP,
-    CELL_WIRE_LEN, LIVE_GAP,
+    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_CHAT_MSG, CELL_CHAT_RECEIPT,
+    CELL_DATA_LEN, CELL_FILE_ACCEPT, CELL_FILE_CHUNK, CELL_FILE_COMPLETE, CELL_FILE_OFFER,
+    CELL_FILE_REJECT, CELL_PANIC_WIPE, CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP,
+    CELL_SAS_CONFIRM, CELL_WIRE_LEN, LIVE_GAP,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex};
 
-use crate::cell::CellType;
 use crate::NetError;
 
 /// Stealth gear: 16 KiB/s, i.e. four 4096-byte cells per second.
@@ -294,7 +294,7 @@ impl IsochronousTunnel {
     /// Spawns the send/receive tasks over an authenticated duplex stream.
     pub fn spawn<S>(
         stream: S,
-        root_key: [u8; 32],
+        root_key: &[u8; 32],
         role: TunnelRole,
         config: TunnelConfig,
     ) -> (TunnelConnection, TunnelTasks)
@@ -554,10 +554,24 @@ fn metronome(gear: MetronomeGear, first: Duration) -> tokio::time::Interval {
     interval
 }
 
+/// Which cell leaves first when several wait: the one with the higher number.
+const fn priority(cell_type: u8) -> u8 {
+    match cell_type {
+        CELL_PANIC_WIPE => 255,
+        CELL_RATCHET_KEM_INIT | CELL_RATCHET_KEM_RESP => 200,
+        CELL_SAS_CONFIRM => 180,
+        CELL_CHAT_MSG => 160,
+        CELL_CHAT_RECEIPT => 150,
+        // Equal, so that they arrive in the order in which they were sent.
+        CELL_FILE_OFFER | CELL_FILE_ACCEPT | CELL_FILE_REJECT | CELL_FILE_COMPLETE => 120,
+        CELL_FILE_CHUNK => 100,
+        _ => 0,
+    }
+}
+
 fn enqueue(cells: &mut BinaryHeap<PrioritizedCell>, sequence: &mut u64, cell: RatchetCell) {
-    let priority = CellType::from_u8(cell.cell_type).map_or(0, CellType::priority);
     cells.push(PrioritizedCell {
-        priority,
+        priority: priority(cell.cell_type),
         sequence: *sequence,
         cell,
     });
@@ -759,8 +773,12 @@ mod tests {
     async fn invalid_cells_are_dropped_without_closing_the_tunnel() {
         let root = [7u8; 32];
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let (connection, tasks) =
-            IsochronousTunnel::spawn(client, root, TunnelRole::Initiator, TunnelConfig::default());
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            client,
+            &root,
+            TunnelRole::Initiator,
+            TunnelConfig::default(),
+        );
         let (_sender, mut receiver) = connection.split();
 
         let (mut server_read, mut server_write) = tokio::io::split(server);
@@ -774,7 +792,7 @@ mod tests {
             .write_all(&[0xA5u8; CELL_WIRE_LEN])
             .await
             .expect("write invalid cell");
-        let mut responder = PqDoubleRatchet::new_responder(root);
+        let mut responder = PqDoubleRatchet::new_responder(&root);
         let chat = RatchetCell::new(CELL_CHAT_MSG, 0, b"still-alive".to_vec()).expect("cell");
         for wire in responder.encrypt(&chat).expect("encrypt") {
             server_write.write_all(&wire).await.expect("write chat");
@@ -798,7 +816,7 @@ mod tests {
         let (observer, mut sent) = mpsc::unbounded_channel();
         let (connection, _tasks) = IsochronousTunnel::spawn(
             client,
-            [9u8; 32],
+            &[9u8; 32],
             TunnelRole::Initiator,
             TunnelConfig {
                 gear: MetronomeGear::Balanced,
@@ -832,8 +850,12 @@ mod tests {
     async fn invalid_cell_flood_emits_a_specific_alert() {
         let root = [8u8; 32];
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let (connection, tasks) =
-            IsochronousTunnel::spawn(client, root, TunnelRole::Initiator, TunnelConfig::default());
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            client,
+            &root,
+            TunnelRole::Initiator,
+            TunnelConfig::default(),
+        );
         let (_sender, mut receiver) = connection.split();
         let (_server_read, mut server_write) = tokio::io::split(server);
 
@@ -862,9 +884,9 @@ mod tests {
             frame_observer: None,
         };
         let (host, host_tasks) =
-            IsochronousTunnel::spawn(local, root, TunnelRole::Initiator, config());
+            IsochronousTunnel::spawn(local, &root, TunnelRole::Initiator, config());
         let (joiner, joiner_tasks) =
-            IsochronousTunnel::spawn(remote, root, TunnelRole::Responder, config());
+            IsochronousTunnel::spawn(remote, &root, TunnelRole::Responder, config());
         let (_hs, host_rx) = host.split();
         let (_js, joiner_rx) = joiner.split();
         let host_checkpoint = *host_rx.checkpoints().borrow();
@@ -874,7 +896,7 @@ mod tests {
 
         let (other, other_tasks) = IsochronousTunnel::spawn(
             tokio::io::duplex(1024).0,
-            [0x43u8; 32],
+            &[0x43u8; 32],
             TunnelRole::Responder,
             config(),
         );
@@ -894,7 +916,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (connection, tasks) = IsochronousTunnel::spawn(
             client,
-            root,
+            &root,
             TunnelRole::Initiator,
             TunnelConfig {
                 gear: MetronomeGear::Stealth,
@@ -908,7 +930,7 @@ mod tests {
             .expect("send panic");
 
         let (mut server_read, _server_write) = tokio::io::split(server);
-        let mut responder = PqDoubleRatchet::new_responder(root);
+        let mut responder = PqDoubleRatchet::new_responder(&root);
         let mut buffer = [0u8; CELL_WIRE_LEN];
         let delivered = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -936,7 +958,7 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let (connection, tasks) = IsochronousTunnel::spawn(
             tokio::io::BufStream::with_capacity(16 * 1024, 16 * 1024, client),
-            root,
+            &root,
             TunnelRole::Initiator,
             TunnelConfig {
                 gear: MetronomeGear::Stealth,
@@ -951,7 +973,7 @@ mod tests {
             .await
             .expect("send panic");
         let sent = tokio::time::Instant::now();
-        let mut responder = PqDoubleRatchet::new_responder(root);
+        let mut responder = PqDoubleRatchet::new_responder(&root);
         let mut buffer = [0u8; CELL_WIRE_LEN];
         loop {
             server.read_exact(&mut buffer).await.expect("frame");
@@ -970,11 +992,15 @@ mod tests {
     async fn silence_is_reported_until_it_ends() {
         let root = [11u8; 32];
         let (client, mut server) = tokio::io::duplex(1 << 20);
-        let (connection, tasks) =
-            IsochronousTunnel::spawn(client, root, TunnelRole::Initiator, TunnelConfig::default());
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            client,
+            &root,
+            TunnelRole::Initiator,
+            TunnelConfig::default(),
+        );
         let (_sender, mut receiver) = connection.split();
         let mut silence = receiver.silence();
-        let mut peer = PqDoubleRatchet::new_responder(root);
+        let mut peer = PqDoubleRatchet::new_responder(&root);
         let mut next_cell = move || {
             peer.encrypt(&RatchetCell::new(CELL_CHAT_MSG, 0, b"ok".to_vec()).expect("cell"))
                 .expect("encrypt")
@@ -1020,8 +1046,12 @@ mod tests {
     async fn panic_is_delivered_while_inbound_queue_is_saturated() {
         let root = [0x2Bu8; 32];
         let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
-        let (connection, tasks) =
-            IsochronousTunnel::spawn(client, root, TunnelRole::Responder, TunnelConfig::default());
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            client,
+            &root,
+            TunnelRole::Responder,
+            TunnelConfig::default(),
+        );
         // The application never reads: `inbound` saturates after 256 cells.
         let (sender, receiver) = connection.split();
         std::mem::forget(receiver);
@@ -1033,7 +1063,7 @@ mod tests {
         // duplex and would make our writes fail for the wrong reason.
         let peer = tokio::spawn(async move {
             let mut server_write = server_write;
-            let mut peer = PqDoubleRatchet::new_initiator(root);
+            let mut peer = PqDoubleRatchet::new_initiator(&root);
             for index in 0..300u32 {
                 let cell =
                     RatchetCell::new(CELL_CHAT_MSG, 0, index.to_le_bytes().to_vec()).expect("cell");

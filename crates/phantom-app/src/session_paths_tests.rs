@@ -163,7 +163,7 @@ fn build(
     let host = handle(|channels| {
         tokio::spawn(async move {
             let host = OnlineHost {
-                k_pake: Zeroizing::new(host_key),
+                k_pake: Key::new(&host_key),
                 gear: MetronomeGear::Burst,
                 paths: host_policy,
                 deadline: Instant::now() + CODE_TTL,
@@ -189,7 +189,7 @@ fn build(
             let result = join_over(
                 Box::new(first),
                 &*dialer,
-                Zeroizing::new(joiner_key),
+                Key::new(&joiner_key),
                 MetronomeGear::Burst,
                 joiner_policy,
                 joiner_tx.clone(),
@@ -424,7 +424,7 @@ async fn the_host_welcomes_early_peers_and_expires() {
         reachable: true,
     };
     let host = |ttl| OnlineHost {
-        k_pake: Zeroizing::new(K_PAKE),
+        k_pake: Key::new(&K_PAKE),
         gear: MetronomeGear::Burst,
         paths: PathPolicy::Allow,
         deadline: Instant::now() + ttl,

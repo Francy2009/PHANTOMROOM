@@ -11,8 +11,7 @@
 //!   ([`pq_ratchet`]).
 //!
 //! The crate is pure computation: it performs no I/O and never persists a
-//! secret. All secret material is wrapped in `zeroize` types by the
-//! implementations.
+//! secret. Keys are wiped as soon as they are used, stack included ([`key`]).
 #![forbid(unsafe_code)]
 
 mod aead;
@@ -20,6 +19,7 @@ mod pq;
 
 pub mod code;
 pub mod handshake;
+pub mod key;
 pub mod multipath;
 pub mod pq_ratchet;
 pub mod shamir;
@@ -34,6 +34,7 @@ pub use handshake::{
     HandshakeError, HandshakeInit, HandshakeResp, HandshakeReveal, HandshakeSecrets, SasCode,
     TorClientAuth,
 };
+pub use key::Key;
 pub use pq_ratchet::{
     DecryptOutcome, PqDoubleRatchet, RatchetCell, RatchetCheckpoint, RatchetError,
 };

@@ -1204,7 +1204,7 @@ mod render_tests {
         app.state.set_session_active(true);
         app.state.set_screen(Screen::Room);
         let screen = render(&mut app);
-        let code = *app.state().room_code().expect("code");
+        let code = app.state().room_code().expect("code").clone();
         for word in code.word_strings() {
             assert!(screen.contains(word), "missing {word}\n{screen}");
         }

@@ -18,7 +18,8 @@ use std::ptr::NonNull;
 use std::slice;
 use std::sync::atomic::{compiler_fence, AtomicU8, Ordering};
 
-use rand::RngExt;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use zeroize::Zeroize;
 
 /// Protection level actually granted to a secret allocation.
@@ -204,10 +205,13 @@ impl SecretVec {
         Ok(out)
     }
 
-    /// Allocates `len` bytes filled from the OS CSPRNG.
+    /// Allocates `len` bytes and fills them straight from the random numbers
+    /// of the system: a generator inside the program would remember them.
     pub fn random(len: usize) -> Result<Self, SecretAllocError> {
         let mut out = Self::new(len)?;
-        rand::rng().fill(out.as_mut_slice());
+        SysRng
+            .try_fill_bytes(out.as_mut_slice())
+            .map_err(|_| SecretAllocError::AllocationFailed("no random numbers"))?;
         Ok(out)
     }
 

@@ -166,6 +166,45 @@ async fn demo_room_reaches_chat_after_both_confirmations() {
     assert!(app.state().room_code().is_none());
 }
 
+/// Once the two people have met the code is of no use, except to tell which
+/// address they met at.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_code_is_forgotten_once_used() {
+    use crate::memory_search::{copies, Wanted};
+
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    let code = app.state().room_code().expect("code");
+    let numbers: Zeroizing<Vec<u8>> = code
+        .word_strings()
+        .iter()
+        .flat_map(|word| (word_index(word).expect("word") as u16).to_le_bytes())
+        .collect::<Vec<_>>()
+        .into();
+    let (first, second) = code.halves();
+    let wanted = [
+        Wanted::new("the numbers of the words", &numbers),
+        Wanted::new("the words with dashes", code.as_string().as_bytes()),
+        Wanted::new("the first half", first.as_bytes()),
+        Wanted::new("the second half", second.as_bytes()),
+    ];
+    drop((numbers, first, second));
+    // As someone who joins would have typed it.
+    let typed = code.as_string();
+    assert!(app.state.join_input_mut().replace(&typed));
+    drop(typed);
+    assert_ne!(copies(&wanted)[0].1, 0, "it is still needed");
+
+    while app.screen() != Screen::Verify {
+        let wait = std::time::Duration::from_secs(10);
+        let event = tokio::time::timeout(wait, app.session_rx().expect("rx").recv()).await;
+        app.on_session_event(event.expect("timeout").expect("event"));
+    }
+    let found = copies(&wanted);
+    assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");
+}
+
 #[tokio::test]
 async fn verify_refusal_wipes_the_room() {
     let mut app = TuiApp::new(None, true).expect("app");
