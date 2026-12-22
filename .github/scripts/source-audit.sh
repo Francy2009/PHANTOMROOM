@@ -4,6 +4,9 @@
 #
 # Usage: .github/scripts/source-audit.sh        (from the repository root)
 set -uo pipefail
+# The last command of a pipeline runs in this shell and not in a copy of it,
+# where what `rule` writes in `status` would be lost.
+shopt -s lastpipe
 
 status=0
 # rule NAME: fails when something is left on standard input.
@@ -18,6 +21,11 @@ rule() {
     echo "ok   $name"
   fi
 }
+
+# A rule that cannot fail proves nothing: try one first.
+echo "broken" | rule "a broken rule" > /dev/null
+[ "$status" -eq 1 ] || { echo "::error::a broken rule would go unnoticed"; exit 1; }
+status=0
 
 grep -nE '^name = "(wgpu|wry|tauri|webkit2gtk|cranelift|wasmtime)"' \
   Cargo.lock wasm-guests/cdr-guest/Cargo.lock \
@@ -40,8 +48,9 @@ grep -RIn --include='*.rs' -E '\bunsafe[[:space:]]*(\{|\(|\[|fn|impl|trait|exter
 # - crates/phantom-net/src/tor_engine.rs creates 0700 directories only under
 #   RAM-backed /dev/shm for Arti state/cache (fails closed when /dev/shm is
 #   absent);
+# - crates/phantom-mem makes the folders in /dev/shm;
 # - crates/*/tests/ are programs of their own, which are never released.
-grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir|std::fs::write|tokio::fs::(write|copy|rename|create_dir)|std::fs::(copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
+grep -RInE 'File::(create|options)|OpenOptions|DirBuilder|temp_dir|symlink|fs::(write|copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
   --include='*.rs' --exclude='*_tests.rs' crates wasm-guests \
   | grep -v '^crates/phantom-mem/' \
   | grep -v '^crates/phantom-wasm-cdr/build.rs' \

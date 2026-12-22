@@ -260,6 +260,9 @@ mod tests {
                 .args(["--exact", "--nocapture"])
                 .arg("swap::tests::everything_is_locked_unless_a_limit_counts")
                 .env(CHILD, who)
+                // So small that locking everything would work within the usual
+                // limit of 8 MiB, and stop the program at the next allocation.
+                .env("MALLOC_ARENA_MAX", "1")
                 .status()
                 .expect("child");
             assert!(status.success(), "{who}: {status}");

@@ -89,6 +89,9 @@ jobs:
           cargo clippy --locked --target "$host" --all-targets -- -D warnings
           cargo build --locked --target wasm32-unknown-unknown --release
 
+      - name: Licences of everything inside the program
+        run: python3 scripts/notices.py --check
+
       - name: Packages could be published
         run: .github/scripts/publish-gate.sh
 
@@ -106,9 +109,11 @@ jobs:
         run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: What the program needs from the computer
         run: .github/scripts/binary-audit.sh target/debug/phantom 2.35
-      # The interpreter works in another way when it is optimised.
-      - name: The sandbox as it is in the releases
-        run: cargo test --locked --release -p phantom-wasm-cdr
+      # The interpreter works in another way when it is optimised, and the
+      # compiler may leave out a write that nobody reads: the one of a secret
+      # that is wiped.
+      - name: The sandbox and the wiping of the memory, as in the releases
+        run: cargo test --locked --release -p phantom-wasm-cdr -p phantom-mem -p phantom-crypto
 
   fuzz:
     name: Fuzzing of what arrives from outside

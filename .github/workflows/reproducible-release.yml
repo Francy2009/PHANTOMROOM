@@ -17,14 +17,18 @@ jobs:
     # glibc 2.43, which produces a release binary that refuses to start on any
     # stable distribution (24.04 is on 2.39). Do not bump this without
     # checking the resulting `GLIBC_*` symbol versions.
+    #
+    # GitHub removes this image on 17 April 2027, and makes it fail on purpose
+    # on some days from 23 March (actions/runner-images issue 14254). Then use
+    # `ubuntu-24.04`, here and in ci.yml, and write 2.39 instead of 2.35 there,
+    # below and in the README.
     runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
     steps:
-      # actions/checkout v4
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
@@ -56,8 +60,8 @@ jobs:
       - name: Tests
         run: |
           cargo test --locked --workspace --all-targets --no-fail-fast
-          # The interpreter of the sandbox works in another way when optimised.
-          cargo test --locked --release -p phantom-wasm-cdr
+          # What the optimisations can change: see ci.yml.
+          cargo test --locked --release -p phantom-wasm-cdr -p phantom-mem -p phantom-crypto
 
       - name: Publish dry-run (crates.io metadata gate)
         run: |
@@ -66,8 +70,8 @@ jobs:
           # Dependent crates can only be dry-run once their internal deps are
           # on crates.io, so those are reported as SKIP instead of failing;
           # any other error still breaks the build. Publish order is
-          #   phantom-mem -> phantom-crypto -> phantom-tripwire ->
-          #   phantom-wasm-cdr -> phantom-net -> phantom-app
+          #   phantom-mem -> phantom-crypto -> phantom-text ->
+          #   phantom-tripwire -> phantom-wasm-cdr -> phantom-net -> phantom-app
           bash .github/scripts/publish-gate.sh
 
       - name: Build CDR guest
@@ -80,12 +84,16 @@ jobs:
       - name: Rules about the source
         run: .github/scripts/source-audit.sh
 
+      - name: Licences of everything inside the program
+        run: python3 scripts/notices.py --check
+
       - name: Build release binary
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           cargo build --locked --release -p phantom-app --bin phantom
           .github/scripts/binary-audit.sh target/release/phantom 2.35
           sha256sum target/release/phantom > target/release/phantom.sha256
+          cp crates/phantom-app/NOTICES.txt target/release/NOTICES.txt
 
       # actions/upload-artifact@v4
       - name: Upload unsigned release binary
@@ -98,6 +106,7 @@ jobs:
           path: |
             target/release/phantom
             target/release/phantom.sha256
+            target/release/NOTICES.txt
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -140,15 +149,27 @@ jobs:
           asset="phantom-${GITHUB_REF_NAME#v}-x86_64-linux"
           cp target/release/phantom "$asset"
           cp target/release/phantom.sigstore.json "$asset.sigstore.json"
+          cp target/release/NOTICES.txt "$asset.NOTICES.txt"
           # Keep the checksum file consistent with the renamed asset.
           sha256sum "$asset" > "$asset.sha256"
 
+          # Whoever downloads reads this first. The list of what changed follows.
+          cat > notes.md <<'NOTES'
+          **A scientific project, provided as is and without any warranty. No
+          professional has audited its security. Its authors are against any
+          illegal use.**
+
+          Free software under the GNU AGPL, version 3 or later. The source code is
+          this repository, at this tag. The libraries inside the program, their
+          licences and the address of their source code are in the file
+          `NOTICES.txt` attached here, which `phantom --licenze` prints too.
+          NOTES
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" \
                  --title "PHANTOMROOM ${GITHUB_REF_NAME}" \
-                 --generate-notes
+                 --notes "$(cat notes.md)" --generate-notes
           gh release upload "$GITHUB_REF_NAME" \
-            "$asset" "$asset.sha256" "$asset.sigstore.json" --clobber
+            "$asset" "$asset.sha256" "$asset.sigstore.json" "$asset.NOTICES.txt" --clobber
           # Re-created tags leave the release as a draft; publishing is
           # idempotent, so always assert the release is public.
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest

@@ -4,9 +4,6 @@
 #
 #   .github/scripts/memory.sh asan        needs a nightly toolchain
 #   .github/scripts/memory.sh valgrind    needs valgrind
-#
-# Do not run it as root: root may lock any amount of memory, and a test that
-# needs the lock to be refused fails.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -26,12 +23,13 @@ case ${1:-} in
     # Memory that `memfd_secret` gives is used here for real.
     # - Leaks: valgrind looks for them. Here the search needs a system call
     #   that the cage of one of the tests forbids.
-    # - The skipped test: AddressSanitizer replaces `mlock` with a function
-    #   that always succeeds, so a refusal cannot be tried.
+    # - The skipped tests: AddressSanitizer replaces `mlock` and `mlockall` with
+    #   functions that do nothing and always succeed.
     program=$(RUSTFLAGS="-Zsanitizer=address" test_program \
       --target "$(rustc -vV | sed -n 's/^host: //p')" --target-dir target/asan)
     ASAN_OPTIONS=detect_leaks=0 "$program" \
-      --skip secret_vec_falls_back_to_guarded_heap_when_mlock_denied
+      --skip secret_vec_falls_back_to_guarded_heap_when_mlock_denied \
+      --skip everything_is_locked_unless_a_limit_counts
     ;;
   valgrind)
     # Valgrind does not know `memfd_secret`: the guarded memory is used
@@ -40,7 +38,7 @@ case ${1:-} in
     program=$(test_program)
     valgrind --quiet --error-exitcode=9 --leak-check=full \
       --errors-for-leak-kinds=definite "$program" --test-threads=1 \
-      secret_alloc ram_vault ram_dir
+      secret_alloc ram_vault ram_dir wiping_alloc swap
     ;;
-  *) sed -n '2,11p' "$0"; exit 2 ;;
+  *) sed -n '2,6p' "$0"; exit 2 ;;
 esac
