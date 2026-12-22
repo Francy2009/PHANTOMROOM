@@ -336,7 +336,7 @@ fn circuits(joiner: &Person) -> Vec<Vec<usize>> {
         .tor
         .circuits()
         .iter()
-        .map(|circuit| circuit.iter().map(|hop| relay_number(hop)).collect())
+        .map(|(_, relays)| relays.iter().map(|hop| relay_number(hop)).collect())
         .collect()
 }
 
@@ -392,8 +392,10 @@ async fn session_over_three_circuits() {
     assert!(circuits.len() >= 3);
     let guards: BTreeSet<_> = circuits.iter().map(|circuit| circuit[0]).collect();
     assert_eq!(guards.len(), 1, "one guard sees all the paths");
-    let distinct: BTreeSet<_> = circuits.iter().map(|circuit| &circuit[1..]).collect();
-    assert_eq!(distinct.len(), circuits.len(), "the circuits are different");
+    // By name: among so few relays, two circuits may choose the same ones.
+    let every = joiner.tor.circuits();
+    let names: BTreeSet<_> = every.iter().map(|(name, _)| name).collect();
+    assert_eq!(names.len(), circuits.len(), "the circuits are different");
     let mut times = talk(&mut host, &mut joiner, "ciao", 20)
         .await
         .expect("chat");

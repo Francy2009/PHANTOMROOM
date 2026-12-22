@@ -196,7 +196,7 @@ impl OnionClient<'_> {
             .circuits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(crate::test_network::relays(&stream));
+            .push(crate::test_network::circuit(&stream));
         Ok(Box::new(stream.compat()))
     }
 }
@@ -224,9 +224,9 @@ impl Drop for OnionClient<'_> {
 /// Real Arti transport with an ephemeral keystore and RAM-backed state.
 pub struct ArtiTorProvider {
     client: Arc<TorClient>,
-    /// Relays of every circuit opened towards an onion service.
+    /// Every circuit opened towards an onion service.
     #[cfg(feature = "test-network")]
-    circuits: Mutex<Vec<Vec<String>>>,
+    circuits: Mutex<Vec<(String, Vec<String>)>>,
     /// Per-instance `/dev/shm` directory, removed on drop.
     ///
     /// Keeping the guard here (instead of deleting a PID-derived path at every
@@ -437,11 +437,11 @@ impl ArtiTorProvider {
         })
     }
 
-    /// Relays (guard first, rendezvous point last) of every circuit opened
-    /// towards an onion service, in order.
+    /// Name and relays (guard first, rendezvous point last) of every circuit
+    /// opened towards an onion service, in order.
     #[cfg(feature = "test-network")]
     #[must_use]
-    pub fn circuits(&self) -> Vec<Vec<String>> {
+    pub fn circuits(&self) -> Vec<(String, Vec<String>)> {
         self.circuits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

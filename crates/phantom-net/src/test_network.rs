@@ -56,17 +56,19 @@ pub(crate) fn apply(builder: &mut TorClientConfigBuilder, description: &str) -> 
     Some(())
 }
 
-/// Relays of the circuit under `stream`, from the guard to the rendezvous
-/// point: what the client can know. The service adds its own on the far side.
-pub(crate) fn relays(stream: &arti_client::DataStream) -> Vec<String> {
+/// The circuit under `stream`: its name, which no other one has, and its relays
+/// from the guard to the rendezvous point. The client knows no more than these:
+/// the service adds its own on the far side.
+pub(crate) fn circuit(stream: &arti_client::DataStream) -> (String, Vec<String>) {
     let Some(tunnel) = stream.client_stream_ctrl().and_then(|ctrl| ctrl.tunnel()) else {
-        return Vec::new();
+        return Default::default();
     };
-    tunnel
+    let relays = tunnel
         .all_paths()
         .iter()
         .flat_map(|path| path.hops().iter())
         .filter(|hop| hop.as_chan_target().is_some())
         .map(ToString::to_string)
-        .collect()
+        .collect();
+    (tunnel.unique_id().to_string(), relays)
 }
