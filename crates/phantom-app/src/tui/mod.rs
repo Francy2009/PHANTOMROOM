@@ -119,9 +119,9 @@ pub enum Flow {
     Continue,
     /// Leave cleanly (state is wiped on drop).
     Quit,
-    /// Emergency: restore the terminal and abort the process immediately.
+    /// Emergency: the program ends at once, and nothing of it stays in RAM.
     Abort,
-    /// Emergency with a short delay so `PANIC_WIPE` can reach the peer.
+    /// The same after a moment, in which the other person is told.
     AbortAfterFlush,
 }
 
@@ -1606,7 +1606,7 @@ pub async fn run(mut app: TuiApp) -> std::io::Result<()> {
     view::run(&mut app).await
 }
 
-/// Delay that lets `PANIC_WIPE` leave the tunnel before the process aborts.
+/// Delay that lets `PANIC_WIPE` leave the tunnel before the program ends.
 pub const PANIC_FLUSH_DELAY: Duration = Duration::from_millis(500);
 
 #[cfg(test)]

@@ -86,3 +86,36 @@ fn it_says_what_it_is_and_under_which_licence() {
         assert!(licences.contains(told), "{told}");
     }
 }
+
+/// The emergency key, in the real program inside a terminal. To the shell, and
+/// to the logs of the system, it is a program that ended as usual.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_emergency_key_ends_the_program_quietly() {
+    use std::io::{Read, Write};
+
+    let program = env!("CARGO_BIN_EXE_phantom");
+    let mut terminal = Command::new("script")
+        .args(["--quiet", "--return", "/dev/null", "--command"])
+        .arg(format!("stty rows 30 cols 100 && exec '{program}' --demo"))
+        .env("TERM", "xterm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script, of util-linux");
+    let mut screen = terminal.stdout.take().expect("screen");
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains("PANICO") {
+        let mut piece = [0; 4096];
+        let read = screen.read(&mut piece).expect("screen");
+        assert!(read > 0, "{}", String::from_utf8_lossy(&shown));
+        shown.extend_from_slice(&piece[..read]);
+    }
+    let mut keyboard = terminal.stdin.take().expect("keyboard");
+    keyboard.write_all(b"\x1b[24~").expect("F12");
+    let mut rest = String::new();
+    screen.read_to_string(&mut rest).expect("end of the screen");
+    let status = terminal.wait().expect("end");
+    assert_eq!(status.code(), Some(0), "{rest:?}");
+    assert!(!rest.contains("phantom:"), "{rest:?}");
+}

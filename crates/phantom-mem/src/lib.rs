@@ -12,6 +12,7 @@
 //! * early process hardening ([`hardening`]);
 //! * private RAM-backed scratch directories ([`ram_dir`]);
 //! * the allocator that wipes every block that is freed ([`wiping_alloc`]);
+//! * the end of the program, which wipes all the rest ([`vanish`]);
 //! * Landlock + Seccomp-BPF confinement ([`kernel_cage`]).
 //!
 //! The workspace forbids `unsafe_code`; the opt-out is declared in this
@@ -25,6 +26,7 @@ pub mod ram_dir;
 pub mod ram_vault;
 pub mod secret_alloc;
 pub mod swap;
+pub mod vanish;
 pub mod wiping_alloc;
 
 pub use hardening::{apply_early_hardening, KernelError, KernelResult};
@@ -35,4 +37,5 @@ pub use secret_alloc::{
     MemorySecurityTier, SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES, PAGE_SIZE_FALLBACK,
 };
 pub use swap::{lock_memory, may_reach_disk};
+pub use vanish::vanish;
 pub use wiping_alloc::WipingAllocator;

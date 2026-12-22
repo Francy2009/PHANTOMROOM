@@ -68,6 +68,7 @@ fn take_terminal() -> std::io::Result<DefaultTerminal> {
 /// program was handling: "called `Result::unwrap()` on an `Err` value: …".
 pub fn end_quietly_on_internal_errors() {
     std::panic::set_hook(Box::new(|info| {
+        end_anyway();
         // Before anything that could fail in turn.
         phantom_mem::wipe_scratch();
         restore_terminal();
@@ -77,8 +78,31 @@ pub fn end_quietly_on_internal_errors() {
         tell(format_args!(
             "errore interno{place}: tutto è stato cancellato e il programma si è chiuso"
         ));
-        std::process::abort();
+        phantom_mem::vanish(1);
     }));
+}
+
+/// Longest time that an emergency may take.
+const EMERGENCY_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Ends the program even if the terminal takes nothing more, and whoever writes
+/// to it waits for ever.
+fn end_anyway() {
+    // Without another thread the emergency goes on as it can.
+    let _ = std::thread::Builder::new().spawn(|| {
+        std::thread::sleep(EMERGENCY_PATIENCE);
+        vanish();
+    });
+}
+
+/// Ends the program at once. The files of Tor in RAM would outlive it, and are
+/// removed first.
+///
+/// To the shell, and to the logs of the system, it is a program that ended as
+/// usual: one that is aborted is noted down there, with its name and the time.
+fn vanish() -> ! {
+    phantom_mem::wipe_scratch();
+    phantom_mem::vanish(0)
 }
 
 pub async fn run(app: &mut TuiApp) -> std::io::Result<()> {
@@ -193,23 +217,18 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io
                 return Ok(());
             }
             Flow::Abort => {
+                end_anyway();
                 restore_terminal();
                 vanish();
             }
             Flow::AbortAfterFlush => {
+                end_anyway();
                 restore_terminal();
                 tokio::time::sleep(PANIC_FLUSH_DELAY).await;
                 vanish();
             }
         }
     }
-}
-
-/// Ends the process without running any destructor. The state of Tor in RAM
-/// would outlive it, and is removed first.
-fn vanish() -> ! {
-    phantom_mem::wipe_scratch();
-    std::process::abort();
 }
 
 // ---- drawing --------------------------------------------------------------------

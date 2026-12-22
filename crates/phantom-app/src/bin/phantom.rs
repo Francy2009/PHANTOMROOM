@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use phantom_app::hardening::{engage_kernel_cage, keep_in_ram, tell};
 use phantom_app::tui::{end_quietly_on_internal_errors, run, TuiApp};
@@ -35,15 +36,17 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let result = protect(&options).and_then(|bridges| start(&options, bridges.as_deref()));
-    // Whatever happened, nothing of Tor stays in RAM.
+    // Whatever happened, nothing stays in RAM: neither the files of Tor, nor
+    // what the libraries keep to the end, such as the last keys typed.
     phantom_mem::wipe_scratch();
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    let status = match result {
+        Ok(()) => 0,
         Err(message) => {
             tell(message);
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    phantom_mem::vanish(status)
 }
 
 /// What the options that only print something print.
@@ -106,7 +109,7 @@ fn start(options: &Options, bridges: Option<&str>) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| format!("avvio non riuscito: {error}"))?;
-    runtime.block_on(async {
+    let end = runtime.block_on(async {
         let mut app = TuiApp::new(cage, options.demo)
             .map_err(|error| format!("memoria protetta non disponibile: {error}"))?;
         app.watch_observers(observers);
@@ -119,7 +122,10 @@ fn start(options: &Options, bridges: Option<&str>) -> Result<(), String> {
         run(app)
             .await
             .map_err(|error| format!("errore del terminale: {error}"))
-    })
+    });
+    // Nobody waits for the results of what is still being calculated.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    end
 }
 
 /// Command-line options.
