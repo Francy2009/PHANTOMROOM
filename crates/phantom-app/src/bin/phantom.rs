@@ -6,74 +6,93 @@
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use phantom_app::hardening::{engage_kernel_cage, report_memory_tier};
 use phantom_app::tui::{run, TuiApp};
 use phantom_mem::apply_early_hardening;
+use phantom_net::pluggable::{BridgeRuntime, BridgeSetup};
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_usage();
-        return;
+        return ExitCode::SUCCESS;
     }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("phantom {}", env!("CARGO_PKG_VERSION"));
-        return;
+        return ExitCode::SUCCESS;
     }
     let options = match Options::parse(&args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("phantom: {message}  (phantom --help)");
-            std::process::exit(2);
+            return ExitCode::from(2);
         }
     };
-    let demo = options.demo;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("phantom: va avviato in un terminale interattivo");
-        std::process::exit(2);
+        return ExitCode::from(2);
     }
     if let Err(error) = apply_early_hardening() {
         eprintln!("phantom: early hardening failed: {error} — refusing to run");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
     report_memory_tier();
+    let result = start(&options);
+    // Whatever happened, nothing of Tor stays in RAM.
+    phantom_mem::wipe_scratch();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("phantom: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Closes the program in its cage and runs the app until the person leaves.
+fn start(options: &Options) -> Result<(), String> {
     // First look for terminal recorders, tracers and X11 (read-only /proc).
     let observers = phantom_app::observers::inspect();
+    // The transports and Tor keep their state in it.
+    if cfg!(target_os = "linux") {
+        phantom_mem::claim_scratch().map_err(|error| error.to_string())?;
+    }
     // Pluggable transports are separate programs: they must be started
     // before the cage forbids executing anything.
-    let mut bridges = options.bridges.as_ref().map(|file| {
-        start_bridges(file, options.transport.as_deref()).unwrap_or_else(|message| {
-            eprintln!(
-                "phantom: ponti: {message} — non parto senza (nessun ripiego su Tor diretto)"
-            );
-            std::process::exit(1);
-        })
-    });
+    let mut bridges = options
+        .bridges
+        .as_ref()
+        .map(|file| start_bridges(file, options.transport.as_deref()))
+        .transpose()
+        .map_err(|message| {
+            format!("ponti: {message} — non parto senza (nessun ripiego su Tor diretto)")
+        })?;
+    let ports = if options.demo {
+        Some(Vec::new())
+    } else {
+        phantom_net::pluggable::installed_bridges().map(BridgeSetup::ports)
+    };
+    let transports = bridges
+        .as_ref()
+        .map(BridgeRuntime::process_ids)
+        .unwrap_or_default();
     // Before any runtime thread exists, so every thread inherits the cage.
-    let cage = engage_kernel_cage();
+    let cage = engage_kernel_cage(ports, transports).map_err(|error| {
+        format!("kernel cage not engaged: {error} — refusing to run unconfined")
+    })?;
     if let Some(bridges) = bridges.as_mut() {
         bridges.start_draining();
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("phantom: cannot start the async runtime: {error}");
-            std::process::exit(1);
-        }
-    };
-    let result = runtime.block_on(async move {
-        let mut app = match TuiApp::new(cage, demo) {
-            Ok(app) => app,
-            Err(error) => {
-                eprintln!("phantom: cannot initialise RAM vault: {error} — refusing to run");
-                std::process::exit(1);
-            }
-        };
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    runtime.block_on(async {
+        let mut app = TuiApp::new(cage, options.demo)
+            .map_err(|error| format!("cannot initialise RAM vault: {error} — refusing to run"))?;
         app.watch_observers(observers);
         if options.multipath {
             app.enable_multipath();
@@ -81,13 +100,10 @@ fn main() {
         if options.cover {
             app.enable_cover();
         }
-        run(app).await
-    });
-    drop(bridges);
-    if let Err(error) = result {
-        eprintln!("phantom: terminal error: {error}");
-        std::process::exit(1);
-    }
+        run(app)
+            .await
+            .map_err(|error| format!("terminal error: {error}"))
+    })
 }
 
 /// Command-line options.
@@ -149,7 +165,7 @@ impl Options {
 fn start_bridges(
     file: &std::path::Path,
     transport: Option<&std::path::Path>,
-) -> Result<phantom_net::pluggable::BridgeRuntime, String> {
+) -> Result<BridgeRuntime, String> {
     use std::io::Read;
 
     const MAX_BRIDGE_FILE: u64 = 64 * 1024;

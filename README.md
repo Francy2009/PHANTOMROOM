@@ -5,7 +5,7 @@
 PHANTOMROOM is a Rust workspace for ephemeral, post-quantum rendezvous and
 communication. It is designed for a hostile endpoint: no history on disk, no
 GPU/WebView pixel leakage, no JIT, strict CDR for received files, and a kernel
-cage that removes file-write and process-creation primitives after boot.
+cage that leaves the program, after boot, only what a conversation needs.
 
 > **Status:** one program, `phantom`, which runs in the terminal and talks only
 > through Tor. This is a security research artifact, not a replacement for a
@@ -34,7 +34,9 @@ cargo build --release -p phantom-app
    match, `N` if they differ (someone is in the middle).
 4. **Chat** — type and press Enter. `/file <path>` sends a file (Tab
    completes the path), `/apri <n>` shows a received file, `Esc` closes the
-   room, `F12` is the panic wipe.
+   room, `F12` is the panic wipe. Files are read from your personal folder,
+   `/tmp`, connected disks and the folder where you started the app; never hidden
+   files or folders, which hold keys and passwords.
 
 Every message and file you send has a tick: `✓` it is on its way, `✓✓` it has
 appeared in the other person's app (for a file: checked and stored), `✗` it did
@@ -223,6 +225,13 @@ everything on your own machine.
 - **Traffic analysis of message timing/size:** isochronous 4096-byte CBR cells
   with CHAFF during silence, three metronome gears, skipped (never burst)
   missed ticks, and a decoy room whose peer is local.
+- **A program taken over from outside:** if a bug let somebody run their own code
+  inside PHANTOM, the kernel (Landlock and Seccomp, on Linux) would still refuse
+  to write to disk, read hidden files or anything outside the places listed above
+  under *Chat*, start programs, type commands into the terminal, signal other
+  programs, talk to local services (session bus, SSH agent, Docker), use anything
+  but outgoing TCP, or turn data into code.
+  With `--ponti` it can only reach the ports of the bridges.
 - **USB exfiltration / dead-man token removal:** every session captures a
   non-empty USB baseline before it starts. The bus is polled every 15 ms, and
   insertion, removal or enumeration failure raises the atomic panic trigger.
@@ -236,6 +245,11 @@ everything on your own machine.
 - A compromised firmware, bootloader, kernel, hypervisor or rootkit.
 - OS hibernation/swap files, crash dumps outside the process, or physical RAM
   freezing / DMA attacks.
+- Whoever takes over the program all the same reads the conversation in progress
+  and the files that you could send, sees which programs are running, and draws
+  what they like on the screen. Without `--ponti` they can connect to any address,
+  including programs that listen on this computer, because a Tor relay may have
+  any address and any port. The limit on ports needs Linux 6.7 or newer.
 - A malicious peripheral present **before** the USB baseline is captured.
 - On non-Linux platforms the USB guard uses `nusb`'s native enumeration and
   cannot prove per-device completeness; strict fail-closed sysfs validation is
@@ -257,6 +271,10 @@ everything on your own machine.
   network once a week and in-memory transports on every push. The
   ignored `tor_onion_service_roundtrip` test validates the onion service on the
   public network, manually, on Linux.
+- If the program is killed (`kill -9`) or crashes, the state of Tor, which says
+  which relays were used but holds no messages and no keys, stays in `/dev/shm`
+  until the computer is turned off. Leaving, `F12` and closing the window remove
+  it.
 - `/dev/shm` is RAM-backed but is still a filesystem namespace; on systems
   without `/dev/shm` the Arti provider fails closed.
 

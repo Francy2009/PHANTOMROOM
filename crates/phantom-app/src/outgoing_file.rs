@@ -1,13 +1,20 @@
 //! A file chosen by the person, read once and passed through the CDR sandbox.
 
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use phantom_mem::SecretVec;
 use phantom_wasm_cdr::{CdrEngine, CdrKind, MAX_INPUT_BYTES};
 use zeroize::Zeroizing;
+
+/// The kernel cage refuses to read most of the disk: see
+/// [`crate::hardening::engage_kernel_cage`].
+const NOT_ALLOWED: &str = "non ho il permesso di leggerlo. Per sicurezza non leggo file e \
+                           cartelle nascosti, né quello che sta fuori dalla cartella personale, \
+                           da /tmp e dai dischi collegati. Un file messo nella cartella personale \
+                           dopo l'avvio va spostato in una delle sue cartelle";
 
 /// File loaded and sanitised by the blocking CDR worker.
 pub struct LoadedFile {
@@ -29,10 +36,14 @@ pub struct LoadedFile {
 /// Reads, size-checks and CDR-sanitises a local file on a blocking worker.
 pub async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
     tokio::task::spawn_blocking(move || {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .map_err(|error| error.to_string())?;
+        let mut file =
+            OpenOptions::new()
+                .read(true)
+                .open(&path)
+                .map_err(|error| match error.kind() {
+                    ErrorKind::PermissionDenied => NOT_ALLOWED.to_owned(),
+                    _ => error.to_string(),
+                })?;
         let metadata = file.metadata().map_err(|error| error.to_string())?;
         if !metadata.file_type().is_file() {
             return Err("only regular files can be loaded".to_owned());

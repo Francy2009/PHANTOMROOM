@@ -13,8 +13,13 @@
 //! creates a fresh directory with a random suffix and an initial `0700` mode,
 //! fails closed if permissions cannot be restricted, rechecks the filesystem,
 //! and removes the directory on drop.
+//!
+//! The application keeps all of them in one directory, claimed with
+//! [`claim_scratch`] before the kernel cage: the cage then opens that directory
+//! alone, and [`wipe_scratch`] leaves nothing behind when the process aborts.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rand::RngExt;
 
@@ -39,10 +44,10 @@ pub enum RamDirError {
         /// Path that failed the check.
         path: String,
     },
-    /// Permissions could not be restricted to the owner.
-    #[error("cannot restrict permissions on {path}")]
+    /// The directory is not reserved to its owner.
+    #[error("{path} is not reserved to its owner")]
     Permissions {
-        /// Path whose `chmod` failed.
+        /// Path that failed the check.
         path: String,
     },
 }
@@ -79,11 +84,11 @@ impl RamDir {
                 builder
             };
             // Exclusive creation rejects existing paths; the initial Unix mode
-            // is owner-only so there is no readable window before `chmod`.
+            // is owner-only, so there is no window in which others can read.
             match builder.create(&path) {
                 Ok(()) => {
                     let dir = Self { path };
-                    dir.restrict_to_owner()?;
+                    dir.ensure_owner_only()?;
                     dir.ensure_ram_backed()?;
                     return Ok(dir);
                 }
@@ -112,22 +117,14 @@ impl RamDir {
         self.path.join(name)
     }
 
-    fn restrict_to_owner(&self) -> Result<(), RamDirError> {
+    /// The mode given at creation must have been applied as it is: inside the
+    /// kernel cage it could not be corrected with `chmod`.
+    fn ensure_owner_only(&self) -> Result<(), RamDirError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700)).map_err(
-                |_| RamDirError::Permissions {
-                    path: self.path.display().to_string(),
-                },
-            )?;
-            let mode = std::fs::metadata(&self.path)
-                .map_err(|_| RamDirError::Permissions {
-                    path: self.path.display().to_string(),
-                })?
-                .permissions()
-                .mode();
-            if mode & 0o777 != 0o700 {
+            let mode = std::fs::metadata(&self.path).map(|data| data.permissions().mode());
+            if !mode.is_ok_and(|mode| mode & 0o777 == 0o700) {
                 return Err(RamDirError::Permissions {
                     path: self.path.display().to_string(),
                 });
@@ -158,6 +155,55 @@ impl Drop for RamDir {
     fn drop(&mut self) {
         // Best effort: the directory only holds throwaway cache state.
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Where every [`RamDir`] of the application goes on Linux.
+const SHARED_MEMORY: &str = "/dev/shm";
+
+static SCRATCH: OnceLock<RamDir> = OnceLock::new();
+
+/// Creates the one directory in RAM that the application writes to.
+///
+/// To be called before the kernel cage and before any [`RamDir`] under
+/// [`scratch`]; every later call returns the same directory. Whoever calls it
+/// must also call [`wipe_scratch`] before the process ends, however it ends.
+pub fn claim_scratch() -> Result<&'static Path, RamDirError> {
+    if let Some(dir) = SCRATCH.get() {
+        return Ok(dir.path());
+    }
+    let dir = RamDir::create(Path::new(SHARED_MEMORY), "phantomroom")?;
+    // Of two claims at the same time, one drops and so removes its directory.
+    Ok(SCRATCH.get_or_init(|| dir).path())
+}
+
+/// Parent of the directories in RAM: the claimed one or, in programs that did
+/// not claim any, such as the tests, the shared memory of the system.
+#[must_use]
+pub fn scratch() -> &'static Path {
+    SCRATCH.get().map_or(Path::new(SHARED_MEMORY), RamDir::path)
+}
+
+/// Removes the claimed directory with everything in it.
+///
+/// Also meant for a process about to abort, where nothing is dropped and other
+/// threads may still be writing.
+pub fn wipe_scratch() {
+    let Some(dir) = SCRATCH.get() else { return };
+    for _ in 0..ATTEMPTS {
+        // Whoever is still writing no longer finds the place: new files would
+        // otherwise keep the directory from ever being empty.
+        for entry in std::fs::read_dir(dir.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let _ = std::fs::rename(entry.path(), dir.join(&random_suffix()));
+        }
+        match std::fs::remove_dir_all(dir.path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {}
+            _ => return,
+        }
     }
 }
 
@@ -222,6 +268,38 @@ mod tests {
         let first = RamDir::create(parent, "phantomroom-test").expect("first");
         let second = RamDir::create(parent, "phantomroom-test").expect("second");
         assert_ne!(first.path(), second.path());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_claimed_directory_is_wiped_while_somebody_writes_to_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Only this test claims it: the others use directories of their own.
+        assert_eq!(scratch(), Path::new(SHARED_MEMORY));
+        wipe_scratch();
+        assert!(scratch().is_dir(), "nothing was claimed yet");
+
+        let claimed = claim_scratch().expect("claim");
+        assert_eq!(claim_scratch().expect("second claim"), claimed);
+        assert_eq!(scratch(), claimed);
+        let state = RamDir::create(scratch(), "state").expect("inside");
+        assert!(state.path().starts_with(claimed));
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut count = 0_u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(state.join(&count.to_string()), "x");
+                    count += 1;
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            wipe_scratch();
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(!claimed.exists());
     }
 
     #[test]

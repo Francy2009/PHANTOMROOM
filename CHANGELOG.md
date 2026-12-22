@@ -39,6 +39,15 @@ All notable changes to PHANTOMROOM are documented here.
   seven fuzz targets on everything that arrives from outside, known-answer
   vectors computed by an independent Python program, AddressSanitizer and
   Valgrind on the `unsafe` code, the private Tor network, a coverage report.
+- A much tighter kernel cage (Landlock and Seccomp). Whoever took control of the
+  program could still read every file of the user, type commands into the
+  terminal, talk to local services such as the session bus or the SSH agent, stop
+  other programs, use UDP, wait for connections and turn data into code: 23 of
+  the 29 ways out that the tests now try were open, and all are closed. With
+  `--ponti` the program only reaches the ports of the bridges, and with `--demo`
+  none. **Hidden files and folders can no longer be sent**, nor files outside the
+  personal folder, `/tmp`, connected disks and the folder where the app was
+  started.
 - `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
   progress: no lemma is proven yet.
 
@@ -93,6 +102,9 @@ All notable changes to PHANTOMROOM are documented here.
 - A connection that stopped without closing was never reported, and messages
   looked sent. After 20 seconds without a cell the app now says so, and again
   when the connection is back.
+- After `F12`, or after closing the window of the terminal, the state of Tor
+  (which relays were used; no messages and no keys) stayed in `/dev/shm` until the
+  computer was turned off.
 - The practice room (`--demo`) raised a false security alarm at the first
   message, because the simulated person spoke before the words were confirmed.
 - When the whole network stopped for more than about 30 seconds and then went on,

@@ -47,7 +47,9 @@ commit that gets signed.
 | Sends a hostile picture or document | Rebuilt from its pixels inside the sandbox, within limits, or refused | `cdr_bomb_is_stopped_within_budget`, `a_long_decoding_does_not_consume_the_stack`, `png_exif_metadata_is_removed_and_pixels_survive`, fuzz `images`, fuzz `files` |
 | Hides commands or reversed text in a message or in a file name | Removed before anything is shown | `chat_sanitizer_strips_ansi_and_bidi`, `a_received_name_shows_what_it_is`, fuzz `text`, fuzz `files` |
 | Reads the memory of the process, or a core dump | Secrets are left out of dumps; guard pages stop reads that run over | `secrets_are_left_out_of_core_dumps`, `guard_pages_stop_reads_outside_the_secret`, AddressSanitizer, Valgrind |
-| Makes the process write to disk or start programs | The kernel refuses | `zero_disk_cage_blocks_file_creation_and_exec`, source rules |
+| Takes over the process, then tries 29 ways out: other files, programs, local services, the terminal, other processes | The kernel refuses each one | `a_compromised_program_finds_every_way_out_closed`, `connections_only_reach_the_listed_ports`, source rules |
+| Looks for hidden files among those that can be sent | They are not there | `hidden_files_and_whole_disks_are_never_offered`, `the_personal_folder_is_offered_entry_by_entry` |
+| Looks in RAM after the program has ended | No trace of Tor | `the_claimed_directory_is_wiped_while_somebody_writes_to_it`, `a_closed_terminal_ends_the_program_in_order`, `a_conversation_inside_the_kernel_cage` (Tor) |
 | Confirms messages that were never sent, twice, or going back | Nothing changes: a tick only for what left | `a_receipt_confirms_what_was_sent_and_nothing_else`, `a_receipt_is_exactly_one_number` |
 | Makes a message disappear | An alarm, and nothing after it is confirmed | `nothing_is_confirmed_after_a_missing_message`, `a_missing_message_raises_an_alarm` |
 | Stops the network while somebody writes | The message has one tick until it is on the other screen | `a_message_is_delivered_when_it_is_shown_not_when_it_arrives`, `a_guard_that_freezes_…` (Tor) |
@@ -68,6 +70,10 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 .github/scripts/source-audit.sh
 .github/scripts/binary-audit.sh target/debug/phantom   # libraries it needs
 ```
+
+The cage must also let the application work: `the_cage_leaves_what_the_application_needs`
+checks each permission, and `a_conversation_inside_the_kernel_cage` a whole
+conversation over the private Tor network.
 
 As root one test of `phantom-mem` fails: root may lock any amount of memory,
 and the test needs the system to refuse.

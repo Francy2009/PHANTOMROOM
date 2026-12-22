@@ -1589,8 +1589,8 @@ pub const fn gear_label(gear: MetronomeGear) -> &'static str {
 
 /// Runs the terminal app until the user quits.
 ///
-/// The caller must already have applied process hardening; the kernel cage is
-/// engaged by the caller *after* the terminal has been initialised.
+/// The caller must already have applied process hardening and engaged the
+/// kernel cage.
 pub async fn run(mut app: TuiApp) -> std::io::Result<()> {
     view::run(&mut app).await
 }

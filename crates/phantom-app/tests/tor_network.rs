@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phantom_app::cover::{CoverStatus, CoverTraffic};
+use phantom_app::hardening::engage_kernel_cage;
+use phantom_app::outgoing_file::load_file;
 use phantom_app::session::{OnlineOptions, SessionEvent, SessionHandle};
 use phantom_crypto::multipath::PathPolicy;
 use phantom_crypto::RoomCode;
@@ -285,6 +287,37 @@ async fn talk(
     Ok(times)
 }
 
+/// Sends a file from `host` to `joiner`, both of whom must see it arrive.
+async fn hand_over(host: &mut Person, joiner: &mut Person, name: &str, payload: Arc<SecretVec>) {
+    let started = Instant::now();
+    let file = host
+        .session
+        .send_file(name, CdrKind::Text, Arc::clone(&payload))
+        .expect("send");
+    let received = joiner
+        .next(MINUTES, |event| match event {
+            SessionEvent::File {
+                payload, persisted, ..
+            } => {
+                let _ = persisted.send(());
+                Some(payload)
+            }
+            _ => None,
+        })
+        .await
+        .expect("file");
+    assert!(received.as_slice() == payload.as_slice());
+    println!("    {} bytes in {:.1?}", payload.len(), started.elapsed());
+    host.next(MINUTES, |event| match event {
+        SessionEvent::FileDelivered(id) => Some(id == file),
+        _ => None,
+    })
+    .await
+    .expect("confirmation")
+    .then_some(())
+    .expect("of this file");
+}
+
 fn report(what: &str, times: &mut [Duration]) {
     times.sort_unstable();
     println!(
@@ -371,33 +404,7 @@ async fn session_over_three_circuits() {
 
     let text = "Una riga di testo che viaggia in tre pezzi.\n".repeat(6_000);
     let payload = Arc::new(SecretVec::from_slice(text.as_bytes()).expect("memory"));
-    let started = Instant::now();
-    let file = host
-        .session
-        .send_file("nota.txt", CdrKind::Text, payload)
-        .expect("send");
-    let received = joiner
-        .next(MINUTES, |event| match event {
-            SessionEvent::File {
-                payload, persisted, ..
-            } => {
-                let _ = persisted.send(());
-                Some(payload)
-            }
-            _ => None,
-        })
-        .await
-        .expect("file");
-    assert!(received.as_slice() == text.as_bytes());
-    println!("    {} bytes in {:.1?}", text.len(), started.elapsed());
-    host.next(MINUTES, |event| match event {
-        SessionEvent::FileDelivered(id) => Some(id == file),
-        _ => None,
-    })
-    .await
-    .expect("confirmation")
-    .then_some(())
-    .expect("of this file");
+    hand_over(&mut host, &mut joiner, "nota.txt", payload).await;
 
     host.session.panic().expect("panic");
     tokio::time::sleep(phantom_app::tui::PANIC_FLUSH_DELAY).await;
@@ -408,6 +415,57 @@ async fn session_over_three_circuits() {
         })
         .await
         .expect("emergency wipe");
+}
+
+/// The kernel cage is for the whole process, so the conversation takes place in
+/// another one: started, closed in and cleaned up like the application.
+#[test]
+fn a_conversation_inside_the_kernel_cage() {
+    const DOCUMENT: &str = "PHANTOM_CAGE_DOCUMENT";
+    let text = "Letto da un programma che non può scrivere.\n".repeat(1_000);
+    let Some(document) = std::env::var_os(DOCUMENT).map(PathBuf::from) else {
+        let document = std::env::temp_dir().join(format!("nota-{}.txt", std::process::id()));
+        std::fs::write(&document, &text).expect("document");
+        let status = Command::new(std::env::current_exe().expect("test program"))
+            .args(["--exact", "a_conversation_inside_the_kernel_cage"])
+            .args(["--nocapture"])
+            .env(DOCUMENT, &document)
+            .status();
+        std::fs::remove_file(&document).expect("still there");
+        assert!(status.expect("caged process").success());
+        return;
+    };
+    phantom_mem::apply_early_hardening().expect("early hardening");
+    let cage = engage_kernel_cage(None, Vec::new()).expect("kernel cage");
+    assert!(cage.is_some_and(|cage| cage.fully_enforced()));
+    let scratch = phantom_mem::scratch();
+    std::fs::remove_file(&document).expect_err("the cage is closed");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let (mut host, mut joiner) = meet(MetronomeGear::Balanced, PathPolicy::Request).await;
+        assert_eq!(joiner.paths.map(|paths| paths.live()), Some(3));
+        assert_eq!(std::fs::read_dir(scratch).expect("scratch").count(), 2);
+        let mut times = talk(&mut host, &mut joiner, "ciao", 10)
+            .await
+            .expect("chat");
+        report("in the cage", &mut times);
+        let file = load_file(document).await.expect("readable document");
+        assert!(file.original.as_slice() == text.as_bytes());
+        hand_over(
+            &mut host,
+            &mut joiner,
+            "nota.txt",
+            Arc::clone(&file.original),
+        )
+        .await;
+    });
+    drop(runtime);
+    phantom_mem::wipe_scratch();
+    assert!(!scratch.exists(), "nothing of Tor stays in RAM");
 }
 
 /// The slow gear, where the last piece of a cell used to wait for the next

@@ -24,8 +24,8 @@ pub mod ram_vault;
 pub mod secret_alloc;
 
 pub use hardening::{apply_early_hardening, KernelError, KernelResult};
-pub use kernel_cage::{engage_zero_disk_cage, engage_zero_disk_cage_with_allowlist, CageReport};
-pub use ram_dir::{RamDir, RamDirError};
+pub use kernel_cage::{engage_kernel_cage, CageReport, CageRules};
+pub use ram_dir::{claim_scratch, scratch, wipe_scratch, RamDir, RamDirError};
 pub use ram_vault::{
     RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
 };

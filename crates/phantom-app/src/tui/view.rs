@@ -40,13 +40,18 @@ pub fn restore_terminal() {
         DisableBracketedPaste,
         DisableFocusChange
     );
-    ratatui::restore();
+    // `restore` would print the error, which cannot be done on a terminal that
+    // was closed: the program would stop there.
+    let _ = ratatui::try_restore();
 }
 
 pub async fn run(app: &mut TuiApp) -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
     let result = event_loop(&mut terminal, app).await;
+    // First of all: if the terminal was closed, `Terminal` stops the program
+    // when it is dropped, because it cannot show the cursor again.
+    phantom_mem::wipe_scratch();
     restore_terminal();
     result
 }
@@ -62,11 +67,47 @@ enum Wake {
     ),
     Tripwire,
     Tick,
+    End,
+}
+
+/// Returns when the system asks the program to end: its terminal was closed,
+/// or the computer is being turned off. By default it would be stopped at once,
+/// and the state of Tor would stay in RAM.
+#[cfg(unix)]
+async fn asked_to_end() {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let requests = [
+        SignalKind::hangup(),
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+    ];
+    let mut requests: Vec<_> = requests
+        .into_iter()
+        .filter_map(|k| signal(k).ok())
+        .collect();
+    std::future::poll_fn(|context| {
+        let asked = requests
+            .iter_mut()
+            .any(|request| request.poll_recv(context).is_ready());
+        if asked {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+#[cfg(not(unix))]
+async fn asked_to_end() {
+    std::future::pending().await
 }
 
 async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io::Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut end = std::pin::pin!(asked_to_end());
     loop {
         terminal.draw(|frame| draw(frame, app))?;
         let tripwire = app.tripwire();
@@ -93,12 +134,13 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io
                     None => std::future::pending().await,
                 }
             } => Wake::Tripwire,
+            () = &mut end => Wake::End,
             _ = tick.tick() => Wake::Tick,
         };
         let flow = match wake {
             Wake::Terminal(Some(Ok(event))) => app.on_event(&event),
             Wake::Terminal(Some(Err(error))) => return Err(error),
-            Wake::Terminal(None) => Flow::Quit,
+            Wake::Terminal(None) | Wake::End => Flow::Quit,
             Wake::Session(Some(event)) => app.on_session_event(event),
             Wake::Session(None) => {
                 app.on_session_gone();
@@ -122,15 +164,22 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io
             }
             Flow::Abort => {
                 restore_terminal();
-                std::process::abort();
+                vanish();
             }
             Flow::AbortAfterFlush => {
                 restore_terminal();
                 tokio::time::sleep(PANIC_FLUSH_DELAY).await;
-                std::process::abort();
+                vanish();
             }
         }
     }
+}
+
+/// Ends the process without running any destructor. The state of Tor in RAM
+/// would outlive it, and is removed first.
+fn vanish() -> ! {
+    phantom_mem::wipe_scratch();
+    std::process::abort();
 }
 
 // ---- drawing --------------------------------------------------------------------
@@ -1280,5 +1329,24 @@ mod render_tests {
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_closed_terminal_ends_the_program_in_order() {
+        let mut end = std::pin::pin!(asked_to_end());
+        // The first look prepares the program to receive the request.
+        assert!(futures::poll!(&mut end).is_pending());
+        let sent = std::process::Command::new("kill")
+            .args(["-HUP", &std::process::id().to_string()])
+            .status();
+        assert!(sent.expect("kill").success());
+        tokio::time::timeout(Duration::from_secs(10), end)
+            .await
+            .expect("the request arrives");
     }
 }

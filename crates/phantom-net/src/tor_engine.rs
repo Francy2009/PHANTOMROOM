@@ -268,10 +268,10 @@ impl ArtiTorProvider {
     > {
         install_rustls_provider();
         // A fresh, randomly named 0700 directory on tmpfs. `RamDir::create`
-        // fails closed when the path already exists, when `chmod` fails, or
-        // when `/dev/shm` is not really RAM-backed, so Arti never writes its
+        // fails closed when the path already exists, when others could read it,
+        // or when `/dev/shm` is not really RAM-backed, so Arti never writes its
         // state into a directory owned by somebody else or onto a disk.
-        let ram_dir = phantom_mem::RamDir::create(Path::new("/dev/shm"), "phantomroom-arti")
+        let ram_dir = phantom_mem::RamDir::create(phantom_mem::scratch(), "phantomroom-arti")
             .map_err(|_| NetError::TransportInit("state directory"))?;
         let state = ram_dir.join("state");
         let cache = ram_dir.join("cache");

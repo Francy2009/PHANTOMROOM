@@ -39,12 +39,14 @@ grep -RIn --include='*.rs' -E '\bunsafe[[:space:]]*(\{|\(|\[|fn|impl|trait|exter
 #   build time only (never at runtime);
 # - crates/phantom-net/src/tor_engine.rs creates 0700 directories only under
 #   RAM-backed /dev/shm for Arti state/cache (fails closed when /dev/shm is
-#   absent).
+#   absent);
+# - crates/*/tests/ are programs of their own, which are never released.
 grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir|std::fs::write|tokio::fs::(write|copy|rename|create_dir)|std::fs::(copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
   --include='*.rs' --exclude='*_tests.rs' crates wasm-guests \
   | grep -v '^crates/phantom-mem/' \
   | grep -v '^crates/phantom-wasm-cdr/build.rs' \
   | grep -v '^crates/phantom-net/src/tor_engine.rs' \
+  | grep -v '^crates/[^/]*/tests/' \
   | rule "no disk writes in application code"
 
 # An action referenced by tag can be changed under us by whoever owns it.

@@ -29,9 +29,9 @@ addresses or personal data in the report.
 
 ## Scope
 
-In scope: memory isolation, zero-disk behaviour, CDR sandbox escapes, cell
-format/ratchet, handshake/SAS, code-only rendezvous, Tor transport, file
-transfer, panic wipe and focus-lock of the previews.
+In scope: memory isolation, zero-disk behaviour, ways out of the kernel cage,
+CDR sandbox escapes, cell format/ratchet, handshake/SAS, code-only rendezvous,
+Tor transport, file transfer, panic wipe and focus-lock of the previews.
 
 Out of scope: compromised firmware/kernel/hypervisor, physical DMA/RAM
 freezing, Tor-level attacks, compromised build toolchain or dependencies,

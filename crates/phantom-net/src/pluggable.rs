@@ -122,6 +122,16 @@ impl BridgeLine {
         self.transport.as_deref()
     }
 
+    /// Address of a plain bridge. Those with a transport are reached by it.
+    fn address(&self) -> Option<SocketAddr> {
+        if self.transport.is_some() {
+            return None;
+        }
+        self.line
+            .split_whitespace()
+            .find_map(|word| word.parse().ok())
+    }
+
     fn builder(&self) -> Result<BridgeConfigBuilder, BridgeError> {
         self.line
             .parse::<BridgeConfigBuilder>()
@@ -343,7 +353,7 @@ impl PtProcess {
         if !binary.is_absolute() {
             return Err(fail("serve un percorso assoluto".to_owned()));
         }
-        let state = phantom_mem::RamDir::create(Path::new("/dev/shm"), "phantomroom-pt")
+        let state = phantom_mem::RamDir::create(phantom_mem::scratch(), "phantomroom-pt")
             .map_err(|error| fail(format!("cartella di stato in RAM: {error}")))?;
         let mut child = Command::new(binary)
             .args(args)
@@ -514,6 +524,19 @@ impl BridgeSetup {
         self.lines.iter().all(|line| line.transport().is_some())
     }
 
+    /// TCP ports of everything this process connects to: the transports and
+    /// the plain bridges.
+    #[must_use]
+    pub fn ports(&self) -> Vec<u16> {
+        let plain = self.lines.iter().filter_map(BridgeLine::address);
+        self.transports
+            .values()
+            .copied()
+            .chain(plain)
+            .map(|address| address.port())
+            .collect()
+    }
+
     /// Adds the bridges and unmanaged transports to an Arti configuration.
     pub fn apply(&self, builder: &mut TorClientConfigBuilder) -> Result<(), BridgeError> {
         let bridges = builder.bridges();
@@ -563,10 +586,13 @@ impl BridgeRuntime {
         }
     }
 
-    /// Number of transport processes.
+    /// Process ids of the transports, which are stopped at the end.
     #[must_use]
-    pub fn process_count(&self) -> usize {
-        self.processes.len()
+    pub fn process_ids(&self) -> Vec<u32> {
+        self.processes
+            .iter()
+            .map(|process| process.child.id())
+            .collect()
     }
 }
 
@@ -703,6 +729,11 @@ mod tests {
         let setup = BridgeSetup::new(lines, transports).expect("valid setup");
         assert_eq!(setup.label(), "obfs4");
         assert!(setup.all_obfuscated());
+        // The transport is on this computer, and it is the one that connects.
+        assert_eq!(setup.ports(), [4000]);
+        let lines = parse_bridge_lines(&format!("{PLAIN}\nBridge {PLAIN}")).expect("lines");
+        let setup = BridgeSetup::new(lines, BTreeMap::new()).expect("valid setup");
+        assert_eq!(setup.ports(), [9001, 9001]);
 
         // A bridge whose transport is not running is rejected up front.
         let lines = parse_bridge_lines(OBFS4).expect("line");
