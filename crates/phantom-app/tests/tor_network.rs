@@ -222,9 +222,9 @@ async fn meet(gear: MetronomeGear, paths: PathPolicy) -> (Person, Person) {
             paths,
         };
         let session = if host {
-            SessionHandle::go_online(code, options, event_tx)
+            SessionHandle::go_online(code.clone(), options, event_tx)
         } else {
-            SessionHandle::connect_with_code(code, options, event_tx)
+            SessionHandle::connect_with_code(code.clone(), options, event_tx)
         };
         Person {
             name,
@@ -454,14 +454,8 @@ fn a_conversation_inside_the_kernel_cage() {
             .expect("chat");
         report("in the cage", &mut times);
         let file = load_file(document).await.expect("readable document");
-        assert!(file.original.as_slice() == text.as_bytes());
-        hand_over(
-            &mut host,
-            &mut joiner,
-            "nota.txt",
-            Arc::clone(&file.original),
-        )
-        .await;
+        assert!(file.sent.as_slice() == text.as_bytes());
+        hand_over(&mut host, &mut joiner, "nota.txt", Arc::clone(&file.sent)).await;
     });
     drop(runtime);
     phantom_mem::wipe_scratch();

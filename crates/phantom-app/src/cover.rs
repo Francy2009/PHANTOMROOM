@@ -37,14 +37,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use phantom_crypto::handshake::derive_tor_client_auth;
+use phantom_crypto::Key;
 use phantom_net::tor_engine::ArtiTorProvider;
-use phantom_net::{MetronomeGear, NetError, OnionEndpoint};
+use phantom_net::{MetronomeGear, NetError};
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 /// Bytes written per tick: the size of one tunnel cell.
 pub const COVER_CELL: usize = 4096;
@@ -204,49 +203,20 @@ where
     }
 }
 
-/// Removes the loop's onion service from the RAM keystore on drop.
-struct LoopService {
-    provider: Arc<ArtiTorProvider>,
-    nickname: String,
-}
-
-impl Drop for LoopService {
-    fn drop(&mut self) {
-        let _ = self.provider.forget_onion_service(&self.nickname);
-    }
-}
-
 /// Builds the loop once and runs it until it breaks.
 async fn run_loop_once(
-    provider: &Arc<ArtiTorProvider>,
+    provider: &ArtiTorProvider,
     control: &watch::Receiver<CoverControl>,
     status: &watch::Sender<CoverStatus>,
 ) -> Result<(), NetError> {
-    let mut seed = Zeroizing::new([0u8; 32]);
-    let mut auth_key = Zeroizing::new([0u8; 32]);
-    let mut name = [0u8; 8];
-    {
-        let mut rng = rand::rng();
-        rng.fill_bytes(&mut seed[..]);
-        rng.fill_bytes(&mut auth_key[..]);
-        rng.fill_bytes(&mut name);
-    }
-    let auth = derive_tor_client_auth(&auth_key);
-    let nickname = format!("phantom-loop-{:016x}", u64::from_le_bytes(name));
-    // Declared before the service so the service stops before its keys go.
-    let _retired = LoopService {
-        provider: Arc::clone(provider),
-        nickname: nickname.clone(),
-    };
-    let mut service = provider
-        .launch_onion_service_with_identity(&nickname, Some(&auth), &seed)
-        .await?;
+    let client_key = Key::random();
+    let mut service = provider.launch_onion_service(&Key::random(), &client_key)?;
     let address = service.wait_for_address().await?;
-    provider.install_client_auth(&OnionEndpoint::new(address.as_str(), 80), &auth.secret)?;
+    let visit = provider.visit(&address, &client_key)?;
 
     let connect = async {
         loop {
-            match provider.connect_stream(address.as_str(), 80).await {
+            match visit.connect().await {
                 Ok(stream) => return stream,
                 Err(_) => tokio::time::sleep(LOOP_CONNECT_RETRY).await,
             }
@@ -257,6 +227,8 @@ async fn run_loop_once(
     })
     .await
     .map_err(|_| NetError::Timeout)?;
+    // The loop is never joined again: if it breaks, another one is built.
+    drop(visit);
     let server = server.ok_or(NetError::Closed)?;
     let _ = status.send(CoverStatus::Established);
     let sent = Arc::new(AtomicU64::new(0));

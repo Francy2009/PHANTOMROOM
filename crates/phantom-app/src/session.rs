@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use phantom_crypto::code::StretchedCode;
 use phantom_crypto::handshake::{
-    derive_tor_client_auth, handshake_initiator_finish, handshake_initiator_start,
+    derive_tor_client_key, handshake_initiator_finish, handshake_initiator_start,
     handshake_responder_finish, handshake_responder_respond, HandshakeError, HandshakeInit,
     HandshakeResp, HandshakeReveal, HandshakeSecrets, SasCode,
 };
@@ -30,9 +30,9 @@ use phantom_mem::SecretVec;
 use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
     onion_address_from_seed, ArtiTorProvider, BoxedPath, DecoyPeerActor, FileTransfer,
-    IsochronousTunnel, MetronomeGear, MultipathTunnel, NetError, OnionEndpoint, PathAcceptor,
-    PathDialer, PathStatus, TunnelConfig, TunnelReceiver, TunnelRole, TunnelSender,
-    FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
+    IsochronousTunnel, MetronomeGear, MultipathTunnel, NetError, PathAcceptor, PathDialer,
+    PathStatus, TunnelConfig, TunnelReceiver, TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT,
+    MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -571,18 +571,6 @@ async fn report_turns(
     }
 }
 
-/// Removes the code-derived onion service from the RAM keystore on drop.
-struct RetiredService {
-    provider: Arc<ArtiTorProvider>,
-    nickname: String,
-}
-
-impl Drop for RetiredService {
-    fn drop(&mut self) {
-        let _ = self.provider.forget_onion_service(&self.nickname);
-    }
-}
-
 async fn online_host_task(
     code: RoomCode,
     options: OnlineOptions,
@@ -598,17 +586,9 @@ async fn online_host_task(
         .send(SessionEvent::Progress(ProgressStep::Publishing))
         .await;
     let k_pake = stretched.pake_secret();
-    let tunnel_auth = derive_tor_client_auth(&k_pake);
-    let nickname = onion_nickname();
-    let mut service = provider
-        .launch_onion_service_with_identity(&nickname, Some(&tunnel_auth), stretched.onion_seed())
-        .await?;
+    let mut service =
+        provider.launch_onion_service(stretched.onion_seed(), &derive_tor_client_key(&k_pake))?;
     drop(stretched);
-    // From here on, however the task ends, the identity leaves the keystore.
-    let retired = RetiredService {
-        provider: Arc::clone(&provider),
-        nickname,
-    };
     service.wait_for_address().await?;
     let host = OnlineHost {
         k_pake,
@@ -619,7 +599,6 @@ async fn online_host_task(
     host.run(
         service,
         phantom_net::tor_engine::OnionService::is_reachable,
-        move || drop(retired),
         event_tx,
         channels,
     )
@@ -637,12 +616,11 @@ struct OnlineHost {
 
 impl OnlineHost {
     /// Waits for the peer, opens the paths, retires the service and runs the
-    /// session. `retire` removes the service's identity.
+    /// session.
     async fn run<S: PathAcceptor>(
         self,
         mut service: S,
         reachable: impl Fn(&S) -> bool,
-        retire: impl FnOnce(),
         event_tx: mpsc::Sender<SessionEvent>,
         mut channels: SessionChannels,
     ) -> Result<(), SessionError> {
@@ -662,10 +640,9 @@ impl OnlineHost {
         )
         .await;
         // One-shot: once a peer is authenticated nobody else may even find the
-        // service. Stop it and wipe its identity before the conversation
-        // starts (or if it cannot start).
+        // service. This stops it and wipes its identity before the
+        // conversation starts (or if it cannot start).
         drop(service);
-        retire();
         let _ = event_tx.send(SessionEvent::ServiceRetired).await;
         run_authenticated(
             link?,
@@ -847,9 +824,7 @@ async fn online_join_task(
     let k_pake = stretched.pake_secret();
     let onion = onion_address_from_seed(stretched.onion_seed());
     drop(stretched);
-    let endpoint = OnionEndpoint::new(onion.as_str(), 80);
-    let tunnel_auth = derive_tor_client_auth(&k_pake);
-    provider.install_client_auth(&endpoint, &tunnel_auth.secret)?;
+    let host = provider.visit(&onion, &derive_tor_client_key(&k_pake))?;
 
     // The host may still be publishing its descriptor: retry for a while.
     let mut attempt = 1u32;
@@ -860,7 +835,7 @@ async fn online_join_task(
                 of: JOIN_ATTEMPTS,
             }))
             .await;
-        match provider.connect_stream(onion.as_str(), 80).await {
+        match host.connect().await {
             Ok(stream) => break stream,
             Err(error) if attempt >= JOIN_ATTEMPTS => return Err(error.into()),
             Err(_) => {
@@ -870,10 +845,9 @@ async fn online_join_task(
         }
     };
     let _ = event_tx.send(SessionEvent::PeerConnected).await;
-    let dialer = provider.dialer(onion.as_str(), 80);
     join_over(
-        Box::new(stream),
-        &dialer,
+        stream,
+        host,
         k_pake,
         options.gear,
         options.paths,
@@ -883,10 +857,11 @@ async fn online_join_task(
     .await
 }
 
-/// A code-only joiner that reached the host: everything after Tor.
+/// A code-only joiner that reached the host: everything after Tor. `host` is
+/// the way to it.
 async fn join_over(
     mut stream: BoxedPath,
-    dialer: &dyn PathDialer,
+    host: impl PathDialer,
     k_pake: Key,
     gear: MetronomeGear,
     paths: PathPolicy,
@@ -896,9 +871,11 @@ async fn join_over(
     let secrets = authenticate(&mut stream, &k_pake, TunnelRole::Responder).await?;
     // The key of the code has done its job.
     drop(k_pake);
-    let link = open_link(stream, &secrets, paths, PathSource::Dial(dialer), &event_tx).await?;
+    let link = open_link(stream, &secrets, paths, PathSource::Dial(&host), &event_tx).await;
+    // Nobody will look for the service again: this forgets how to.
+    drop(host);
     run_authenticated(
-        link,
+        link?,
         secrets,
         gear,
         TunnelRole::Responder,
@@ -943,10 +920,6 @@ async fn decoy_task(
     .await;
     peer_task.abort();
     result
-}
-
-fn onion_nickname() -> String {
-    format!("phantom-{:016x}", rand::random::<u64>())
 }
 
 /// Runs the bounded hybrid handshake on `stream`.
@@ -1004,7 +977,6 @@ async fn run_authenticated(
     // This key opens the first minute of the conversation: from here on each
     // part keeps only what it still needs.
     drop(secrets.root_key);
-    drop(secrets.tor_client_auth);
     let control_gate = gate.clone();
     let file_gate = gate.clone();
     let file_sender = sender.clone();

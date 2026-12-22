@@ -4,8 +4,8 @@
 //!
 //! 1. both people derive `K_pake` from the room code they share
 //!    ([`RoomCode::stretch`](crate::code::RoomCode::stretch));
-//! 2. `K_pake` deterministically derives the X25519 key used for Tor v3
-//!    `KS_tor_client_auth`;
+//! 2. `K_pake` also derives the X25519 key without which Tor does not let the
+//!    joiner find the onion service of the host ([`derive_tor_client_key`]);
 //! 3. the tunnel performs an ephemeral X25519 + ML-KEM-768 exchange
 //!    authenticated by a BLAKE3 MAC over the full transcript;
 //! 4. the initiator commits to a random nonce in its first message and opens
@@ -70,22 +70,10 @@ pub const SAS_EMOJI: [&str; 16] = [
     "🦊", "🐼", "🦉", "🐙", "🦁", "🐸", "🦄", "🐝", "🦋", "🐢", "🦕", "🐳", "🦔", "🐧", "🦎", "🐬",
 ];
 
-/// Deterministic Tor v3 client-auth X25519 keypair derived from `K_pake`.
-pub struct TorClientAuth {
-    /// Secret X25519 key.
-    pub secret: Key,
-    /// Public X25519 key.
-    pub public: [u8; 32],
-}
-
-/// Derives the deterministic Tor v3 client-auth keypair from `K_pake`.
+/// Secret X25519 key that lets the joiner find the onion service of the host.
 #[must_use]
-pub fn derive_tor_client_auth(k_pake: &[u8; 32]) -> TorClientAuth {
-    without_traces(|| {
-        let secret = Key::derive(KDF_CONTEXT_TOR_CLIENT_AUTH, &[k_pake]);
-        let public = pq::x25519_public(&secret);
-        TorClientAuth { secret, public }
-    })
+pub fn derive_tor_client_key(k_pake: &[u8; 32]) -> Key {
+    without_traces(|| Key::derive(KDF_CONTEXT_TOR_CLIENT_AUTH, &[k_pake]))
 }
 
 /// First handshake message (initiator -> responder).
@@ -138,7 +126,6 @@ pub struct ResponderState {
     root_key: Key,
     sas_commitment: [u8; 32],
     sas_nonce: [u8; SAS_NONCE_LEN],
-    tor_client_auth: TorClientAuth,
 }
 
 /// Shared handshake output.
@@ -147,8 +134,6 @@ pub struct HandshakeSecrets {
     pub root_key: Key,
     /// Human-verifiable SAS.
     pub sas: SasCode,
-    /// Tor v3 client-auth keypair.
-    pub tor_client_auth: TorClientAuth,
 }
 
 /// Six distinct emoji plus six digits derived from the handshake transcript.
@@ -273,7 +258,6 @@ pub fn handshake_responder_respond(
             root_key: derive_root_key(k_pake, &x_shared, &mlkem_shared, init, &resp),
             sas_commitment: init.sas_commitment,
             sas_nonce,
-            tor_client_auth: derive_tor_client_auth(k_pake),
         };
         Ok((state, resp))
     })
@@ -292,7 +276,6 @@ pub fn handshake_responder_finish(
     Ok(HandshakeSecrets {
         root_key: state.root_key,
         sas,
-        tor_client_auth: state.tor_client_auth,
     })
 }
 
@@ -323,7 +306,6 @@ pub fn handshake_initiator_finish(
         let secrets = HandshakeSecrets {
             sas: derive_sas(&root_key, &sas_nonce, &resp.sas_nonce),
             root_key,
-            tor_client_auth: derive_tor_client_auth(&k_pake),
         };
         let reveal = HandshakeReveal {
             sas_nonce: *sas_nonce,
@@ -558,16 +540,6 @@ mod tests {
     }
 
     #[test]
-    fn tor_client_auth_is_deterministic() {
-        let key = [0x21u8; 32];
-        let first = derive_tor_client_auth(&key);
-        let second = derive_tor_client_auth(&key);
-        assert_eq!(first.public, second.public);
-        assert_eq!(&*first.secret, &*second.secret);
-        assert_ne!(first.public, [0u8; 32]);
-    }
-
-    #[test]
     fn handshake_matches_the_independent_reference() {
         use ml_kem::{DecapsulationKey, MlKem768};
 
@@ -603,7 +575,7 @@ mod tests {
         assert_eq!(sas.emoji().concat(), vectors::text("handshake.sas_emoji"));
         assert_eq!(sas.digits_string(), vectors::text("handshake.sas_digits"));
         assert_eq!(
-            derive_tor_client_auth(&k_pake).public,
+            pq::x25519_public(&derive_tor_client_key(&k_pake)),
             vectors::array("handshake.tor_auth_public")
         );
     }

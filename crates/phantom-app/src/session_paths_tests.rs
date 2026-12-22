@@ -102,6 +102,22 @@ impl PathDialer for Circuits {
     }
 }
 
+/// What the joiner reaches the service with, until it drops it.
+struct WayIn(Arc<Circuits>, Arc<AtomicBool>);
+
+#[async_trait]
+impl PathDialer for WayIn {
+    async fn dial_path(&self) -> Result<BoxedPath, NetError> {
+        self.0.dial_path().await
+    }
+}
+
+impl Drop for WayIn {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::Release);
+    }
+}
+
 pub(super) struct Room {
     pub(super) host: SessionHandle,
     pub(super) host_rx: mpsc::Receiver<SessionEvent>,
@@ -109,7 +125,8 @@ pub(super) struct Room {
     pub(super) joiner_rx: mpsc::Receiver<SessionEvent>,
     circuits: Arc<Circuits>,
     pub(super) stopped: Arc<AtomicBool>,
-    retired: Arc<AtomicBool>,
+    /// The joiner has given up the way to the service.
+    left: Arc<AtomicBool>,
 }
 
 fn handle(run: impl FnOnce(SessionChannels) -> JoinHandle<()>) -> SessionHandle {
@@ -146,7 +163,7 @@ fn build(
 ) -> Room {
     let (service_tx, incoming) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
-    let retired = Arc::new(AtomicBool::new(false));
+    let left = Arc::new(AtomicBool::new(false));
     let service = Service {
         incoming,
         reachable: Arc::new(AtomicBool::new(true)),
@@ -159,7 +176,6 @@ fn build(
     });
     let (host_tx, host_rx) = mpsc::channel(256);
     let (joiner_tx, joiner_rx) = mpsc::channel(256);
-    let retire = Arc::clone(&retired);
     let host = handle(|channels| {
         tokio::spawn(async move {
             let host = OnlineHost {
@@ -172,7 +188,6 @@ fn build(
                 .run(
                     service,
                     |service| service.reachable.load(Ordering::Acquire),
-                    move || retire.store(true, Ordering::Release),
                     host_tx.clone(),
                     channels,
                 )
@@ -183,12 +198,12 @@ fn build(
         })
     });
     let first = circuits.connect();
-    let dialer = Arc::clone(&circuits);
+    let way = WayIn(Arc::clone(&circuits), Arc::clone(&left));
     let joiner = handle(|channels| {
         tokio::spawn(async move {
             let result = join_over(
                 Box::new(first),
-                &*dialer,
+                way,
                 Key::new(&joiner_key),
                 MetronomeGear::Burst,
                 joiner_policy,
@@ -210,7 +225,7 @@ fn build(
         joiner_rx,
         circuits,
         stopped,
-        retired,
+        left,
     }
 }
 
@@ -309,7 +324,7 @@ async fn a_session_runs_over_three_paths_and_survives_a_loss() {
     ))
     .is_some());
     assert!(room.stopped.load(Ordering::Acquire));
-    assert!(room.retired.load(Ordering::Acquire));
+    assert!(room.left.load(Ordering::Acquire));
 
     room.talk("prima").await;
     room.circuits.cut(0);
@@ -405,7 +420,7 @@ async fn no_silent_fallback_to_one_path() {
         assert!(position(&seen, is_sas).is_none());
     }
     assert!(room.stopped.load(Ordering::Acquire));
-    assert!(room.retired.load(Ordering::Acquire));
+    assert!(room.left.load(Ordering::Acquire));
 }
 
 /// The code expires, wrong codes are refused, and a peer that arrives before

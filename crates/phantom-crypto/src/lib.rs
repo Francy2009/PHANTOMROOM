@@ -34,7 +34,6 @@ mod vectors;
 pub use code::{CodeError, RoomCode};
 pub use handshake::{
     HandshakeError, HandshakeInit, HandshakeResp, HandshakeReveal, HandshakeSecrets, SasCode,
-    TorClientAuth,
 };
 pub use key::Key;
 pub use pq_ratchet::{

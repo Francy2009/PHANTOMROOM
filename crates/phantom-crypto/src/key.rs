@@ -113,7 +113,7 @@ impl std::fmt::Debug for Key {
 
 /// Runs `work`, then wipes the part of the stack that it used: ciphers and key
 /// exchanges leave there what they were computing.
-pub(crate) fn without_traces<T>(work: impl FnOnce() -> T) -> T {
+pub fn without_traces<T>(work: impl FnOnce() -> T) -> T {
     /// More than a key exchange needs, also without optimisations.
     const DEPTH: usize = 128 * 1024;
 

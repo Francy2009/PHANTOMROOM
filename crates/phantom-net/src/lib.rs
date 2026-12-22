@@ -34,7 +34,7 @@ pub use multipath::{
     BoxedPath, MultipathStream, MultipathTunnel, PathAcceptor, PathDialer, PathStatus,
 };
 pub use tor_engine::{
-    onion_address_from_seed, ArtiTorProvider, OnionEndpoint, OnionService, RENDEZVOUS_TIMEOUT_SECS,
+    onion_address_from_seed, ArtiTorProvider, OnionClient, OnionService, RENDEZVOUS_TIMEOUT_SECS,
 };
 
 /// Network-layer failures shared by the transport, tunnel and decoy.

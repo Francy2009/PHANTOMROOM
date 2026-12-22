@@ -8,9 +8,9 @@ async fn tor_onion_service_roundtrip() {
     let provider = phantom_net::ArtiTorProvider::new()
         .await
         .expect("arti bootstrap");
+    let (seed, key) = (rand::random(), rand::random());
     let mut service = provider
-        .launch_onion_service("phantom-test", None)
-        .await
+        .launch_onion_service(&seed, &key)
         .expect("launch onion service");
     let address = service.wait_for_address().await.expect("onion address");
 
@@ -23,10 +23,8 @@ async fn tor_onion_service_roundtrip() {
         stream.flush().await.expect("flush");
     });
 
-    let mut stream = provider
-        .connect_stream(&address, 80)
-        .await
-        .expect("connect onion");
+    let visit = provider.visit(&address, &key).expect("way in");
+    let mut stream = visit.connect().await.expect("connect onion");
     stream.write_all(b"hello").await.expect("write hello");
     stream.flush().await.expect("flush hello");
     let mut response = [0u8; 5];

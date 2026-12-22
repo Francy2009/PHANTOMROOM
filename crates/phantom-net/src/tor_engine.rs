@@ -4,22 +4,23 @@
 //! directories, launches the onion service of the host and opens the circuits
 //! of the joiner.
 
-use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "test-network")]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use phantom_crypto::handshake::TorClientAuth;
+use phantom_crypto::key::without_traces;
 use safelog::DisplayRedacted;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tor_cell::relaycell::msg::Connected;
-use tor_hscrypto::pk::HsClientDescEncKey;
+use tor_hsclient::HsClientDescEncKeypairSpecifier;
+use tor_hscrypto::pk::{HsClientDescEncKey, HsClientDescEncKeypair};
 use tor_hsservice::config::restricted_discovery::HsClientNickname;
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
@@ -30,38 +31,33 @@ use crate::NetError;
 /// Time allowed to open a stream to an onion service.
 pub const RENDEZVOUS_TIMEOUT_SECS: u64 = 45;
 
-/// Address of an onion service.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OnionEndpoint {
-    /// Onion address, including `.onion`.
-    pub onion: String,
-    /// Virtual port.
-    pub port: u16,
-}
+/// Port of the services. It never leaves the encrypted circuits.
+const SERVICE_PORT: u16 = 80;
 
-impl OnionEndpoint {
-    /// Creates an endpoint.
-    #[must_use]
-    pub fn new(onion: impl Into<String>, port: u16) -> Self {
-        Self {
-            onion: onion.into(),
-            port,
-        }
-    }
-}
+type TorClient = arti_client::TorClient<tor_rtcompat::PreferredRuntime>;
 
 /// Builds the onion identity keypair deterministically derived from a seed.
 fn identity_keypair_from_seed(seed: &[u8; 32]) -> tor_hscrypto::pk::HsIdKeypair {
-    let keypair = tor_llcrypto::pk::ed25519::Keypair::from_bytes(seed);
-    let expanded = tor_llcrypto::pk::ed25519::ExpandedKeypair::from(&keypair);
-    tor_hscrypto::pk::HsIdKeypair::from(expanded)
+    without_traces(|| {
+        let keypair = tor_llcrypto::pk::ed25519::Keypair::from_bytes(seed);
+        let expanded = tor_llcrypto::pk::ed25519::ExpandedKeypair::from(&keypair);
+        tor_hscrypto::pk::HsIdKeypair::from(expanded)
+    })
+}
+
+/// The key pair of whoever may find a service, from its secret half.
+fn client_keypair(secret: &[u8; 32]) -> HsClientDescEncKeypair {
+    without_traces(|| {
+        let secret = tor_llcrypto::pk::curve25519::StaticSecret::from(*secret);
+        HsClientDescEncKeypair::from_secret_key(secret.into())
+    })
 }
 
 /// `.onion` address of the identity derived from `seed`.
 ///
-/// The host passes the same seed to
-/// [`ArtiTorProvider::launch_onion_service_with_identity`]; the joiner only
-/// needs this address, so peers meet on Tor with nothing but the room code.
+/// The host passes the same seed to [`ArtiTorProvider::launch_onion_service`];
+/// the joiner only needs this address, so peers meet on Tor with nothing but
+/// the room code.
 #[must_use]
 pub fn onion_address_from_seed(seed: &[u8; 32]) -> String {
     let keypair = identity_keypair_from_seed(seed);
@@ -70,12 +66,40 @@ pub fn onion_address_from_seed(seed: &[u8; 32]) -> String {
 }
 
 /// Hosted Arti onion service used for the peer tunnel.
+///
+/// Dropping it stops the service and removes its keys, so an identity derived
+/// from a code does not outlive its one-shot use. The streams accepted before
+/// stay open.
 pub struct OnionService {
     running: Arc<RunningOnionService>,
     requests: BoxStream<'static, StreamRequest>,
     /// Stream being accepted, kept here so that `accept` can be cancelled
     /// without losing it.
     accepting: Option<BoxFuture<'static, Option<BoxedPath>>>,
+    /// Last: the service stops before its keys go.
+    _keys: ServiceKeys,
+}
+
+/// What the service `nickname` has in the keystore of Arti, in RAM: identity,
+/// blinded identities, keys that sign the descriptors. Removed on drop.
+struct ServiceKeys {
+    client: Arc<TorClient>,
+    nickname: String,
+}
+
+impl Drop for ServiceKeys {
+    fn drop(&mut self) {
+        let Ok(keymgr) = self.client.keymgr() else {
+            return;
+        };
+        let of_this_service = format!("hss/{}/", self.nickname);
+        for entry in keymgr.list().into_iter().flatten().flatten() {
+            let path = entry.key_path().arti().map(ToString::to_string);
+            if path.is_some_and(|path| path.starts_with(&of_this_service)) {
+                let _ = keymgr.remove_entry(&entry);
+            }
+        }
+    }
 }
 
 impl OnionService {
@@ -134,38 +158,74 @@ impl PathAcceptor for OnionService {
     }
 }
 
-/// Opens additional paths to one onion service.
+/// The way to an onion service that only admits whoever has its key.
 ///
-/// Every call uses a new isolation token: Arti then fetches the descriptor
-/// and builds the introduction and rendezvous circuits again, sharing none of
-/// them with the other paths.
-pub struct OnionDialer<'a> {
+/// Arti takes the key from its keystore, in RAM: dropping this removes it. The
+/// streams already open are not affected.
+pub struct OnionClient<'a> {
     provider: &'a ArtiTorProvider,
-    endpoint: OnionEndpoint,
+    onion: String,
+    key: HsClientDescEncKeypairSpecifier,
+    /// Of the first path. Without it every stream of a `TorClient` may share
+    /// circuits, so a conversation and the background noise would be linkable
+    /// by the relays they have in common.
+    isolation: arti_client::IsolationToken,
 }
 
-#[async_trait]
-impl PathDialer for OnionDialer<'_> {
-    async fn dial_path(&self) -> Result<BoxedPath, NetError> {
+impl OnionClient<'_> {
+    /// Opens a stream to the service. The next attempts use what the previous
+    /// ones found out.
+    pub async fn connect(&self) -> Result<BoxedPath, NetError> {
+        self.connect_isolated(self.isolation).await
+    }
+
+    async fn connect_isolated(
+        &self,
+        isolation: arti_client::IsolationToken,
+    ) -> Result<BoxedPath, NetError> {
         let mut prefs = arti_client::StreamPrefs::new();
-        prefs.set_isolation(arti_client::IsolationToken::new());
+        prefs.set_isolation(isolation);
+        let address = (self.onion.as_str(), SERVICE_PORT);
+        let stream = tokio::time::timeout(
+            Duration::from_secs(RENDEZVOUS_TIMEOUT_SECS),
+            self.provider.client.connect_with_prefs(address, &prefs),
+        )
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|_| NetError::Unreachable)?;
+        #[cfg(all(feature = "test-network", target_os = "linux"))]
         self.provider
-            .connect_with(&self.endpoint, &prefs)
+            .circuits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(crate::test_network::relays(&stream));
+        Ok(Box::new(stream.compat()))
+    }
+}
+
+/// Every further path uses a new isolation token: Arti then fetches the
+/// descriptor and builds the introduction and rendezvous circuits again,
+/// sharing none of them with the other paths.
+#[async_trait]
+impl PathDialer for OnionClient<'_> {
+    async fn dial_path(&self) -> Result<BoxedPath, NetError> {
+        self.connect_isolated(arti_client::IsolationToken::new())
             .await
-            .map(|stream| Box::new(stream) as BoxedPath)
+    }
+}
+
+impl Drop for OnionClient<'_> {
+    fn drop(&mut self) {
+        if let Ok(keymgr) = self.provider.client.keymgr() {
+            let place = tor_keymgr::KeystoreSelector::Primary;
+            let _ = keymgr.remove::<HsClientDescEncKeypair>(&self.key, place);
+        }
     }
 }
 
 /// Real Arti transport with an ephemeral keystore and RAM-backed state.
 pub struct ArtiTorProvider {
-    client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
-    /// One `IsolationToken` per destination.
-    ///
-    /// Without it every stream of a `TorClient` may share circuits, so a
-    /// conversation and the background noise would be linkable by the relays
-    /// they have in common. One token per endpoint keeps them on separate
-    /// circuits.
-    isolation: Mutex<HashMap<OnionEndpoint, arti_client::IsolationToken>>,
+    client: Arc<TorClient>,
     /// Relays of every circuit opened towards an onion service.
     #[cfg(feature = "test-network")]
     circuits: Mutex<Vec<Vec<String>>>,
@@ -221,7 +281,6 @@ impl ArtiTorProvider {
             .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
         Ok(Self {
             client,
-            isolation: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-network")]
             circuits: Mutex::new(Vec::new()),
             _ram_dir: ram_dir,
@@ -247,7 +306,6 @@ impl ArtiTorProvider {
             .map_err(|_| NetError::TransportInit("arti client"))?;
         Ok(Self {
             client,
-            isolation: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-network")]
             circuits: Mutex::new(Vec::new()),
             _ram_dir: ram_dir,
@@ -316,183 +374,73 @@ impl ArtiTorProvider {
         ))
     }
 
-    /// Launches an onion service for the peer tunnel.
-    ///
-    /// When `client_auth` is supplied the service runs in Tor *restricted
-    /// discovery* mode: only clients holding the deterministic
-    /// `KS_hsc_desc_enc` key derived from the room code can even discover the
-    /// service. Unauthorized clients cannot reach the introduction points, so
-    /// they cannot occupy the single accept slot or exhaust the handshake
-    /// path.
-    pub async fn launch_onion_service(
-        &self,
-        nickname: &str,
-        client_auth: Option<&TorClientAuth>,
-    ) -> Result<OnionService, NetError> {
-        self.launch_onion_service_inner(nickname, client_auth, None)
-            .await
-    }
-
-    /// Launches the tunnel onion service with an identity derived from
+    /// Launches an onion service with the identity derived from
     /// `identity_seed` (see [`onion_address_from_seed`]).
     ///
-    /// The identity key lives only in the ephemeral (RAM) keystore.
-    pub async fn launch_onion_service_with_identity(
+    /// It runs in Tor's *restricted discovery* mode: only clients holding
+    /// `client_key`, derived from the room code too, can even discover the
+    /// service. The others cannot reach the introduction points, so they cannot
+    /// occupy the single accept slot or exhaust the handshake path.
+    pub fn launch_onion_service(
         &self,
-        nickname: &str,
-        client_auth: Option<&TorClientAuth>,
         identity_seed: &[u8; 32],
+        client_key: &[u8; 32],
     ) -> Result<OnionService, NetError> {
-        self.launch_onion_service_inner(nickname, client_auth, Some(identity_seed))
-            .await
-    }
-
-    async fn launch_onion_service_inner(
-        &self,
-        nickname: &str,
-        client_auth: Option<&TorClientAuth>,
-        identity_seed: Option<&[u8; 32]>,
-    ) -> Result<OnionService, NetError> {
-        let nickname = HsNickname::new(nickname.to_owned())
+        // A name in the state directory, which nobody else sees.
+        let name = format!("phantom-{:016x}", rand::random::<u64>());
+        let nickname = HsNickname::new(name.clone())
             .map_err(|_| NetError::TransportInit("invalid onion nickname"))?;
+        let client_nickname: HsClientNickname = "phantomroom"
+            .parse()
+            .map_err(|_| NetError::TransportInit("invalid client auth nickname"))?;
         let mut builder = OnionServiceConfigBuilder::default();
         builder.nickname(nickname);
-        if let Some(client_auth) = client_auth {
-            let client_nickname: HsClientNickname = "phantomroom"
-                .parse()
-                .map_err(|_| NetError::TransportInit("invalid client auth nickname"))?;
-            let secret: tor_llcrypto::pk::curve25519::StaticSecret = (*client_auth.secret).into();
-            let secret: tor_hscrypto::pk::HsClientDescEncSecretKey = secret.into();
-            let keypair = tor_hscrypto::pk::HsClientDescEncKeypair::from_secret_key(secret);
-            let restricted = builder.restricted_discovery();
-            restricted.enabled(true);
-            restricted
-                .static_keys()
-                .access()
-                .push((client_nickname, HsClientDescEncKey::from(&keypair)));
-        }
+        let restricted = builder.restricted_discovery();
+        restricted.enabled(true);
+        restricted.static_keys().access().push((
+            client_nickname,
+            HsClientDescEncKey::from(&client_keypair(client_key)),
+        ));
         let config = builder
             .build()
             .map_err(|_| NetError::TransportInit("onion service config"))?;
-        let launch_error = |_| NetError::TransportInit("launch onion service");
-        let (running, requests): (Arc<RunningOnionService>, BoxStream<'static, StreamRequest>) =
-            match identity_seed {
-                Some(seed) => {
-                    let Some((running, requests)) = self
-                        .client
-                        .launch_onion_service_with_hsid(config, identity_keypair_from_seed(seed))
-                        .map_err(launch_error)?
-                    else {
-                        return Err(NetError::TransportInit("onion service disabled"));
-                    };
-                    (running, Box::pin(handle_rend_requests(requests)))
-                }
-                None => {
-                    let Some((running, requests)) = self
-                        .client
-                        .launch_onion_service(config)
-                        .map_err(launch_error)?
-                    else {
-                        return Err(NetError::TransportInit("onion service disabled"));
-                    };
-                    (running, Box::pin(handle_rend_requests(requests)))
-                }
-            };
+        // Before the launch, which may fail after storing the identity.
+        let keys = ServiceKeys {
+            client: Arc::clone(&self.client),
+            nickname: name,
+        };
+        let (running, requests) = self
+            .client
+            .launch_onion_service_with_hsid(config, identity_keypair_from_seed(identity_seed))
+            .map_err(|_| NetError::TransportInit("launch onion service"))?
+            .ok_or(NetError::TransportInit("onion service disabled"))?;
         Ok(OnionService {
             running,
-            requests,
+            requests: Box::pin(handle_rend_requests(requests)),
             accepting: None,
+            _keys: keys,
         })
     }
 
-    /// Removes every key the onion service `nickname` left in the in-RAM
-    /// keystore (identity, blinded identities, descriptor signing keys).
-    ///
-    /// Call it after the service handle has been dropped, so a code-derived
-    /// identity does not outlive its one-shot use. Returns how many entries
-    /// were removed.
-    pub fn forget_onion_service(&self, nickname: &str) -> Result<usize, NetError> {
-        let keymgr = self
-            .client
+    /// Prepares to reach the service at `onion`, which admits whoever has
+    /// `client_key`.
+    pub fn visit(&self, onion: &str, client_key: &[u8; 32]) -> Result<OnionClient<'_>, NetError> {
+        let id: tor_hscrypto::pk::HsId = onion
+            .parse()
+            .map_err(|_| NetError::TransportInit("invalid onion id"))?;
+        let key = HsClientDescEncKeypairSpecifier::new(id);
+        let place = tor_keymgr::KeystoreSelector::Primary;
+        self.client
             .keymgr()
-            .map_err(|_| NetError::TransportInit("keymgr unavailable"))?;
-        let needle = format!("hss/{nickname}/");
-        let entries = keymgr
-            .list()
-            .map_err(|_| NetError::TransportInit("keystore listing"))?;
-        let mut removed = 0usize;
-        for entry in entries.into_iter().flatten() {
-            let matches = entry
-                .key_path()
-                .arti()
-                .is_some_and(|path| path.to_string().starts_with(&needle));
-            if matches
-                && keymgr
-                    .remove_entry(&entry)
-                    .map_err(|_| NetError::TransportInit("keystore removal"))?
-                    .is_some()
-            {
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    }
-
-    /// Returns the isolation token for `endpoint`, creating it on first use.
-    fn isolation_for(&self, endpoint: &OnionEndpoint) -> arti_client::IsolationToken {
-        let mut map = self
-            .isolation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *map.entry(endpoint.clone())
-            .or_insert_with(arti_client::IsolationToken::new)
-    }
-
-    fn stream_prefs(&self, endpoint: &OnionEndpoint) -> arti_client::StreamPrefs {
-        let mut prefs = arti_client::StreamPrefs::new();
-        prefs.set_isolation(self.isolation_for(endpoint));
-        prefs
-    }
-
-    /// Opens a stream to an onion service.
-    pub async fn connect_stream(
-        &self,
-        onion: &str,
-        port: u16,
-    ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
-        let endpoint = OnionEndpoint::new(onion, port);
-        let prefs = self.stream_prefs(&endpoint);
-        self.connect_with(&endpoint, &prefs).await
-    }
-
-    /// Opens further paths to the same service, each on its own circuits.
-    #[must_use]
-    pub fn dialer(&self, onion: &str, port: u16) -> OnionDialer<'_> {
-        OnionDialer {
+            .map_err(|_| NetError::TransportInit("keymgr unavailable"))?
+            .insert(client_keypair(client_key), &key, place, true)
+            .map_err(|_| NetError::TransportInit("client auth insertion"))?;
+        Ok(OnionClient {
             provider: self,
-            endpoint: OnionEndpoint::new(onion, port),
-        }
-    }
-
-    async fn connect_with(
-        &self,
-        endpoint: &OnionEndpoint,
-        prefs: &arti_client::StreamPrefs,
-    ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
-        let stream = tokio::time::timeout(
-            Duration::from_secs(RENDEZVOUS_TIMEOUT_SECS),
-            self.client
-                .connect_with_prefs((endpoint.onion.as_str(), endpoint.port), prefs),
-        )
-        .await
-        .map_err(|_| NetError::Timeout)?
-        .map_err(|_| NetError::Unreachable)?;
-        #[cfg(all(feature = "test-network", target_os = "linux"))]
-        self.circuits
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(crate::test_network::relays(&stream));
-        Ok(stream.compat())
+            onion: onion.to_owned(),
+            key,
+            isolation: arti_client::IsolationToken::new(),
+        })
     }
 
     /// Relays (guard first, rendezvous point last) of every circuit opened
@@ -505,33 +453,6 @@ impl ArtiTorProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
-
-    /// Installs a deterministic `KS_tor_client_auth` key for an onion service.
-    pub fn install_client_auth(
-        &self,
-        endpoint: &OnionEndpoint,
-        secret: &[u8; 32],
-    ) -> Result<(), NetError> {
-        let hs_id: tor_hscrypto::pk::HsId = endpoint
-            .onion
-            .parse()
-            .map_err(|_| NetError::TransportInit("invalid onion id"))?;
-        let secret: tor_llcrypto::pk::curve25519::StaticSecret = (*secret).into();
-        let secret: tor_hscrypto::pk::HsClientDescEncSecretKey = secret.into();
-        let keypair = tor_hscrypto::pk::HsClientDescEncKeypair::from_secret_key(secret);
-        let specifier = tor_hsclient::HsClientDescEncKeypairSpecifier::new(hs_id);
-        self.client
-            .keymgr()
-            .map_err(|_| NetError::TransportInit("keymgr unavailable"))?
-            .insert(
-                keypair,
-                &specifier,
-                tor_keymgr::KeystoreSelector::Primary,
-                true,
-            )
-            .map_err(|_| NetError::TransportInit("client auth insertion"))?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -539,6 +460,7 @@ mod identity_tests {
     use super::*;
     use crate::vectors;
 
+    /// The keys of one room, on both sides, do not outlive their use.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn launched_identity_matches_derived_address_and_is_forgotten() {
@@ -548,20 +470,26 @@ mod identity_tests {
         let provider = ArtiTorProvider::new_unbootstrapped(None)
             .await
             .expect("offline arti client");
-        let seed = [42u8; 32];
-        let auth = phantom_crypto::handshake::derive_tor_client_auth(&[9u8; 32]);
-        let nickname = "phantom-test-identity";
-        let mut service = provider
-            .launch_onion_service_with_identity(nickname, Some(&auth), &seed)
-            .await
-            .expect("launch");
+        let stored = |what: &str| {
+            let entries = provider.client.keymgr().expect("keystore").list();
+            let entries = entries.expect("keys").into_iter().flatten();
+            entries
+                .filter_map(|entry| entry.key_path().arti().map(ToString::to_string))
+                .any(|path| path.contains(what))
+        };
+        let (seed, key) = ([42u8; 32], [9u8; 32]);
+
+        let mut service = provider.launch_onion_service(&seed, &key).expect("launch");
         let address = service.wait_for_address().await.expect("address");
         assert_eq!(address, onion_address_from_seed(&seed));
+        assert!(stored("ks_hs_id"));
         drop(service);
+        assert!(!stored("ks_hs_id"), "identity of the host");
 
-        let removed = provider.forget_onion_service(nickname).expect("forget");
-        assert!(removed >= 1, "the identity key must be removed");
-        assert_eq!(provider.forget_onion_service(nickname).expect("forget"), 0);
+        let visit = provider.visit(&address, &key).expect("way in");
+        assert!(stored("ks_hsc_desc_enc"));
+        drop(visit);
+        assert!(!stored("ks_hsc_desc_enc"), "key of the joiner");
     }
 
     /// Arti accepts mandatory bridges behind an unmanaged transport (the

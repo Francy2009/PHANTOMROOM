@@ -36,10 +36,6 @@ fn full_host_joiner_simulation() {
     assert!(secrets_a.sas.ct_eq(&secrets_b.sas));
     assert_eq!(secrets_a.sas.emoji(), secrets_b.sas.emoji());
     assert_eq!(secrets_a.sas.digits_string(), secrets_b.sas.digits_string());
-    assert_eq!(
-        secrets_a.tor_client_auth.public,
-        secrets_b.tor_client_auth.public
-    );
 
     let emoji = secrets_a.sas.emoji();
     let unique: HashSet<&str> = emoji.iter().copied().collect();
