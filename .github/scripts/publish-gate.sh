@@ -23,7 +23,6 @@ CRATES=(
   phantom-crypto
   phantom-tripwire
   phantom-wasm-cdr
-  phantom-mailboxd
   phantom-net
   phantom-app
 )
@@ -66,7 +65,7 @@ while IFS= read -r manifest; do
     [ -z "$line" ] && continue
     check_line "$manifest" "$line"
   done < <(grep -E '^phantom-[a-z-]+ = \{ path = ' "$manifest")
-done < <(find crates relay -name Cargo.toml -print \
+done < <(find crates -name Cargo.toml -print \
   | xargs grep -lE '^phantom-[a-z-]+ = \{ path = ' 2>/dev/null)
 
 if [ "$manifest_failed" -ne 0 ]; then

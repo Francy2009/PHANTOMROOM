@@ -13,7 +13,6 @@ members = [
     "crates/phantom-net",
     "crates/phantom-tripwire",
     "crates/phantom-app",
-    "relay/phantom-mailboxd",
 ]
 # The CDR guest is a freestanding `no_std` wasm32 module with its own workspace.
 exclude = ["wasm-guests/cdr-guest", "fuzz"]
@@ -74,7 +73,6 @@ tor-cell = "0.49"
 rustls = { version = "0.23", features = ["ring"] }
 
 # ---- Cryptography --------------------------------------------------------------
-spake2 = "0.4"
 x25519-dalek = { version = "3.0", features = ["zeroize", "static_secrets", "getrandom"] }
 ml-kem = { version = "0.3", features = ["zeroize", "getrandom"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
@@ -128,7 +126,6 @@ serde = { version = "1.0", default-features = false, features = [
 phantom-mem = { path = "crates/phantom-mem", version = "3.0.5" }
 phantom-crypto = { path = "crates/phantom-crypto", version = "3.0.5" }
 phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.0.5" }
-phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.0.5" }
 phantom-net = { path = "crates/phantom-net", version = "3.0.5" }
 phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.0.5" }
 

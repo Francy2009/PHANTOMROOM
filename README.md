@@ -106,15 +106,15 @@ network), to try the interface. `phantom --help` lists the options.
                                               |
 +---------------------------------------------v----------------------------------------------+
 | phantom-net: Arti (RAM) | code-derived onion | Isochronous 4096B CBR | 3 paths | Decoy Loop|
-+------+------------------+----------------------+----------------------+-------------------+
-       |                  |                      |                      |
- phantom-crypto     phantom-mailboxd      phantom-wasm-cdr       phantom-tripwire
- SPAKE2 / PoW       RAM relay             wasmi CDR guest        USB diff / clipboard
- Shamir 2-of-3      10k slots / 2KB       PNG/JPEG/WebP          PanicTrigger / scrub
- ML-KEM-768         TTL 120s              text ANSI/bidi         dead-man switch
- PQ Double Ratchet  PoW-gated writes      fuel + 64MB cap
-       |                  |                      |                      |
-+------v------------------v----------------------v----------------------v-------------------+
++------+-----------------------------------------+----------------------+-------------------+
+       |                                         |                      |
+ phantom-crypto                           phantom-wasm-cdr       phantom-tripwire
+ room codes / Argon2id                    wasmi CDR guest        USB diff / clipboard
+ Shamir 2-of-3                            PNG/JPEG/WebP          PanicTrigger / scrub
+ ML-KEM-768 + X25519                      text ANSI/bidi         dead-man switch
+ PQ Double Ratchet                        fuel + 64MB cap
+       |                                         |                      |
++------v-----------------------------------------v----------------------v-------------------+
 | phantom-mem: SecretVec (memfd_secret/mlock/guard pages) | RamVault | Landlock | Seccomp   |
 +--------------------------------------------------------------------------------------------+
 ```
@@ -215,7 +215,8 @@ everything on your own machine.
   pixels; EXIF/GPS/XMP/ICC/comments are discarded.
 - **Terminal/text injection:** ANSI/OSC/CSI and Unicode bidi overrides are
   removed from documents.
-- **MITM pairing:** SPAKE2 + ML-KEM-768 + X25519 with a blocking
+- **MITM pairing:** a key derived from the room code (Argon2id) authenticates an
+  ML-KEM-768 + X25519 exchange, followed by a blocking
   six-emoji/six-digit SAS that both people must compare out of band.
 - **Quantum harvest-now-decrypt-later:** hybrid X25519 + ML-KEM-768 and a
   continuous PQ double ratchet with periodic re-encapsulation.
@@ -292,13 +293,6 @@ signature, below, says who built it.
 Windows and macOS) the app refuses to go online instead of writing Tor state to
 disk; only the practice room works.
 
-## Parts not used by the app
-
-`relay/phantom-mailboxd` and the mailbox client in `phantom-net` (three blind
-mailboxes, Shamir 2-of-3, writes paid with proof of work) were the rendezvous
-of the first versions. The code-only rendezvous replaced them. They are still
-compiled and tested, but no program of this repository connects to a mailbox.
-
 ## Reproducible releases
 
 `.github/workflows/reproducible-release.yml` audits both dependency lockfiles
@@ -332,8 +326,8 @@ any kind. You are responsible for how you use it.
 - **Not a tool for illegal activity.** The project is designed for lawful
   privacy, research and testing. Do not use it to harass, defraud, access
   systems without authorization, or violate any applicable law.
-- **No operator, no collection.** This repository does not operate relays,
-  mailboxes or onion services for you; if you run them, you are the operator
+- **No operator, no collection.** This repository does not operate relays
+  or onion services for you; if you run them, you are the operator
   and are responsible for their compliance.
 - **High-risk users** (journalists, activists, researchers, etc.) should
   consult a qualified lawyer and use a hardened operating system (Tails,

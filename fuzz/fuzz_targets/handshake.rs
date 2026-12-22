@@ -9,20 +9,19 @@ use libfuzzer_sys::arbitrary::{self, Arbitrary};
 use libfuzzer_sys::fuzz_target;
 use phantom_crypto::handshake::{
     handshake_initiator_finish, handshake_initiator_start, handshake_responder_finish,
-    handshake_responder_respond, pake_finish, pake_start_a, pake_start_b, HandshakeInit,
-    HandshakeResp, HandshakeReveal, KDF_CONTEXT_TRANSCRIPT_MAC,
+    handshake_responder_respond, HandshakeInit, HandshakeResp, HandshakeReveal,
+    KDF_CONTEXT_TRANSCRIPT_MAC,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
 const K_PAKE: [u8; 32] = [0x4B; 32];
 
 #[derive(Debug, Arbitrary)]
-struct Script<'a> {
+struct Script {
     knows_the_code: bool,
     init: Vec<Edit>,
     resp: Vec<Edit>,
     reveal: Vec<Edit>,
-    pake: &'a [u8],
 }
 
 #[derive(Debug, Arbitrary)]
@@ -126,18 +125,6 @@ fn run(script: &Script) -> Option<()> {
     Some(())
 }
 
-/// The first exchange, on the mailboxes, with a message of the attacker.
-fn pake(message: &[u8]) {
-    let secret = [7; 32];
-    let (host, _) = pake_start_a(&secret, b"host", b"joiner");
-    let (joiner, _) = pake_start_b(&secret, b"host", b"joiner");
-    let host = pake_finish(host, message);
-    let joiner = pake_finish(joiner, message);
-    // The first byte says who wrote it: it cannot be good for both.
-    assert!(host.is_err() || joiner.is_err());
-}
-
 fuzz_target!(|script: Script| {
-    pake(script.pake);
     run(&script);
 });

@@ -29,7 +29,7 @@ grep -nE '^name = "(wgpu|wry|tauri|webkit2gtk|cranelift|wasmtime)"' \
 # no_std macro shim whose `#[no_mangle]` export contains no `unsafe` block (see
 # its module docs); the crate itself forbids unsafe_code.
 grep -RIn --include='*.rs' -E '\bunsafe[[:space:]]*(\{|\(|\[|fn|impl|trait|extern|mod|static|opaque|auto)|#\[unsafe\(|#\[no_mangle\]' \
-  crates relay wasm-guests \
+  crates wasm-guests \
   | grep -v '^crates/phantom-mem/' \
   | grep -v '^wasm-guests/cdr-guest-abi/' \
   | rule "unsafe code only in phantom-mem"
@@ -41,7 +41,7 @@ grep -RIn --include='*.rs' -E '\bunsafe[[:space:]]*(\{|\(|\[|fn|impl|trait|exter
 #   RAM-backed /dev/shm for Arti state/cache (fails closed when /dev/shm is
 #   absent).
 grep -RInE 'File::create|OpenOptions::new\(\)\.write\(true\)|std::env::temp_dir|std::fs::write|tokio::fs::(write|copy|rename|create_dir)|std::fs::(copy|rename|create_dir|hard_link|soft_link|set_permissions)' \
-  --include='*.rs' --exclude='*_tests.rs' crates relay wasm-guests \
+  --include='*.rs' --exclude='*_tests.rs' crates wasm-guests \
   | grep -v '^crates/phantom-mem/' \
   | grep -v '^crates/phantom-wasm-cdr/build.rs' \
   | grep -v '^crates/phantom-net/src/tor_engine.rs' \

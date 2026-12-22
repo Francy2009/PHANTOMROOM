@@ -31,7 +31,7 @@ use phantom_net::file_transfer::{is_bidi_control, peer_stream};
 use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
     onion_address_from_seed, ArtiTorProvider, BoxedPath, DecoyPeerActor, FileTransfer,
-    IsochronousTunnel, MailboxEndpoint, MetronomeGear, MultipathTunnel, NetError, PathAcceptor,
+    IsochronousTunnel, MetronomeGear, MultipathTunnel, NetError, OnionEndpoint, PathAcceptor,
     PathDialer, PathStatus, TunnelConfig, TunnelReceiver, TunnelRole, TunnelSender,
     FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
@@ -380,7 +380,7 @@ impl SessionHandle {
     /// and the service runs in restricted discovery mode with the derived
     /// client-auth key. Whoever types the same code can compute the address
     /// and reach the service; nobody else can even fetch its descriptor. No IP
-    /// address, mailbox or join string is exchanged.
+    /// address or server is exchanged.
     ///
     /// The code expires after [`CODE_TTL`] without an authenticated peer, and
     /// the service is one-shot: it is stopped and its identity removed from
@@ -815,7 +815,7 @@ async fn online_join_task(
     let k_pake = stretched.pake_secret();
     let onion = onion_address_from_seed(stretched.onion_seed());
     drop(stretched);
-    let endpoint = MailboxEndpoint::new(onion.as_str(), 80);
+    let endpoint = OnionEndpoint::new(onion.as_str(), 80);
     let tunnel_auth = derive_tor_client_auth(&k_pake);
     provider.install_client_auth(&endpoint, &tunnel_auth.secret)?;
 

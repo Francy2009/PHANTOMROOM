@@ -3,15 +3,11 @@
 //! Network layer of PHANTOMROOM:
 //!
 //! * [`cell`] — the universal exact-4096-byte wire cell;
-//! * [`tor_engine`] — ephemeral in-RAM Arti transport plus a deterministic
-//!   in-memory provider for offline tests;
-//! * [`quorum_rv`] — parallel quorum rendezvous over three blind mailboxes;
+//! * [`tor_engine`] — ephemeral in-RAM Arti transport;
 //! * [`isochronous`] — constant-rate pull-based 4096-byte tunnel;
 //! * [`multipath`] — the same tunnel over three circuits, two of which are
 //!   enough;
 //! * [`decoy_loop`] — plausible-deniability decoy peer.
-//!
-//! The implementation of the transport and tunnel lands in Steps 4 and 5.
 #![forbid(unsafe_code)]
 
 pub mod cell;
@@ -20,8 +16,6 @@ pub mod file_transfer;
 pub mod isochronous;
 pub mod multipath;
 pub mod pluggable;
-pub mod quorum_rv;
-pub mod tcp_transport;
 #[cfg(all(feature = "test-network", target_os = "linux"))]
 mod test_network;
 pub mod tor_engine;
@@ -46,15 +40,11 @@ pub use isochronous::{
 pub use multipath::{
     BoxedPath, MultipathStream, MultipathTunnel, PathAcceptor, PathDialer, PathStatus,
 };
-pub use quorum_rv::{validate_mailbox_endpoints, QuorumConfig, QuorumRendezvous, RendezvousResult};
-pub use tcp_transport::{RoutingTransportProvider, TcpTransportProvider};
 pub use tor_engine::{
-    is_valid_mailbox_host, onion_address_from_seed, ArtiTorProvider, MailboxEndpoint, MockFault,
-    MockMemoryTorProvider, OnionService, TransportProvider, MAX_MAILBOX_PAYLOAD, QUORUM_SIZE,
-    QUORUM_THRESHOLD, RENDEZVOUS_TIMEOUT_SECS,
+    onion_address_from_seed, ArtiTorProvider, OnionEndpoint, OnionService, RENDEZVOUS_TIMEOUT_SECS,
 };
 
-/// Network-layer failures shared by the transport, rendezvous, tunnel and decoy.
+/// Network-layer failures shared by the transport, tunnel and decoy.
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
     #[error("transport initialisation failed: {0}")]
@@ -63,14 +53,8 @@ pub enum NetError {
     Unreachable,
     #[error("transport request timed out")]
     Timeout,
-    #[error("mailbox payload exceeds the 2 KiB limit")]
-    MailboxPayloadTooLarge,
     #[error("malformed transport frame")]
     MalformedFrame,
-    #[error("mailbox rejected request: {0}")]
-    MailboxRejected(&'static str),
-    #[error("proof-of-work failed")]
-    PowFailed,
     #[error("ratchet failure")]
     RatchetFailed,
     #[error("CDR rejected file")]
@@ -83,14 +67,6 @@ pub enum NetError {
     CellInvalidLength { expected: usize, got: usize },
     #[error("unknown cell type 0x{0:02X}")]
     UnknownCellType(u8),
-    #[error("quorum not reached: only {0} coherent replies")]
-    QuorumNotReached(usize),
-    #[error("rendezvous PAKE failed")]
-    PakeFailed,
-    #[error("rendezvous share reconstruction failed")]
-    ReconstructionFailed,
-    #[error("reconstructed rendezvous descriptor is invalid")]
-    InvalidDescriptor,
     #[error("tunnel transport closed")]
     Closed,
     #[error("tunnel backpressure deadline exceeded")]
@@ -107,8 +83,4 @@ pub enum NetError {
     PathRejected,
     #[error("fewer than two paths could be opened")]
     TooFewPaths,
-    #[error("decoy actor could not be started")]
-    DecoyStartFailed,
-    #[error("decoy endpoint closed")]
-    DecoyClosed,
 }

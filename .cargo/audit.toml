@@ -32,20 +32,6 @@ ignore = [
     # ECDSA keys — onion service identity is ed25519 and stays in RAM.
     # Blocked on arti upgrading the ssh-key fork to crypto-bigint 0.7.6.
     "RUSTSEC-2026-0387",
-
-    # curve25519-dalek 4.1.3: wrong scalar multiplication in the AVX-512
-    # backend. Patched only in 5.1.0, which the 5.x copy in the lockfile
-    # already uses; 4.1.3 remains solely through `spake2` 0.4.0 (no stable
-    # spake2 release on dalek 5 yet, only 0.5.0-pre.0).
-    #
-    # Not reachable: for 4.0.0-4.1.3 the AVX-512 backend is selected only
-    # when the crate is compiled with a *nightly* rustc. Releases and CI are
-    # built with the pinned stable toolchain (reproducible-release.yml) and
-    # the repository sets no `curve25519_dalek_backend` cfg, so the serial /
-    # AVX2 backends are used. The fuzzing (fuzz/, never released) needs a
-    # nightly compiler and selects the serial backend by hand, in
-    # .github/scripts/fuzz.sh. Remove when spake2 moves to curve25519-dalek 5.
-    "RUSTSEC-2026-0620",
 ]
 
 # Unmaintained/yanked crates are reported but do not fail the build. The

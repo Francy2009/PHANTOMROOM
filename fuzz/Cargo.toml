@@ -16,7 +16,6 @@ cargo-fuzz = true
 libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 phantom-app = { path = "../crates/phantom-app" }
 phantom-crypto = { path = "../crates/phantom-crypto" }
-phantom-mailboxd = { path = "../relay/phantom-mailboxd" }
 phantom-net = { path = "../crates/phantom-net" }
 phantom-wasm-cdr = { path = "../crates/phantom-wasm-cdr" }
 cdr-guest = { path = "../wasm-guests/cdr-guest" }
@@ -26,7 +25,7 @@ postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "rt", "test-util", "time"] }
 
-# Checks stay on; no debug information beyond line numbers, or the eight
+# Checks stay on; no debug information beyond line numbers, or the seven
 # binaries would fill the disk of a CI machine.
 [profile.release]
 debug = "line-tables-only"
@@ -82,13 +81,6 @@ bench = false
 [[bin]]
 name = "images"
 path = "fuzz_targets/images.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "mailbox"
-path = "fuzz_targets/mailbox.rs"
 test = false
 doc = false
 bench = false

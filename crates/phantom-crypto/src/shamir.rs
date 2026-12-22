@@ -1,10 +1,9 @@
-//! Authenticated Shamir secret sharing (2-of-3) over GF(256).
+//! Shamir secret sharing (2-of-3) over GF(256).
 //!
-//! The `.onion` connection descriptor is first encrypted with
-//! `XChaCha20Poly1305` under a key derived from the SPAKE2 secret, then split
-//! into three shares. Reconstruction tries all three `(2 of 3)` combinations
-//! and accepts the first share pair whose AEAD tag verifies, discarding shares
-//! corrupted by a malicious mailbox.
+//! The multi-path tunnel shares every encrypted cell among its three circuits
+//! ([`crate::multipath`]): any two shares recover it, one alone is random
+//! bytes. The shares carry no authentication of their own; the MACs of the
+//! paths and the tag of the cell do that.
 //!
 //! # Why not the `sharks` crate
 //!
@@ -12,33 +11,16 @@
 //! polynomial coefficients were drawn from `1..=255`, so a coefficient could
 //! never be zero. Re-sharing the same secret many times then leaks it by
 //! exclusion. This module draws **every** coefficient uniformly from
-//! `0..=255`, including the leading one, so the shares are a true uniform
-//! sample and no value can be excluded.
-//!
-//! # Share format
-//!
-//! `[x, f(x) for each secret byte]`, where `x` is the evaluation point
-//! (`1..=SHARE_COUNT`). The first byte is the x coordinate, the rest is the
-//! share value; the secret is the polynomial evaluated at zero.
+//! `0..=255`, so no value can be excluded.
 
 use rand::RngExt;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::aead;
-
-/// Total number of shares published to the rendezvous quorum.
+/// Number of shares, one per circuit.
 pub const SHARE_COUNT: usize = 3;
 
 /// Minimum number of shares required for reconstruction.
 pub const THRESHOLD: usize = 2;
-
-/// Maximum accepted size of an encoded share (2 KiB mailbox limit).
-pub const MAX_SHARE_BYTES: usize = 2048;
-
-/// Domain separation context for the descriptor encryption key.
-pub const KDF_CONTEXT_DESCRIPTOR: &str = "phantomroom 2026 onion descriptor v1";
-
-const AAD_DESCRIPTOR: &[u8] = b"phantomroom-descriptor-v1";
 
 /// Reduction polynomial of GF(256): `x^8 + x^4 + x^3 + x + 1` (0x11B), the AES
 /// polynomial, which is irreducible.
@@ -121,183 +103,36 @@ pub(crate) const fn share_point(index: usize) -> u8 {
     index as u8 + 1
 }
 
-/// Splits an encrypted descriptor into three authenticated Shamir shares.
-pub fn split(descriptor: &[u8], pake_secret: &[u8; 32]) -> Result<Vec<Vec<u8>>, ShamirError> {
-    let mut key = blake3::derive_key(KDF_CONTEXT_DESCRIPTOR, pake_secret);
-    let mut payload =
-        aead::seal(&key, descriptor, AAD_DESCRIPTOR).ok_or(ShamirError::MalformedShare)?;
-    key.zeroize();
-
-    if payload.len() + 1 > MAX_SHARE_BYTES {
-        payload.zeroize();
-        return Err(ShamirError::ShareTooLarge);
-    }
-
-    let shares = deal(&payload)
-        .into_iter()
-        .enumerate()
-        .map(|(index, values)| {
-            let mut share = Vec::with_capacity(values.len() + 1);
-            share.push(share_point(index));
-            share.extend_from_slice(&values);
-            share
-        })
-        .collect();
-    payload.zeroize();
-    Ok(shares)
-}
-
-/// Reconstructs and authenticates the descriptor from any two valid shares.
-///
-/// All `(2 of 3)` combinations are tried. A corrupted share simply fails the
-/// AEAD check and the next combination is attempted.
-pub fn recover(
-    shares: &[Vec<u8>],
-    pake_secret: &[u8; 32],
-) -> Result<Zeroizing<Vec<u8>>, ShamirError> {
-    let usable: Vec<&Vec<u8>> = shares
-        .iter()
-        .filter(|share| share.len() <= MAX_SHARE_BYTES && share.len() > 1)
-        .collect();
-    if usable.len() < THRESHOLD {
-        return Err(ShamirError::NotEnoughShares {
-            need: THRESHOLD,
-            got: usable.len(),
-        });
-    }
-
-    let mut key = blake3::derive_key(KDF_CONTEXT_DESCRIPTOR, pake_secret);
-
-    for first in 0..usable.len() {
-        for second in (first + 1)..usable.len() {
-            let share_a = usable[first];
-            let share_b = usable[second];
-            if share_a.len() != share_b.len() {
-                continue;
-            }
-            let Some(mut payload) = combine(share_a, share_b) else {
-                continue;
-            };
-            if let Some(plaintext) = aead::open(&key, &payload, AAD_DESCRIPTOR) {
-                payload.zeroize();
-                key.zeroize();
-                return Ok(Zeroizing::new(plaintext));
-            }
-            payload.zeroize();
-        }
-    }
-
-    key.zeroize();
-    Err(ShamirError::AuthenticationFailed)
-}
-
-/// Interpolates one payload byte-by-byte from two encoded shares.
-fn combine(share_a: &[u8], share_b: &[u8]) -> Option<Vec<u8>> {
-    let (x_a, values_a) = share_a.split_first()?;
-    let (x_b, values_b) = share_b.split_first()?;
-    interpolate(*x_a, values_a, *x_b, values_b)
-}
-
-/// Reconstructs a UTF-8 `.onion` descriptor from any two valid shares.
-pub fn recover_descriptor(
-    shares: &[Vec<u8>],
-    pake_secret: &[u8; 32],
-) -> Result<Zeroizing<String>, ShamirError> {
-    let bytes = recover(shares, pake_secret)?;
-    let text = String::from_utf8(bytes.to_vec()).map_err(|_| ShamirError::InvalidDescriptor)?;
-    Ok(Zeroizing::new(text))
-}
-
-/// Shamir failures.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum ShamirError {
-    #[error("not enough shares: need {need}, got {got}")]
-    NotEnoughShares { need: usize, got: usize },
-    #[error("all share combinations failed authentication")]
-    AuthenticationFailed,
-    #[error("malformed share encoding")]
-    MalformedShare,
-    #[error("share exceeds the 2 KiB mailbox limit")]
-    ShareTooLarge,
-    #[error("reconstructed descriptor is not valid UTF-8")]
-    InvalidDescriptor,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn secret() -> [u8; 32] {
-        [0x33u8; 32]
-    }
-
     #[test]
-    fn split_and_recover_with_corruption_and_missing_share() {
-        let descriptor = b"phantomroomtestroomtestroomtestroomtestroom.onion";
-        let shares = split(descriptor, &secret()).expect("split");
-        assert_eq!(shares.len(), SHARE_COUNT);
-        assert!(shares.iter().all(|share| share.len() <= MAX_SHARE_BYTES));
-        let mut xs: Vec<u8> = shares.iter().map(|share| share[0]).collect();
-        xs.sort_unstable();
-        xs.dedup();
-        assert_eq!(xs.len(), SHARE_COUNT, "x coordinates must be distinct");
-        assert!(!xs.contains(&0), "x = 0 would reveal the secret");
-
-        let mut corrupted = shares.clone();
-        corrupted[1][3] ^= 0x01;
-
-        let recovered = recover(&corrupted, &secret()).expect("two good shares survive");
-        assert_eq!(recovered.as_slice(), descriptor);
-
-        let two_good = vec![shares[0].clone(), shares[2].clone()];
-        let recovered = recover(&two_good, &secret()).expect("two shares are sufficient");
-        assert_eq!(recovered.as_slice(), descriptor);
-
-        assert!(matches!(
-            recover(&[shares[0].clone()], &secret()),
-            Err(ShamirError::NotEnoughShares { need: 2, got: 1 })
-        ));
-        assert!(matches!(
-            recover(&[shares[0].clone(), corrupted[1].clone()], &secret()),
-            Err(ShamirError::AuthenticationFailed)
-        ));
-        assert!(matches!(
-            recover(&shares, &[0x44u8; 32]),
-            Err(ShamirError::AuthenticationFailed)
-        ));
-    }
-
-    #[test]
-    fn descriptor_recovery_validates_utf8() {
-        let descriptor = b"phantomroomdescriptor.onion";
-        let shares = split(descriptor, &secret()).expect("split");
-        let text = recover_descriptor(&shares, &secret()).expect("descriptor");
-        assert_eq!(text.as_str(), "phantomroomdescriptor.onion");
-
-        let invalid = split(&[0xFF, 0xFE, 0xFD], &secret()).expect("split invalid utf8");
-        assert!(matches!(
-            recover_descriptor(&invalid, &secret()),
-            Err(ShamirError::InvalidDescriptor)
-        ));
+    fn any_two_shares_recover_the_secret() {
+        let secret: Vec<u8> = (0..=255).collect();
+        let shares = deal(&secret);
+        for (a, b) in [(0, 1), (0, 2), (1, 2), (2, 1)] {
+            let recovered = interpolate(share_point(a), &shares[a], share_point(b), &shares[b]);
+            assert_eq!(recovered.as_ref(), Some(&secret), "shares {a} and {b}");
+        }
+        assert!(
+            (0..SHARE_COUNT).all(|index| share_point(index) != 0),
+            "x = 0 would be the secret"
+        );
     }
 
     /// RUSTSEC-2024-0398: coefficients must be uniform over the whole field, so
     /// a zero slope must occur. With the biased `sharks` dealer it never could.
     #[test]
     fn slope_is_uniform_including_zero() {
-        let descriptor = b"x";
-        let mut zero_slopes = 0usize;
-        for _ in 0..4096 {
-            let shares = split(descriptor, &secret()).expect("split");
-            // Recover the slope from two shares: slope = (y1 ^ y2) / (x1 ^ x2).
-            let x_a = shares[0][0];
-            let x_b = shares[1][0];
-            let denominator = gf_inv(x_a ^ x_b).expect("invertible");
-            let slope = gf_mul(shares[0][1] ^ shares[1][1], denominator);
-            if slope == 0 {
-                zero_slopes += 1;
-            }
-        }
+        // slope = (y1 ^ y2) / (x1 ^ x2)
+        let denominator = gf_inv(share_point(0) ^ share_point(1)).expect("invertible");
+        let shares = deal(&[0x78; 4096]);
+        let zero_slopes = shares[0]
+            .iter()
+            .zip(&shares[1])
+            .filter(|(a, b)| gf_mul(*a ^ *b, denominator) == 0)
+            .count();
         // P(zero slope) = 1/256, so 4096 samples give ~16 zeros and a
         // probability below 1e-7 of observing none by chance.
         assert!(
@@ -308,19 +143,8 @@ mod tests {
 
     #[test]
     fn shares_are_fresh_on_every_split() {
-        let descriptor = b"same-descriptor.onion";
-        let first = split(descriptor, &secret()).expect("first");
-        let second = split(descriptor, &secret()).expect("second");
-        assert_ne!(first, second, "each split must use fresh coefficients");
-        // Both must still recover the same descriptor.
-        assert_eq!(
-            recover(&first, &secret()).expect("first").as_slice(),
-            descriptor
-        );
-        assert_eq!(
-            recover(&second, &secret()).expect("second").as_slice(),
-            descriptor
-        );
+        let secret = [0x33; 32];
+        assert_ne!(deal(&secret), deal(&secret));
     }
 
     #[test]
@@ -341,21 +165,6 @@ mod tests {
         assert_eq!(interpolate(1, &[y_a], 2, &[y_b]), Some(vec![s]));
         assert_eq!(interpolate(1, &[y_a], 1, &[y_b]), None);
         assert_eq!(interpolate(1, &[y_a], 2, &[y_b, 0]), None);
-    }
-
-    #[test]
-    fn matches_the_independent_reference() {
-        use crate::vectors;
-
-        let secret = vectors::array("code.pake_secret");
-        let shares: Vec<Vec<u8>> = (1..=SHARE_COUNT)
-            .map(|x| vectors::bytes(&format!("shamir.share_{x}")))
-            .collect();
-        for (a, b) in [(0, 1), (0, 2), (1, 2), (2, 1)] {
-            let pair = [shares[a].clone(), shares[b].clone()];
-            let descriptor = recover_descriptor(&pair, &secret).expect("recover");
-            assert_eq!(*descriptor, vectors::text("shamir.descriptor"));
-        }
     }
 
     /// Every product and every inverse, against the definition: carry-less

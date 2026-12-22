@@ -7,10 +7,10 @@
 //! tenth word is a BLAKE3 checksum over the slot and the random words, so a typo
 //! is rejected before any network operation.
 //!
-//! Two independent keys are derived with BLAKE3's KDF mode:
-//!
-//! * `mailbox_slot_tag` — public routing tag sent to the blind mailboxes;
-//! * `pake_secret` — secret input to SPAKE2, never transmitted.
+//! What the two people need is derived from the code stretched with Argon2id
+//! ([`RoomCode::stretch`]), with BLAKE3's KDF mode: the identity of the onion
+//! service and the key that authenticates the handshake. Neither is ever
+//! transmitted.
 
 use std::fmt;
 
@@ -41,9 +41,6 @@ pub const SLOT_MAX: u16 = 9999;
 /// ~129.61 bits. The tenth word is checksum redundancy, not entropy.
 pub const MIN_CODE_ENTROPY_BITS: u32 = 128;
 
-/// Domain separation context for `mailbox_slot_tag` derivation.
-pub const KDF_CONTEXT_SLOT_TAG: &str = "phantomroom 2026 mailbox slot tag v1";
-
 /// Domain separation context for `pake_secret` derivation.
 pub const KDF_CONTEXT_PAKE_SECRET: &str = "phantomroom 2026 spake2 secret v1";
 
@@ -52,7 +49,7 @@ pub const KDF_CONTEXT_PAKE_SECRET: &str = "phantomroom 2026 spake2 secret v1";
 ///
 /// The host derives its Tor onion identity (ed25519) from the room code, so
 /// the joiner can compute the same `.onion` address from the words alone: no
-/// IP address, mailbox or join string has to be exchanged.
+/// IP address or server has to be exchanged.
 pub const KDF_CONTEXT_ONION_IDENTITY: &str = "phantomroom 2026 onion identity v2";
 
 /// Domain separation context for the tunnel PAKE secret derived from the
@@ -179,13 +176,6 @@ impl RoomCode {
         output
     }
 
-    /// Public 256-bit mailbox routing tag.
-    #[must_use]
-    pub fn slot_tag(&self) -> [u8; 32] {
-        let canonical = Zeroizing::new(self.as_string());
-        blake3::derive_key(KDF_CONTEXT_SLOT_TAG, canonical.as_bytes())
-    }
-
     /// Lenient parser for codes typed by a person.
     ///
     /// Accepts spaces, dashes, commas, dots or newlines as separators, any
@@ -254,7 +244,8 @@ impl RoomCode {
         (first, second)
     }
 
-    /// Secret 256-bit SPAKE2 input. Zeroized on drop.
+    /// Handshake key taken from the code without stretching it: enough for the
+    /// practice room, where nothing leaves the process. Zeroized on drop.
     #[must_use]
     pub fn pake_secret(&self) -> Zeroizing<[u8; 32]> {
         let canonical = Zeroizing::new(self.as_string());
@@ -407,7 +398,7 @@ mod tests {
         assert_ne!(first.onion_seed(), &*first.pake_secret());
         // Independent from the unstretched derivations.
         assert_ne!(*first.pake_secret(), *code.pake_secret());
-        assert_ne!(first.onion_seed(), &code.slot_tag());
+        assert_ne!(first.onion_seed(), &*code.pake_secret());
     }
 
     #[test]
@@ -505,9 +496,7 @@ mod tests {
     fn derived_keys_are_separated_and_deterministic() {
         let first = RoomCode::generate();
         let second = RoomCode::generate();
-        assert_ne!(first.slot_tag(), second.slot_tag());
         assert_ne!(&*first.pake_secret(), &*second.pake_secret());
-        assert_eq!(first.slot_tag(), first.slot_tag());
         assert_eq!(&*first.pake_secret(), &*first.pake_secret());
     }
 
@@ -516,7 +505,6 @@ mod tests {
         use crate::vectors;
 
         let code = RoomCode::parse(vectors::text("code")).expect("code");
-        assert_eq!(code.slot_tag(), vectors::array("code.slot_tag"));
         assert_eq!(*code.pake_secret(), vectors::array("code.pake_secret"));
         let stretched = code.stretch().expect("stretch");
         assert_eq!(*stretched.onion_seed(), vectors::array("code.onion_seed"));

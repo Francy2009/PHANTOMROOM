@@ -19,10 +19,6 @@ seconds=${1:?usage: fuzz.sh build | SECONDS [target...]}
 shift
 
 if [ "$seconds" = build ]; then
-  # A nightly compiler turns on the AVX-512 code of curve25519-dalek 4.1.3,
-  # which gives wrong results (RUSTSEC-2026-0620, see .cargo/audit.toml). The
-  # releases never use it, and neither must the fuzzing.
-  export RUSTFLAGS="--cfg curve25519_dalek_backend=\"serial\" ${RUSTFLAGS:-}"
   exec cargo fuzz build
 fi
 

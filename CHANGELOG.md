@@ -36,7 +36,7 @@ All notable changes to PHANTOMROOM are documented here.
   private Tor network on localhost and end-to-end sessions over it, relays
   killed and frozen included (`test-network` feature, never in releases).
 - Continuous checks on every branch and once a week (`ci.yml`, `TESTING.md`):
-  eight fuzz targets on everything that arrives from outside, known-answer
+  seven fuzz targets on everything that arrives from outside, known-answer
   vectors computed by an independent Python program, AddressSanitizer and
   Valgrind on the `unsafe` code, the private Tor network, a coverage report.
 - `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
@@ -47,8 +47,10 @@ All notable changes to PHANTOMROOM are documented here.
   and every way to connect without Tor: sessions over local TCP
   (`--listen` / `--connect`), mailbox sessions (`--tor-host` / `--tor-join`) and
   `PHANTOM1|...` strings. The only program is now `phantom`, and tagged releases
-  publish it. **Breaking.** The mailbox client and `phantom-mailboxd` remain as
-  libraries that the app does not use.
+  publish it. **Breaking.**
+- The mailboxes, which the code-only rendezvous had replaced: `phantom-mailboxd`,
+  its client and its proof of work, and SPAKE2, which only they used. With SPAKE2
+  goes the last vulnerable copy of `curve25519-dalek` (RUSTSEC-2026-0620).
 
 ### Security fixes
 - The verification words had no commitment: a man in the middle who knew the

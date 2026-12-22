@@ -1,34 +1,17 @@
-//! Step 2 acceptance tests: full rendezvous/handshake simulation, MITM
-//! rejection and the continuous post-quantum ratchet.
+//! Step 2 acceptance tests: full handshake simulation, MITM rejection and the
+//! continuous post-quantum ratchet.
 
 use std::collections::HashSet;
 
 use phantom_crypto::handshake::{
     handshake_initiator_finish, handshake_initiator_start, handshake_responder_finish,
-    handshake_responder_respond, pake_finish, pake_start_a, pake_start_b, HandshakeError,
+    handshake_responder_respond, HandshakeError,
 };
 use phantom_crypto::pq_ratchet::{
     PqDoubleRatchet, RatchetCell, RatchetError, CELL_CHAT_MSG, CELL_RATCHET_KEM_INIT,
     CELL_RATCHET_KEM_RESP, CELL_WIRE_LEN,
 };
-use phantom_crypto::shamir::{self, ShamirError};
 use phantom_crypto::RoomCode;
-
-const HOST_ID: &[u8] = b"phantomroom-host";
-const JOINER_ID: &[u8] = b"phantomroom-joiner";
-
-fn pake_pair(
-    code_a: &RoomCode,
-    code_b: &RoomCode,
-) -> (zeroize::Zeroizing<[u8; 32]>, zeroize::Zeroizing<[u8; 32]>) {
-    let pake_a = code_a.pake_secret();
-    let pake_b = code_b.pake_secret();
-    let (state_a, message_a) = pake_start_a(&pake_a, HOST_ID, JOINER_ID);
-    let (state_b, message_b) = pake_start_b(&pake_b, HOST_ID, JOINER_ID);
-    let key_a = pake_finish(state_a, &message_b).expect("SPAKE2 A");
-    let key_b = pake_finish(state_b, &message_a).expect("SPAKE2 B");
-    (key_a, key_b)
-}
 
 #[test]
 fn full_host_joiner_simulation() {
@@ -36,38 +19,10 @@ fn full_host_joiner_simulation() {
     let parsed = RoomCode::parse(&code.to_string()).expect("parse generated code");
     assert_eq!(parsed, code);
     assert!((1..=9999).contains(&code.slot()));
-    assert_eq!(code.slot_tag().len(), 32);
 
-    let (key_a, key_b) = pake_pair(&code, &code);
-    assert_eq!(&*key_a, &*key_b, "SPAKE2 keys must match");
-
-    // Descriptor split into three shares, one intentionally corrupted.
-    let descriptor = b"phantomroomtestroomtestroomtestroomtestroom.onion";
-    let shares = shamir::split(descriptor, &key_a).expect("shamir split");
-    assert_eq!(shares.len(), 3);
-
-    let mut corrupted = shares.clone();
-    corrupted[1][3] ^= 0x01;
-
-    let recovered = shamir::recover(&corrupted, &key_b).expect("two good shares survive");
-    assert_eq!(recovered.as_slice(), descriptor);
-
-    let two_good = vec![shares[0].clone(), shares[2].clone()];
-    assert_eq!(
-        shamir::recover(&two_good, &key_b)
-            .expect("two shares are enough")
-            .as_slice(),
-        descriptor
-    );
-
-    assert!(matches!(
-        shamir::recover(&[shares[0].clone()], &key_b),
-        Err(ShamirError::NotEnoughShares { need: 2, got: 1 })
-    ));
-    assert!(matches!(
-        shamir::recover(&[shares[0].clone(), corrupted[1].clone()], &key_b),
-        Err(ShamirError::AuthenticationFailed)
-    ));
+    let key_a = code.stretch().expect("stretch").pake_secret();
+    let key_b = parsed.stretch().expect("stretch").pake_secret();
+    assert_eq!(&*key_a, &*key_b, "the same code gives the same key");
 
     // Hybrid PQ handshake.
     let (initiator, init) = handshake_initiator_start(&key_a);
@@ -96,29 +51,20 @@ fn full_host_joiner_simulation() {
 fn mitm_with_different_pake_secret_fails_closed() {
     let code_a = RoomCode::generate();
     let code_b = RoomCode::generate();
-    assert_ne!(code_a.slot_tag(), code_b.slot_tag());
-
-    let (key_a, key_b) = pake_pair(&code_a, &code_b);
+    let key_a = code_a.stretch().expect("stretch").pake_secret();
+    let key_b = code_b.stretch().expect("stretch").pake_secret();
     assert_ne!(
         &*key_a, &*key_b,
         "different codes must yield different keys"
     );
 
-    // The responder with a different PAKE secret rejects the init MAC.
+    // A responder with a different key rejects the init MAC.
     let (initiator, init) = handshake_initiator_start(&key_a);
     assert!(matches!(
         handshake_responder_respond(&key_b, &init),
         Err(HandshakeError::MacMismatch)
     ));
     drop(initiator);
-
-    // SPAKE2 itself rejects a malformed peer message without panicking.
-    let pake = code_a.pake_secret();
-    let (state, _) = pake_start_a(&pake, HOST_ID, JOINER_ID);
-    assert!(matches!(
-        pake_finish(state, b"not-a-spake2-message"),
-        Err(HandshakeError::PakeFailed)
-    ));
 
     // An initiator holding a different key rejects a valid response from the
     // other session.

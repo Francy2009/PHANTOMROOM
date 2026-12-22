@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use phantom_crypto::handshake::derive_tor_client_auth;
 use phantom_net::tor_engine::ArtiTorProvider;
-use phantom_net::{MailboxEndpoint, MetronomeGear, NetError};
+use phantom_net::{MetronomeGear, NetError, OnionEndpoint};
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
@@ -242,7 +242,7 @@ async fn run_loop_once(
         .launch_onion_service_with_identity(&nickname, Some(&auth), &seed)
         .await?;
     let address = service.wait_for_address().await?;
-    provider.install_client_auth(&MailboxEndpoint::new(address.as_str(), 80), &auth.secret)?;
+    provider.install_client_auth(&OnionEndpoint::new(address.as_str(), 80), &auth.secret)?;
 
     let connect = async {
         loop {

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Ephemeral Arti Tor transport, quorum rendezvous, isochronous 4096-byte tunnel"
+description = "Ephemeral Arti Tor transport, isochronous 4096-byte tunnel over one or three circuits"
 
 [lints]
 workspace = true
@@ -19,9 +19,7 @@ test-network = ["dep:tor-proto"]
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
-subtle.workspace = true
 phantom-wasm-cdr.workspace = true
-phantom-mailboxd.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

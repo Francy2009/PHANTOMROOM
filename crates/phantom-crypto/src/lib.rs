@@ -3,8 +3,7 @@
 //! Cryptographic core of PHANTOMROOM:
 //!
 //! * high-entropy ten-word room codes ([`code`]);
-//! * adaptive BLAKE3 proof-of-work ([`pow`]);
-//! * authenticated Shamir 2-of-3 secret sharing ([`shamir`]);
+//! * Shamir 2-of-3 secret sharing ([`shamir`]);
 //! * per-cell 2-of-3 sharing and authentication of the multi-path tunnel
 //!   ([`multipath`]);
 //! * hybrid X25519 + ML-KEM-768 handshake and SAS derivation ([`handshake`]);
@@ -22,7 +21,6 @@ mod pq;
 pub mod code;
 pub mod handshake;
 pub mod multipath;
-pub mod pow;
 pub mod pq_ratchet;
 pub mod shamir;
 pub mod transcript;
@@ -33,11 +31,9 @@ mod vectors;
 
 pub use code::{CodeError, RoomCode};
 pub use handshake::{
-    HandshakeError, HandshakeInit, HandshakeResp, HandshakeReveal, HandshakeSecrets, PakeState,
-    SasCode, TorClientAuth,
+    HandshakeError, HandshakeInit, HandshakeResp, HandshakeReveal, HandshakeSecrets, SasCode,
+    TorClientAuth,
 };
-pub use pow::{PowError, PowProof};
 pub use pq_ratchet::{
     DecryptOutcome, PqDoubleRatchet, RatchetCell, RatchetCheckpoint, RatchetError,
 };
-pub use shamir::ShamirError;

@@ -7,7 +7,7 @@
 //! 2. **Online** — the app boots Tor in RAM, publishes an onion service whose
 //!    identity is derived from a fresh room code, and shows the code words.
 //!    **Connect** — the other person types those words; the `.onion` address
-//!    is derived from them, so no IP, mailbox or join string is involved.
+//!    is derived from them, so no IP address or server is involved.
 //! 3. **Verify** — a pairing request arrives; both people compare six words
 //!    and six digits out of band (anti man-in-the-middle) and confirm.
 //! 4. **Chat** — messages and files over the isochronous PQ tunnel.

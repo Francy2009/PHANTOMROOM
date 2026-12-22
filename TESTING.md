@@ -42,8 +42,6 @@ commit that gets signed.
 | Wants the session to use one circuit only | An error, never a silent fallback | `no_silent_fallback_to_one_path`, `an_altered_offer_is_refused` |
 | Connects to the address without knowing the code | Cannot become a path, cannot block the opening | `strangers_cannot_become_a_path`, `a_flood_of_strangers_ends_the_opening`, fuzz `strangers` |
 | Freezes or kills relays | The conversation goes on or the app says that it stopped | `a_relay_dies_…`, `a_relay_freezes_…`, `a_guard_that_freezes_…` (Tor), `silence_is_reported_until_it_ends` |
-| Runs a dishonest mailbox | Wrong shares are recognised; oversized answers are refused | `quorum_survives_byzantine_share_corruption`, `oversized_mailbox_responses_are_rejected`, fuzz `mailbox` |
-| Floods a mailbox | Proof of work, fixed slots, no eviction | `rejects_missing_pow_and_oversized_payload`, `ttl_expiry_never_evicts_an_active_slot`, fuzz `mailbox` |
 | Sends a hostile picture or document | Rebuilt from its pixels inside the sandbox, within limits, or refused | `cdr_bomb_is_stopped_within_budget`, `a_long_decoding_does_not_consume_the_stack`, `png_exif_metadata_is_removed_and_pixels_survive`, fuzz `images`, fuzz `files` |
 | Hides commands or reversed text in a message or in a file name | Removed before anything is shown | `chat_sanitizer_strips_ansi_and_bidi`, `a_received_name_shows_what_it_is`, fuzz `text`, fuzz `files` |
 | Reads the memory of the process, or a core dump | Secrets are left out of dumps; guard pages stop reads that run over | `secrets_are_left_out_of_core_dumps`, `guard_pages_stop_reads_outside_the_secret`, AddressSanitizer, Valgrind |
@@ -77,7 +75,7 @@ and the test needs the system to refuse.
 `crates/phantom-crypto/testdata/reference.py` computes room secrets, verification
 words, handshake keys, ratchet keys, path keys and shares **without our code and
 without libraries**. Its primitives (`primitives.py`) are first checked against
-the examples of their specifications (RFC 5869, 7748, 8032, 8439, 9106, BLAKE3).
+the examples of their specifications (RFC 7748, 8032, 8439, 9106, BLAKE3).
 The Rust tests named `…matches_the_independent_reference` compare our results
 with `vectors.txt`.
 
@@ -115,7 +113,6 @@ RUSTUP_TOOLCHAIN=nightly-2026-12-15 .github/scripts/fuzz.sh 60
 | `strangers` | Whoever connects without being invited |
 | `files` | An authenticated but malicious person who sends a file |
 | `images` | The PNG, JPEG, WebP and text decoders; one input in 32 goes through the sandbox too, which must agree |
-| `mailbox` | A mailbox that receives any request and a client that receives any answer |
 
 When an input breaks something, CI prints it as base64. To try it again:
 

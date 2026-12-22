@@ -1,32 +1,21 @@
-//! Ephemeral in-RAM Arti transport and deterministic in-memory mock.
+//! Ephemeral in-RAM Arti transport.
 //!
-//! The real provider boots Arti with an ephemeral keystore and RAM-backed
-//! state/cache directories, then speaks the blind-mailbox wire protocol over
-//! onion streams. The mock provider gives the test-suite a deterministic,
-//! offline, millisecond-scale transport with injectable faults.
+//! Boots Arti with an ephemeral keystore and RAM-backed state/cache
+//! directories, launches the onion service of the host and opens the circuits
+//! of the joiner.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use phantom_crypto::handshake::TorClientAuth;
-use phantom_crypto::pow::PowProof;
-use phantom_mailboxd::{
-    apply, Mailbox, RelayError, WireRequest, WireResponse, RESPONSE_HEADER_LEN, STATUS_CAPACITY,
-    STATUS_INVALID_POW, STATUS_NOT_FOUND, STATUS_OCCUPIED, STATUS_OK, STATUS_RATE_LIMITED,
-    STATUS_TOO_LARGE,
-};
 use safelog::DisplayRedacted;
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tor_cell::relaycell::msg::Connected;
@@ -38,28 +27,19 @@ use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, Strea
 use crate::multipath::{BoxedPath, PathAcceptor, PathDialer};
 use crate::NetError;
 
-/// Default timeout for a single rendezvous request.
+/// Time allowed to open a stream to an onion service.
 pub const RENDEZVOUS_TIMEOUT_SECS: u64 = 45;
 
-/// Number of blind mailboxes contacted by the rendezvous quorum.
-pub const QUORUM_SIZE: usize = 3;
-
-/// Number of coherent replies required to proceed.
-pub const QUORUM_THRESHOLD: usize = 2;
-
-/// Maximum mailbox payload accepted by the transport (2 KiB).
-pub const MAX_MAILBOX_PAYLOAD: usize = phantom_mailboxd::MAX_SLOT_BYTES;
-
-/// Blind mailbox endpoint.
+/// Address of an onion service.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MailboxEndpoint {
-    /// Onion address, including `.onion` for the real provider.
+pub struct OnionEndpoint {
+    /// Onion address, including `.onion`.
     pub onion: String,
-    /// TCP port.
+    /// Virtual port.
     pub port: u16,
 }
 
-impl MailboxEndpoint {
+impl OnionEndpoint {
     /// Creates an endpoint.
     #[must_use]
     pub fn new(onion: impl Into<String>, port: u16) -> Self {
@@ -67,196 +47,6 @@ impl MailboxEndpoint {
             onion: onion.into(),
             port,
         }
-    }
-}
-
-/// Returns `true` for an explicit loopback host or a syntactically valid Tor
-/// v3 onion address.
-///
-/// Join strings are attacker-influenced input. Rejecting arbitrary hostnames
-/// prevents a malicious bundle from routing the joiner through cleartext TCP
-/// and leaking its IP via DNS resolution.
-#[must_use]
-pub fn is_valid_mailbox_host(host: &str) -> bool {
-    if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
-        return true;
-    }
-    let Some(prefix) = host.strip_suffix(".onion") else {
-        return false;
-    };
-    prefix.len() == 56
-        && prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
-}
-
-/// Transport abstraction used by the rendezvous quorum.
-#[async_trait]
-pub trait TransportProvider: Send + Sync {
-    /// Writes a slot.
-    async fn put(
-        &self,
-        endpoint: &MailboxEndpoint,
-        tag: [u8; 32],
-        payload: Vec<u8>,
-        proof: PowProof,
-    ) -> Result<(), NetError>;
-
-    /// Reads a slot, returning `None` when it is missing.
-    async fn get(
-        &self,
-        endpoint: &MailboxEndpoint,
-        tag: [u8; 32],
-    ) -> Result<Option<Vec<u8>>, NetError>;
-}
-
-/// Injectable mock faults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MockFault {
-    /// Honest endpoint.
-    None,
-    /// Every request fails as unreachable.
-    Offline,
-    /// Every other read returns a garbage payload.
-    GarbageHalf,
-    /// Writes store a one-bit-corrupted payload.
-    CorruptPayload,
-}
-
-struct MockEndpoint {
-    mailbox: Arc<Mailbox>,
-    fault: MockFault,
-    gets: AtomicUsize,
-}
-
-/// Deterministic in-memory transport with fault injection.
-#[derive(Default)]
-pub struct MockMemoryTorProvider {
-    endpoints: Mutex<HashMap<MailboxEndpoint, MockEndpoint>>,
-}
-
-impl MockMemoryTorProvider {
-    /// Creates an empty mock transport.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers a mailbox endpoint.
-    pub fn register(&self, endpoint: MailboxEndpoint, mailbox: Arc<Mailbox>) {
-        self.endpoints
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                endpoint,
-                MockEndpoint {
-                    mailbox,
-                    fault: MockFault::None,
-                    gets: AtomicUsize::new(0),
-                },
-            );
-    }
-
-    /// Sets the fault for an endpoint.
-    pub fn set_fault(&self, endpoint: &MailboxEndpoint, fault: MockFault) {
-        if let Some(entry) = self
-            .endpoints
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get_mut(endpoint)
-        {
-            entry.fault = fault;
-        }
-    }
-}
-
-#[async_trait]
-impl TransportProvider for MockMemoryTorProvider {
-    async fn put(
-        &self,
-        endpoint: &MailboxEndpoint,
-        tag: [u8; 32],
-        payload: Vec<u8>,
-        proof: PowProof,
-    ) -> Result<(), NetError> {
-        let mut endpoints = self
-            .endpoints
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = endpoints.get_mut(endpoint).ok_or(NetError::Unreachable)?;
-        if entry.fault == MockFault::Offline {
-            return Err(NetError::Unreachable);
-        }
-        let payload = if entry.fault == MockFault::CorruptPayload && !payload.is_empty() {
-            let mut corrupted = payload;
-            corrupted[0] ^= 0x01;
-            corrupted
-        } else {
-            payload
-        };
-        let request = WireRequest::put(tag, payload, proof);
-        let response = apply(
-            &entry.mailbox,
-            &request,
-            phantom_crypto::pow::current_unix_minute(),
-        );
-        match response.status {
-            STATUS_OK => Ok(()),
-            STATUS_OCCUPIED => {
-                let stored = entry.mailbox.get(&tag).map_err(map_relay)?;
-                if payloads_match(&request.payload, &stored) {
-                    Ok(())
-                } else {
-                    Err(NetError::MailboxRejected("occupied payload mismatch"))
-                }
-            }
-            STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
-            STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
-            STATUS_CAPACITY | STATUS_RATE_LIMITED => {
-                Err(NetError::MailboxRejected("mailbox unavailable"))
-            }
-            _ => Err(NetError::MalformedFrame),
-        }
-    }
-
-    async fn get(
-        &self,
-        endpoint: &MailboxEndpoint,
-        tag: [u8; 32],
-    ) -> Result<Option<Vec<u8>>, NetError> {
-        let mut endpoints = self
-            .endpoints
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = endpoints.get_mut(endpoint).ok_or(NetError::Unreachable)?;
-        match entry.fault {
-            MockFault::Offline => Err(NetError::Unreachable),
-            MockFault::GarbageHalf if entry.gets.fetch_add(1, Ordering::Relaxed) % 2 == 0 => {
-                Ok(Some(vec![0xA5; 64]))
-            }
-            _ => match entry.mailbox.get(&tag) {
-                Ok(payload) => Ok(Some(payload)),
-                Err(RelayError::NotFound) => Ok(None),
-                Err(error) => Err(map_relay(error)),
-            },
-        }
-    }
-}
-
-pub(crate) fn payloads_match(expected: &[u8], actual: &[u8]) -> bool {
-    expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
-}
-
-fn map_relay(error: RelayError) -> NetError {
-    match error {
-        RelayError::InvalidPow => NetError::MailboxRejected("invalid proof-of-work"),
-        RelayError::PayloadTooLarge => NetError::MailboxPayloadTooLarge,
-        RelayError::NotFound => NetError::MailboxRejected("not found"),
-        RelayError::CapacityExhausted => NetError::MailboxRejected("capacity exhausted"),
-        // Mock transport only: the real providers map this to success.
-        RelayError::SlotOccupied => NetError::MailboxRejected("slot already occupied"),
-        RelayError::Malformed => NetError::MalformedFrame,
-        RelayError::RateLimited => NetError::MailboxRejected("request budget exhausted"),
     }
 }
 
@@ -351,7 +141,7 @@ impl PathAcceptor for OnionService {
 /// them with the other paths.
 pub struct OnionDialer<'a> {
     provider: &'a ArtiTorProvider,
-    endpoint: MailboxEndpoint,
+    endpoint: OnionEndpoint,
 }
 
 #[async_trait]
@@ -371,12 +161,11 @@ pub struct ArtiTorProvider {
     client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
     /// One `IsolationToken` per destination.
     ///
-    /// Without it every stream of a `TorClient` may share circuits, so the
-    /// three rendezvous mailboxes and the peer tunnel would be linkable by a
-    /// colluding guard or relay set. One token per endpoint keeps them on
-    /// separate circuits while still reusing a circuit for repeated requests to
-    /// the same mailbox.
-    isolation: Mutex<HashMap<MailboxEndpoint, arti_client::IsolationToken>>,
+    /// Without it every stream of a `TorClient` may share circuits, so a
+    /// conversation and the background noise would be linkable by the relays
+    /// they have in common. One token per endpoint keeps them on separate
+    /// circuits.
+    isolation: Mutex<HashMap<OnionEndpoint, arti_client::IsolationToken>>,
     /// Relays of every circuit opened towards an onion service.
     #[cfg(feature = "test-network")]
     circuits: Mutex<Vec<Vec<String>>>,
@@ -650,7 +439,7 @@ impl ArtiTorProvider {
     }
 
     /// Returns the isolation token for `endpoint`, creating it on first use.
-    fn isolation_for(&self, endpoint: &MailboxEndpoint) -> arti_client::IsolationToken {
+    fn isolation_for(&self, endpoint: &OnionEndpoint) -> arti_client::IsolationToken {
         let mut map = self
             .isolation
             .lock()
@@ -659,7 +448,7 @@ impl ArtiTorProvider {
             .or_insert_with(arti_client::IsolationToken::new)
     }
 
-    fn stream_prefs(&self, endpoint: &MailboxEndpoint) -> arti_client::StreamPrefs {
+    fn stream_prefs(&self, endpoint: &OnionEndpoint) -> arti_client::StreamPrefs {
         let mut prefs = arti_client::StreamPrefs::new();
         prefs.set_isolation(self.isolation_for(endpoint));
         prefs
@@ -671,7 +460,7 @@ impl ArtiTorProvider {
         onion: &str,
         port: u16,
     ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
-        let endpoint = MailboxEndpoint::new(onion, port);
+        let endpoint = OnionEndpoint::new(onion, port);
         let prefs = self.stream_prefs(&endpoint);
         self.connect_with(&endpoint, &prefs).await
     }
@@ -681,13 +470,13 @@ impl ArtiTorProvider {
     pub fn dialer(&self, onion: &str, port: u16) -> OnionDialer<'_> {
         OnionDialer {
             provider: self,
-            endpoint: MailboxEndpoint::new(onion, port),
+            endpoint: OnionEndpoint::new(onion, port),
         }
     }
 
     async fn connect_with(
         &self,
-        endpoint: &MailboxEndpoint,
+        endpoint: &OnionEndpoint,
         prefs: &arti_client::StreamPrefs,
     ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
         let stream = tokio::time::timeout(
@@ -720,7 +509,7 @@ impl ArtiTorProvider {
     /// Installs a deterministic `KS_tor_client_auth` key for an onion service.
     pub fn install_client_auth(
         &self,
-        endpoint: &MailboxEndpoint,
+        endpoint: &OnionEndpoint,
         secret: &[u8; 32],
     ) -> Result<(), NetError> {
         let hs_id: tor_hscrypto::pk::HsId = endpoint
@@ -742,97 +531,6 @@ impl ArtiTorProvider {
             )
             .map_err(|_| NetError::TransportInit("client auth insertion"))?;
         Ok(())
-    }
-
-    async fn request(
-        &self,
-        endpoint: &MailboxEndpoint,
-        request: &WireRequest,
-    ) -> Result<WireResponse, NetError> {
-        let prefs = self.stream_prefs(endpoint);
-        tokio::time::timeout(Duration::from_secs(RENDEZVOUS_TIMEOUT_SECS), async {
-            let mut stream = self
-                .client
-                .connect_with_prefs((endpoint.onion.as_str(), endpoint.port), &prefs)
-                .await
-                .map_err(|_| NetError::Unreachable)?;
-            stream
-                .write_all(&request.encode())
-                .await
-                .map_err(|_| NetError::Unreachable)?;
-            stream.flush().await.map_err(|_| NetError::Unreachable)?;
-
-            let mut header = [0u8; RESPONSE_HEADER_LEN];
-            stream
-                .read_exact(&mut header)
-                .await
-                .map_err(|_| NetError::MalformedFrame)?;
-            let length =
-                WireResponse::header_payload_len(&header).ok_or(NetError::MalformedFrame)?;
-            if length > MAX_MAILBOX_PAYLOAD {
-                return Err(NetError::MailboxPayloadTooLarge);
-            }
-            let mut full = Vec::with_capacity(RESPONSE_HEADER_LEN + length);
-            full.extend_from_slice(&header);
-            if length > 0 {
-                let mut payload = vec![0u8; length];
-                stream
-                    .read_exact(&mut payload)
-                    .await
-                    .map_err(|_| NetError::MalformedFrame)?;
-                full.extend_from_slice(&payload);
-            }
-            WireResponse::decode(&full).ok_or(NetError::MalformedFrame)
-        })
-        .await
-        .map_err(|_| NetError::Timeout)?
-    }
-}
-
-#[async_trait]
-impl TransportProvider for ArtiTorProvider {
-    async fn put(
-        &self,
-        endpoint: &MailboxEndpoint,
-        tag: [u8; 32],
-        payload: Vec<u8>,
-        proof: PowProof,
-    ) -> Result<(), NetError> {
-        let request = WireRequest::put(tag, payload, proof);
-        let response = self.request(endpoint, &request).await?;
-        match response.status {
-            STATUS_OK => Ok(()),
-            STATUS_OCCUPIED => {
-                let stored = self
-                    .get(endpoint, tag)
-                    .await?
-                    .ok_or(NetError::MalformedFrame)?;
-                if payloads_match(&request.payload, &stored) {
-                    Ok(())
-                } else {
-                    Err(NetError::MailboxRejected("occupied payload mismatch"))
-                }
-            }
-            STATUS_INVALID_POW => Err(NetError::MailboxRejected("invalid proof-of-work")),
-            STATUS_TOO_LARGE => Err(NetError::MailboxPayloadTooLarge),
-            STATUS_CAPACITY | STATUS_RATE_LIMITED => {
-                Err(NetError::MailboxRejected("mailbox unavailable"))
-            }
-            _ => Err(NetError::MalformedFrame),
-        }
-    }
-
-    async fn get(
-        &self,
-        endpoint: &MailboxEndpoint,
-        tag: [u8; 32],
-    ) -> Result<Option<Vec<u8>>, NetError> {
-        let response = self.request(endpoint, &WireRequest::get(tag)).await?;
-        match response.status {
-            STATUS_OK => Ok(Some(response.payload)),
-            STATUS_NOT_FOUND => Ok(None),
-            _ => Err(NetError::MalformedFrame),
-        }
     }
 }
 
@@ -898,7 +596,6 @@ mod identity_tests {
         assert!(address.ends_with(".onion"));
         assert_eq!(address.len(), 56 + ".onion".len());
         assert_ne!(address, onion_address_from_seed(&[8u8; 32]));
-        assert!(is_valid_mailbox_host(&address));
     }
 
     /// The address both ends compute from the code, and RFC 8032's first key.

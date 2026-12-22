@@ -20,8 +20,7 @@ Include:
 - affected version/commit;
 - a minimal reproduction or proof of concept;
 - impact and affected component (`phantom-mem`, `phantom-crypto`,
-  `phantom-net`, `phantom-wasm-cdr`, `phantom-tripwire`, `phantom-app`,
-  `phantom-mailboxd`);
+  `phantom-net`, `phantom-wasm-cdr`, `phantom-tripwire`, `phantom-app`);
 - whether the issue is already public.
 
 We aim to acknowledge reports within 7 days and to coordinate disclosure
@@ -53,15 +52,11 @@ Only what the code cannot enforce itself:
    runtime: a non-tmpfs `/dev/shm` aborts Tor state creation, and an unlocked
    secret tier prints a warning (use `--require-locked-secrets` to refuse).
 
-The mailbox client and `phantom-mailboxd` are not used by the app. Whoever uses
-them on their own must also assume that at most one of the three mailboxes is
-dishonest: two together can deny the rendezvous or correlate its users.
-
 ## Dependency advisories
 
 `cargo audit` runs on the lockfiles of the workspace, of the CDR guest and of
 the fuzzing crate in every CI build and fails on any advisory that is not listed in
-[`.cargo/audit.toml`](.cargo/audit.toml). Three advisories are tracked there
+[`.cargo/audit.toml`](.cargo/audit.toml). Two advisories are tracked there
 because the fix is upstream and not yet released; each entry records why it is
 not reachable here:
 
@@ -69,7 +64,6 @@ not reachable here:
 | --- | --- | --- |
 | RUSTSEC-2023-0071 | `rsa` (via arti's ssh-key fork) | Marvin attack requires an RSA decryption oracle. We only generate ed25519 onion keys in an in-RAM keystore and never parse untrusted RSA/SSH keys. |
 | RUSTSEC-2026-0387 | `crypto-bigint` (via arti's ssh-key fork) | Timing variability affects secret ECDSA arithmetic. No secret ECDSA keys are handled; onion identity is ed25519. |
-| RUSTSEC-2026-0620 | `curve25519-dalek` 4.1.3 (via `spake2`) | The affected AVX-512 backend of 4.0.0-4.1.3 is only selected by a nightly compiler; releases use pinned stable Rust, and the fuzzing selects the serial backend. The 5.x copy is patched. |
 
 `RUSTSEC-2024-0398` (`sharks`) was fixed in-tree: the dependency was removed and
 Shamir sharing now uses uniform coefficients over GF(256).

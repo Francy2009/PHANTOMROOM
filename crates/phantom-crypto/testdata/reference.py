@@ -24,9 +24,6 @@ import struct
 import sys
 
 from primitives import (
-    L,
-    SPAKE2_M,
-    SPAKE2_N,
     argon2id,
     blake3,
     blake3_derive_key,
@@ -36,8 +33,6 @@ from primitives import (
     mlkem768_encapsulate,
     mlkem768_keygen,
     self_check,
-    spake2_key,
-    spake2_message,
     x25519,
     xchacha20poly1305_seal,
 )
@@ -91,7 +86,6 @@ def onion_address(seed):
 def code_vectors(out, stretched):
     code = room_code(4071, [0, 7775, 1234, 4096, 17, 6000, 2718, 3141, 5555])
     out["code"] = code
-    out["code.slot_tag"] = blake3_derive_key("phantomroom 2026 mailbox slot tag v1", code.encode())
     out["code.pake_secret"] = blake3_derive_key("phantomroom 2026 spake2 secret v1", code.encode())
     master = stretched or argon2id(
         code.encode(), b"phantomroom 2026 code stretch v1", 3, 64 * 1024, 1, 32
@@ -108,20 +102,6 @@ def code_vectors(out, stretched):
 # ---- handshake ---------------------------------------------------------------------
 
 
-def pake_vectors(out):
-    password = out["code.pake_secret"]
-    id_a, id_b = b"phantomroom-host", b"phantomroom-joiner"
-    entropy_a, entropy_b = filler("pake a", 64), filler("pake b", 64)
-    a, b = (int.from_bytes(entropy, "little") % L for entropy in (entropy_a, entropy_b))
-    message_a = spake2_message(password, a, SPAKE2_M)
-    message_b = spake2_message(password, b, SPAKE2_N)
-    key = spake2_key(password, id_a, id_b, message_a, message_b, a, message_b, SPAKE2_N)
-    assert key == spake2_key(password, id_a, id_b, message_a, message_b, b, message_a, SPAKE2_M)
-    out["pake.entropy_a"], out["pake.entropy_b"] = entropy_a, entropy_b
-    out["pake.message_a"], out["pake.message_b"] = b"A" + message_a, b"B" + message_b
-    out["pake.key"] = blake3_derive_key("phantomroom 2026 spake2 key v1", key)
-
-
 def sas(root, nonce_i, nonce_r):
     stream = iter(blake3(b"phantomroom 2026 sas v2" + root + nonce_i + nonce_r, 512))
 
@@ -136,7 +116,7 @@ def sas(root, nonce_i, nonce_r):
 
 
 def handshake_vectors(out):
-    k_pake = out["pake.key"]
+    k_pake = out["code.stretched_pake_secret"]
     nonce_i, nonce_r = filler("sas nonce i", 32), filler("sas nonce r", 32)
     secret_i, secret_r = filler("x25519 i", 32), filler("x25519 r", 32)
     seed, message = filler("ml-kem seed", 64), filler("ml-kem message", 32)
@@ -258,16 +238,6 @@ def shares(secret, slopes):
     ]
 
 
-def share_vectors(out):
-    descriptor = f"{out['code.onion_address']}:80".encode()
-    key = blake3_derive_key("phantomroom 2026 onion descriptor v1", out["code.pake_secret"])
-    nonce = filler("descriptor nonce", NONCE)
-    sealed = nonce + xchacha20poly1305_seal(key, nonce, descriptor, b"phantomroom-descriptor-v1")
-    out["shamir.descriptor"] = descriptor.decode()
-    for x, share in enumerate(shares(sealed, filler("descriptor slopes", len(sealed))), 1):
-        out[f"shamir.share_{x}"] = bytes([x]) + share
-
-
 def multipath_vectors(out):
     root = out["handshake.root_key"]
     host, joiner = b"\x01", b"\x02"
@@ -330,35 +300,13 @@ def transcript_vectors(out):
     out["transcript.words"] = words_of(digest, 4)
 
 
-def mailbox_vectors(out):
-    endpoint, minute, bits = "mailbox.onion:7001", 29_000_000, 10
-    tag, payload = out["code.slot_tag"], out["shamir.share_1"]
-    context = blake3(
-        b"phantomroom-pow-context-v2" + b"\0" + tag
-        + u64(len(endpoint)) + endpoint.encode() + u64(len(payload)) + payload
-    )
-    prefix = b"phantomroom-pow-v2" + context + u64(minute)
-    nonce = 0
-    while int.from_bytes(blake3(prefix + u64(nonce)), "big") >> (256 - bits):
-        nonce += 1
-    out["mailbox.pow_context"] = context
-    out["mailbox.pow_nonce"] = str(nonce)
-    out["mailbox.put"] = (
-        b"\x02\x00" + tag + u64(minute) + u64(nonce) + u16(len(payload)) + payload
-    )
-    out["mailbox.get"] = b"\x02\x01" + tag + bytes(18)
-
-
 def compute(stretched):
     out = {}
     code_vectors(out, stretched)
-    pake_vectors(out)
     handshake_vectors(out)
     ratchet_vectors(out)
-    share_vectors(out)
     multipath_vectors(out)
     transcript_vectors(out)
-    mailbox_vectors(out)
     return {
         name: value.hex() if isinstance(value, bytes) else value for name, value in out.items()
     }

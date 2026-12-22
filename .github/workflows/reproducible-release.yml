@@ -67,7 +67,7 @@ jobs:
           # on crates.io, so those are reported as SKIP instead of failing;
           # any other error still breaks the build. Publish order is
           #   phantom-mem -> phantom-crypto -> phantom-tripwire ->
-          #   phantom-wasm-cdr / phantom-mailboxd -> phantom-net -> phantom-app
+          #   phantom-wasm-cdr -> phantom-net -> phantom-app
           bash .github/scripts/publish-gate.sh
 
       - name: Build CDR guest

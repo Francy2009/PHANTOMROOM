@@ -9,7 +9,6 @@ specification before any vector is produced.
 """
 
 import hashlib
-import hmac
 import struct
 from array import array
 
@@ -232,12 +231,6 @@ def ed_recover_x(y, sign):
     return P - x if x & 1 != sign else x
 
 
-def ed_decode(data):
-    value = int.from_bytes(data, "little")
-    y, sign = value & (2**255 - 1), value >> 255
-    return (ed_recover_x(y, sign), y, 1)
-
-
 def ed_encode(point):
     x, y, z = point
     inverse = pow(z, -1, P)
@@ -285,39 +278,6 @@ def ed25519_sign(seed, message):
 
 
 # ---- HKDF-SHA256 (RFC 5869) --------------------------------------------------------
-
-
-def hkdf_sha256(salt, material, info, length):
-    key = hmac.digest(salt or b"\0" * 32, material, "sha256")
-    out = block = b""
-    counter = 1
-    while len(out) < length:
-        block = hmac.digest(key, block + info + bytes([counter]), "sha256")
-        out += block
-        counter += 1
-    return out[:length]
-
-
-# ---- SPAKE2 over Ed25519, as in python-spake2 (the wire format of the Rust crate) --
-
-SPAKE2_M = bytes.fromhex("15cfd18e385952982b6a8f8c7854963b58e34388c8e6dae891db756481a02312")
-SPAKE2_N = bytes.fromhex("f04f2e7eb734b2a8f8b472eaf9c3c632576ac64aea650b496a8a20ff00e583c3")
-
-
-def _spake2_password(password):
-    return int.from_bytes(hkdf_sha256(b"", password, b"SPAKE2 pw", 48), "big") % L
-
-
-def spake2_message(password, scalar, blinding):
-    blind = ed_mul(_spake2_password(password), ed_decode(blinding))
-    return ed_encode(ed_add(ed_mul(scalar, ED_BASE), blind))
-
-
-def spake2_key(password, id_a, id_b, message_a, message_b, scalar, peer_message, peer_blinding):
-    unblind = ed_mul(L - _spake2_password(password), ed_decode(peer_blinding))
-    shared = ed_encode(ed_mul(scalar, ed_add(ed_decode(peer_message), unblind)))
-    parts = [hashlib.sha256(item).digest() for item in (password, id_a, id_b)]
-    return hashlib.sha256(b"".join([*parts, message_a, message_b, shared])).digest()
 
 
 # ---- ML-KEM-768 (FIPS 203) -----------------------------------------------------------
@@ -607,10 +567,6 @@ def self_check():
     same("RFC 8032 signature 1", ed25519_sign(seed, b""),
          "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
          "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
-    # RFC 5869, A.1.
-    same("RFC 5869 A.1",
-         hkdf_sha256(bytes(range(13)), b"\x0b" * 22, bytes(range(0xF0, 0xFA)), 42),
-         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
     # RFC 9106, 5.3.
     same("RFC 9106 5.3",
          argon2id(b"\x01" * 32, b"\x02" * 16, 3, 32, 4, 32, b"\x03" * 8, b"\x04" * 12),

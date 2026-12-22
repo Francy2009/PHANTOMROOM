@@ -2,7 +2,8 @@
 //!
 //! Flow:
 //!
-//! 1. SPAKE2 over `Ed25519Group` derives `K_pake` from the room code;
+//! 1. both people derive `K_pake` from the room code they share
+//!    ([`RoomCode::stretch`](crate::code::RoomCode::stretch));
 //! 2. `K_pake` deterministically derives the X25519 key used for Tor v3
 //!    `KS_tor_client_auth`;
 //! 3. the tunnel performs an ephemeral X25519 + ML-KEM-768 exchange
@@ -24,7 +25,6 @@
 
 use ml_kem::{DecapsulationKey, MlKem768};
 use serde::{Deserialize, Serialize};
-use spake2::{Ed25519Group, Identity, Password, Spake2};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -64,9 +64,6 @@ pub const KDF_CONTEXT_SAS_COMMITMENT: &str = "phantomroom 2026 sas commitment v1
 /// Size of the SAS nonces in bytes.
 pub const SAS_NONCE_LEN: usize = 32;
 
-/// Domain separation context for the SPAKE2 output key.
-pub const KDF_CONTEXT_PAKE_KEY: &str = "phantomroom 2026 spake2 key v1";
-
 /// Domain separation context for the hybrid root key.
 pub const KDF_CONTEXT_ROOT_KEY: &str = "phantomroom 2026 handshake root v1";
 
@@ -74,43 +71,6 @@ pub const KDF_CONTEXT_ROOT_KEY: &str = "phantomroom 2026 handshake root v1";
 pub const SAS_EMOJI: [&str; 16] = [
     "🦊", "🐼", "🦉", "🐙", "🦁", "🐸", "🦄", "🐝", "🦋", "🐢", "🦕", "🐳", "🦔", "🐧", "🦎", "🐬",
 ];
-
-/// Opaque SPAKE2 state; single-use.
-pub struct PakeState(Spake2<Ed25519Group>);
-
-/// Starts the SPAKE2 `A` role (Host).
-pub fn pake_start_a(pake_secret: &[u8; 32], id_a: &[u8], id_b: &[u8]) -> (PakeState, Vec<u8>) {
-    let (state, message) = Spake2::<Ed25519Group>::start_a(
-        &Password::new(pake_secret),
-        &Identity::new(id_a),
-        &Identity::new(id_b),
-    );
-    (PakeState(state), message)
-}
-
-/// Starts the SPAKE2 `B` role (Joiner).
-pub fn pake_start_b(pake_secret: &[u8; 32], id_a: &[u8], id_b: &[u8]) -> (PakeState, Vec<u8>) {
-    let (state, message) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(pake_secret),
-        &Identity::new(id_a),
-        &Identity::new(id_b),
-    );
-    (PakeState(state), message)
-}
-
-/// Completes SPAKE2 and derives the 256-bit `K_pake`.
-pub fn pake_finish(
-    state: PakeState,
-    peer_message: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, HandshakeError> {
-    let mut raw = state
-        .0
-        .finish(peer_message)
-        .map_err(|_| HandshakeError::PakeFailed)?;
-    let key = blake3::derive_key(KDF_CONTEXT_PAKE_KEY, &raw);
-    raw.zeroize();
-    Ok(Zeroizing::new(key))
-}
 
 /// Deterministic Tor v3 client-auth X25519 keypair derived from `K_pake`.
 pub struct TorClientAuth {
@@ -544,8 +504,6 @@ fn uniform_index(reader: &mut blake3::OutputReader, bound: u8) -> usize {
 /// Handshake failures.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HandshakeError {
-    #[error("SPAKE2 exchange failed")]
-    PakeFailed,
     #[error("transcript MAC verification failed")]
     MacMismatch,
     #[error("SAS nonce does not match its commitment")]
@@ -634,57 +592,11 @@ mod tests {
         assert_ne!(first.public, [0u8; 32]);
     }
 
-    /// Gives SPAKE2 the bytes of a vector instead of random ones.
-    struct FixedRng(std::vec::IntoIter<u8>);
-
-    impl rand_core::RngCore for FixedRng {
-        fn next_u32(&mut self) -> u32 {
-            unimplemented!("SPAKE2 only fills buffers")
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            unimplemented!("SPAKE2 only fills buffers")
-        }
-
-        fn fill_bytes(&mut self, buffer: &mut [u8]) {
-            for byte in buffer {
-                *byte = self.0.next().expect("enough bytes in the vector");
-            }
-        }
-
-        fn try_fill_bytes(&mut self, buffer: &mut [u8]) -> Result<(), rand_core::Error> {
-            self.fill_bytes(buffer);
-            Ok(())
-        }
-    }
-
-    impl rand_core::CryptoRng for FixedRng {}
-
-    #[test]
-    fn spake2_matches_the_independent_reference() {
-        use crate::vectors;
-
-        let password = Password::new(vectors::array::<32>("code.pake_secret"));
-        let host = Identity::new(b"phantomroom-host");
-        let joiner = Identity::new(b"phantomroom-joiner");
-        let rng = |name| FixedRng(vectors::bytes(name).into_iter());
-        let (a, message_a) =
-            Spake2::start_a_with_rng(&password, &host, &joiner, rng("pake.entropy_a"));
-        let (b, message_b) =
-            Spake2::start_b_with_rng(&password, &host, &joiner, rng("pake.entropy_b"));
-        assert_eq!(message_a, vectors::bytes("pake.message_a"));
-        assert_eq!(message_b, vectors::bytes("pake.message_b"));
-        for (state, message) in [(a, message_b), (b, message_a)] {
-            let key = pake_finish(PakeState(state), &message).expect("key");
-            assert_eq!(*key, vectors::array("pake.key"));
-        }
-    }
-
     #[test]
     fn handshake_matches_the_independent_reference() {
         use crate::vectors;
 
-        let k_pake: [u8; 32] = vectors::array("pake.key");
+        let k_pake: [u8; 32] = vectors::array("code.stretched_pake_secret");
         let init_wire = vectors::bytes("handshake.init");
         let resp_wire = vectors::bytes("handshake.resp");
         let init: HandshakeInit = postcard::from_bytes(&init_wire).expect("init");
