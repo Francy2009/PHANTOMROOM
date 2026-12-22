@@ -7,7 +7,7 @@
 //! a peer inside the process. There is no way to connect to an IP address.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,9 @@ use phantom_crypto::handshake::{
 };
 use phantom_crypto::multipath::{LinkKeys, PathPolicy, Side, PATHS, PATH_THRESHOLD};
 use phantom_crypto::pq_ratchet::{
-    RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_PANIC_WIPE, CELL_SAS_CONFIRM,
+    RatchetCell, CELL_CHAT_MSG, CELL_CHAT_RECEIPT, CELL_DATA_LEN, CELL_FILE_ACCEPT,
+    CELL_FILE_CHUNK, CELL_FILE_COMPLETE, CELL_FILE_OFFER, CELL_FILE_REJECT, CELL_PANIC_WIPE,
+    CELL_SAS_CONFIRM,
 };
 use phantom_crypto::transcript::{Direction, Transcript, TranscriptFingerprint, TranscriptItem};
 use phantom_crypto::RatchetCheckpoint;
@@ -38,6 +40,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
+
+use crate::delivery::{decode_receipt, encode_receipt, Inbox, Outbox, Shown};
 
 /// Maximum accepted handshake frame (init is ~1.3 KiB).
 pub const MAX_HANDSHAKE_FRAME: usize = 8 * 1024;
@@ -66,7 +70,28 @@ pub enum SessionEvent {
     /// Handshake finished and the SAS is ready.
     Sas(SasCode),
     /// Remote chat line.
-    Chat(String),
+    Chat {
+        /// Text, without what could deceive the reader.
+        text: String,
+        /// To be confirmed once the line is on screen: the other person then
+        /// sees it as delivered.
+        shown: Shown,
+    },
+    /// The other person's app has shown every chat line up to this one,
+    /// included (see [`SessionHandle::send_chat`]).
+    ChatDelivered(u64),
+    /// This chat line did not leave and never will.
+    ChatNotSent(u64),
+    /// The other person's app has checked and stored this file (see
+    /// [`SessionHandle::send_file`]).
+    FileDelivered(u64),
+    /// This file was not delivered.
+    FileNotDelivered {
+        /// Which one.
+        id: u64,
+        /// Why.
+        reason: FileFailure,
+    },
     /// Remote file received, verified and CDR-sanitised.
     File {
         /// Sanitised base name.
@@ -122,6 +147,33 @@ pub enum SessionEvent {
     SecurityAlert(String),
     /// Session closed.
     Closed(String),
+}
+
+/// Why a file was not delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFailure {
+    /// The verification words are not confirmed on both sides.
+    NotVerified,
+    /// The other app refused it: no room left, too many files, or contents
+    /// that are not what they claim to be.
+    Refused,
+    /// Both people were sending a file at the same moment.
+    Busy,
+    /// No confirmation in time. The file may have arrived all the same.
+    NoAnswer,
+    /// Anything else.
+    Failed,
+}
+
+impl From<NetError> for FileFailure {
+    fn from(error: NetError) -> Self {
+        match error {
+            NetError::FileRefused => Self::Refused,
+            NetError::TransferBusy => Self::Busy,
+            NetError::Timeout => Self::NoAnswer,
+            _ => Self::Failed,
+        }
+    }
 }
 
 /// Steps of a code-only Tor session, reported to the UI.
@@ -180,9 +232,16 @@ const PATH_REPORT_DELAY: Duration = Duration::from_secs(1);
 /// Commands sent from the UI to the session actor.
 pub enum SessionCommand {
     /// Send a chat line.
-    SendChat(String),
+    SendChat {
+        /// Returned by [`SessionHandle::send_chat`].
+        id: u64,
+        /// At most [`MAX_CHAT_BYTES`].
+        text: String,
+    },
     /// Send a sanitised file.
     SendFile {
+        /// Returned by [`SessionHandle::send_file`].
+        id: u64,
         /// Base name.
         name: String,
         /// Content class.
@@ -217,6 +276,9 @@ pub enum SessionError {
     /// Tunnel failed.
     #[error("session network failed: {0}")]
     Net(#[from] NetError),
+    /// A chat line longer than [`MAX_CHAT_BYTES`].
+    #[error("message too long")]
+    TooLong,
     /// Command queue is full.
     #[error("session command queue is full")]
     Backpressure,
@@ -276,6 +338,7 @@ pub struct SessionHandle {
     command_tx: mpsc::Sender<SessionCommand>,
     control_tx: mpsc::Sender<SessionCommand>,
     panic_tx: mpsc::Sender<()>,
+    next_id: Arc<AtomicU64>,
     tasks: Arc<SessionTasks>,
 }
 
@@ -303,6 +366,7 @@ impl SessionHandle {
             command_tx,
             control_tx,
             panic_tx,
+            next_id: Arc::default(),
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -338,6 +402,7 @@ impl SessionHandle {
             command_tx,
             control_tx,
             panic_tx,
+            next_id: Arc::default(),
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
@@ -361,29 +426,47 @@ impl SessionHandle {
             command_tx,
             control_tx,
             panic_tx,
+            next_id: Arc::default(),
             tasks: Arc::new(SessionTasks {
                 handles: vec![handle],
             }),
         }
     }
 
-    /// Sends a chat line.
-    pub fn send_chat(&self, text: impl Into<String>) -> Result<(), SessionError> {
-        self.try_send_control(SessionCommand::SendChat(text.into()))
+    /// Sends a chat line and returns its number: what became of it comes later,
+    /// with [`SessionEvent::ChatDelivered`] or [`SessionEvent::ChatNotSent`].
+    pub fn send_chat(&self, text: impl Into<String>) -> Result<u64, SessionError> {
+        let text = text.into();
+        if text.len() > MAX_CHAT_BYTES {
+            return Err(SessionError::TooLong);
+        }
+        let id = self.next_id();
+        self.try_send_control(SessionCommand::SendChat { id, text })?;
+        Ok(id)
     }
 
-    /// Sends a sanitised file.
+    /// Sends a sanitised file and returns its number: what became of it comes
+    /// later, with [`SessionEvent::FileDelivered`] or
+    /// [`SessionEvent::FileNotDelivered`].
     pub fn send_file(
         &self,
         name: impl Into<String>,
         kind: CdrKind,
         payload: Arc<SecretVec>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<u64, SessionError> {
+        let id = self.next_id();
         self.try_send(SessionCommand::SendFile {
+            id,
             name: name.into(),
             kind,
             payload,
-        })
+        })?;
+        Ok(id)
+    }
+
+    /// Numbers grow in the order of sending.
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Changes the tunnel gear.
@@ -885,6 +968,13 @@ async fn run_authenticated(
     let _ = event_tx.send(SessionEvent::Sas(sas)).await;
     let gate = SasGate::with_ledger(&root_key, role);
     let control_gate = gate.clone();
+    let file_gate = gate.clone();
+    let file_sender = sender.clone();
+    let receipt_sender = sender.clone();
+    // Files take minutes: their cells go to a task of their own, so that what
+    // is written meanwhile is shown, and confirmed, when it arrives.
+    let (file_cells, file_receiver) = receiver.branch();
+    let (inbox, mut shown) = Inbox::new();
     let panic_sender = sender.clone();
     let control_sender = sender.clone();
     let (stop_tx, stop_rx) = watch::channel(());
@@ -892,20 +982,22 @@ async fn run_authenticated(
     let mut checkpoint_stop = stop_rx.clone();
     let paths_stop = stop_rx.clone();
     let mut silence_stop = stop_rx.clone();
+    let mut receipt_stop = stop_rx.clone();
     let mut control_stop = stop_rx;
-    let result = tokio::join!(
+    tokio::join!(
         async {
-            let result = dispatcher(
-                sender,
-                receiver,
-                role,
-                event_tx,
-                &mut channels.commands,
-                gate,
-            )
-            .await;
+            tokio::select! {
+                () = conversation(sender, receiver, role, event_tx, gate, inbox, file_cells) => {}
+                () = files(
+                    file_sender,
+                    file_receiver,
+                    role,
+                    event_tx,
+                    &mut channels.commands,
+                    file_gate,
+                ) => {}
+            }
             let _ = stop_tx.send(());
-            result
         },
         async {
             loop {
@@ -973,11 +1065,30 @@ async fn run_authenticated(
                     _ = silence_stop.changed() => break,
                 }
             }
+        },
+        async {
+            loop {
+                tokio::select! {
+                    changed = shown.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        // Only the latest number: it covers the previous ones.
+                        let receipt = encode_receipt(*shown.borrow_and_update());
+                        let Ok(cell) = RatchetCell::new(CELL_CHAT_RECEIPT, 0, receipt) else {
+                            break;
+                        };
+                        if receipt_sender.send(cell).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = receipt_stop.changed() => break,
+                }
+            }
         }
-    )
-    .0;
+    );
     tunnel_tasks.abort();
-    result
+    Ok(())
 }
 
 async fn handshake_initiator<S>(
@@ -1052,6 +1163,7 @@ struct SasGate {
     peer: Arc<AtomicBool>,
     files_accepted: u32,
     ledger: Option<Arc<std::sync::Mutex<Ledger>>>,
+    outbox: Arc<std::sync::Mutex<Outbox>>,
 }
 
 /// Conversation transcript plus the direction of locally sent items.
@@ -1090,6 +1202,13 @@ impl SasGate {
         Some(ledger.transcript.fingerprint())
     }
 
+    /// Chat lines sent and not yet confirmed.
+    fn outbox(&self) -> std::sync::MutexGuard<'_, Outbox> {
+        self.outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn open(&self) -> bool {
         self.local.load(Ordering::Acquire) && self.peer.load(Ordering::Acquire)
     }
@@ -1103,23 +1222,22 @@ impl SasGate {
     }
 }
 
-enum DispatcherEvent {
-    Incoming(Result<RatchetCell, NetError>),
-    Command(Option<SessionCommand>),
-}
-
-async fn dispatcher(
+/// Reads the tunnel until it closes. Everything is handled as soon as it
+/// arrives, except the cells of files, which go to [`files`].
+async fn conversation(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
     role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
-    commands: &mut mpsc::Receiver<SessionCommand>,
-    mut gate: SasGate,
-) -> Result<(), SessionError> {
-    let mut deferred = VecDeque::new();
+    gate: SasGate,
+    mut inbox: Inbox,
+    file_cells: mpsc::Sender<RatchetCell>,
+) {
     let mut security_alerted = false;
     loop {
-        if receiver.take_security_alert() && !security_alerted {
+        let incoming = receiver.recv().await;
+        let flooded = receiver.take_security_alert();
+        if flooded && !security_alerted {
             security_alerted = true;
             let _ = event_tx
                 .send(SessionEvent::SecurityAlert(
@@ -1127,79 +1245,35 @@ async fn dispatcher(
                 ))
                 .await;
         }
-        let event = tokio::select! {
-            incoming = receiver.recv() => DispatcherEvent::Incoming(incoming),
-            command = commands.recv() => DispatcherEvent::Command(command),
+        let Ok(cell) = incoming else {
+            let reason = if security_alerted {
+                "tunnel closed after invalid-cell flood"
+            } else {
+                "tunnel closed"
+            };
+            let _ = event_tx.send(SessionEvent::Closed(reason.to_owned())).await;
+            return;
         };
-        match event {
-            DispatcherEvent::Incoming(Ok(cell)) => {
-                handle_incoming(
-                    cell,
-                    &sender,
-                    role,
-                    &mut receiver,
-                    event_tx,
-                    &mut deferred,
-                    &mut gate,
-                )
-                .await;
+        match cell.cell_type {
+            CELL_FILE_OFFER if cell.stream_id == peer_stream(role) && !gate.open() => {
+                // Never run CDR or touch the vault before the SAS gate opens.
+                let _ = FileTransfer::reject(&sender, role).await;
             }
-            DispatcherEvent::Incoming(Err(_)) => {
-                let flooded = receiver.take_security_alert();
-                if flooded && !security_alerted {
-                    security_alerted = true;
-                    let _ = event_tx
-                        .send(SessionEvent::SecurityAlert(
-                            "unauthenticated cell flood detected".to_owned(),
-                        ))
-                        .await;
-                }
-                let reason = if flooded || security_alerted {
-                    "tunnel closed after invalid-cell flood"
-                } else {
-                    "tunnel closed"
-                };
-                let _ = event_tx.send(SessionEvent::Closed(reason.to_owned())).await;
-                break;
+            CELL_FILE_OFFER | CELL_FILE_ACCEPT | CELL_FILE_REJECT | CELL_FILE_CHUNK
+            | CELL_FILE_COMPLETE => {
+                let _ = file_cells.send(cell).await;
             }
-            DispatcherEvent::Command(Some(command)) => {
-                handle_file_command(
-                    command,
-                    &sender,
-                    role,
-                    &mut receiver,
-                    event_tx,
-                    &mut deferred,
-                    &mut gate,
-                )
-                .await;
-            }
-            DispatcherEvent::Command(None) => break,
-        }
-        while let Some(cell) = deferred.pop_front() {
-            handle_incoming(
-                cell,
-                &sender,
-                role,
-                &mut receiver,
-                event_tx,
-                &mut deferred,
-                &mut gate,
-            )
-            .await;
+            _ => handle_message(&cell, event_tx, &gate, &mut inbox).await,
         }
     }
-    Ok(())
 }
 
-async fn handle_incoming(
-    cell: RatchetCell,
-    sender: &TunnelSender,
-    role: TunnelRole,
-    receiver: &mut TunnelReceiver,
+/// A cell that is not part of a file.
+async fn handle_message(
+    cell: &RatchetCell,
     event_tx: &mpsc::Sender<SessionEvent>,
-    deferred: &mut VecDeque<RatchetCell>,
-    gate: &mut SasGate,
+    gate: &SasGate,
+    inbox: &mut Inbox,
 ) {
     match cell.cell_type {
         CELL_CHAT_MSG => {
@@ -1210,9 +1284,27 @@ async fn handle_incoming(
             // so both peers hash the same thing.
             let fingerprint = gate.record(false, TranscriptItem::Chat(&cell.payload));
             let text = sanitize_chat_text(&cell.payload);
-            let _ = event_tx.send(SessionEvent::Chat(text)).await;
+            let was_complete = inbox.is_complete();
+            let shown = inbox.received(cell.stream_id);
+            if was_complete && !inbox.is_complete() {
+                let _ = event_tx
+                    .send(SessionEvent::SecurityAlert(
+                        "manca un messaggio dell'altra persona. Confrontate l'impronta della \
+                         conversazione (/impronta)"
+                            .to_owned(),
+                    ))
+                    .await;
+            }
+            let _ = event_tx.send(SessionEvent::Chat { text, shown }).await;
             if let Some(fingerprint) = fingerprint {
                 let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
+            }
+        }
+        CELL_CHAT_RECEIPT => {
+            let confirmed =
+                decode_receipt(&cell.payload).and_then(|shown| gate.outbox().confirm(shown));
+            if let Some(last) = confirmed {
+                let _ = event_tx.send(SessionEvent::ChatDelivered(last)).await;
             }
         }
         CELL_SAS_CONFIRM => {
@@ -1226,80 +1318,131 @@ async fn handle_incoming(
         CELL_PANIC_WIPE => {
             let _ = event_tx.send(SessionEvent::PeerPanic).await;
         }
-        CELL_FILE_OFFER => {
-            if cell.stream_id != peer_stream(role) {
-                return;
+        _ => {}
+    }
+}
+
+/// Sends and receives files, one at a time, until the interface goes away.
+async fn files(
+    sender: TunnelSender,
+    mut receiver: TunnelReceiver,
+    role: TunnelRole,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+    mut gate: SasGate,
+) {
+    let mut deferred = VecDeque::new();
+    loop {
+        tokio::select! {
+            incoming = receiver.recv() => {
+                let Ok(cell) = incoming else { return };
+                deferred.push_back(cell);
             }
-            if !gate.open() {
-                // Never run CDR or touch the vault before the SAS gate opens.
-                let _ = FileTransfer::reject(sender, role).await;
-                return;
-            }
-            if gate.files_accepted >= MAX_FILES_PER_SESSION {
-                let _ = FileTransfer::reject(sender, role).await;
-                let _ = event_tx
-                    .send(SessionEvent::Notice(
-                        "file budget exhausted for this session".to_owned(),
-                    ))
-                    .await;
-                return;
-            }
-            // Charge the offer before running CDR so malformed/bomb files
-            // cannot bypass the budget.
-            gate.files_accepted = gate.files_accepted.saturating_add(1);
-            match FileTransfer::receive_with(
-                sender,
-                receiver,
-                role,
-                Some(cell),
-                |size| size <= MAX_FILE_BYTES,
-                deferred,
-            )
-            .await
-            {
-                Ok((meta, payload)) => {
-                    let meta_hash = meta.hash;
-                    let (persisted_tx, persisted_rx) = oneshot::channel();
-                    if event_tx
-                        .send(SessionEvent::File {
-                            name: meta.name,
-                            kind: meta.kind,
-                            width: meta.width,
-                            height: meta.height,
-                            payload: Arc::new(payload),
-                            persisted: persisted_tx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    if tokio::time::timeout(FILE_PERSIST_TIMEOUT, persisted_rx).await != Ok(Ok(()))
-                    {
-                        return;
-                    }
-                    if let Some(fingerprint) = gate.record(false, TranscriptItem::File(meta_hash)) {
-                        let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
-                    }
-                    if let Err(error) = FileTransfer::acknowledge(sender, role).await {
-                        let _ = event_tx
-                            .send(SessionEvent::Notice(format!(
-                                "file completion acknowledgement failed: {error}"
-                            )))
-                            .await;
-                    }
-                }
-                Err(NetError::Closed) => {}
-                Err(error) => {
-                    let _ = event_tx
-                        .send(SessionEvent::Notice(format!(
-                            "file receive failed: {error}"
-                        )))
-                        .await;
-                }
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                handle_file_command(
+                    command,
+                    &sender,
+                    role,
+                    &mut receiver,
+                    event_tx,
+                    &mut deferred,
+                    &mut gate,
+                )
+                .await;
             }
         }
-        _ => {}
+        while let Some(cell) = deferred.pop_front() {
+            handle_file_offer(
+                cell,
+                &sender,
+                role,
+                &mut receiver,
+                event_tx,
+                &mut deferred,
+                &mut gate,
+            )
+            .await;
+        }
+    }
+}
+
+/// Receives the offered file. Outside a transfer any other cell means nothing.
+async fn handle_file_offer(
+    cell: RatchetCell,
+    sender: &TunnelSender,
+    role: TunnelRole,
+    receiver: &mut TunnelReceiver,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    deferred: &mut VecDeque<RatchetCell>,
+    gate: &mut SasGate,
+) {
+    if cell.cell_type != CELL_FILE_OFFER || cell.stream_id != peer_stream(role) {
+        return;
+    }
+    if gate.files_accepted >= MAX_FILES_PER_SESSION {
+        let _ = FileTransfer::reject(sender, role).await;
+        let _ = event_tx
+            .send(SessionEvent::Notice(
+                "file budget exhausted for this session".to_owned(),
+            ))
+            .await;
+        return;
+    }
+    // Charge the offer before running CDR so malformed/bomb files
+    // cannot bypass the budget.
+    gate.files_accepted = gate.files_accepted.saturating_add(1);
+    let received = FileTransfer::receive_with(
+        sender,
+        receiver,
+        role,
+        Some(cell),
+        |size| size <= MAX_FILE_BYTES,
+        deferred,
+    )
+    .await;
+    let (meta, payload) = match received {
+        Ok(received) => received,
+        Err(NetError::Closed) => return,
+        Err(error) => {
+            let _ = event_tx
+                .send(SessionEvent::Notice(format!(
+                    "file receive failed: {error}"
+                )))
+                .await;
+            return;
+        }
+    };
+    let (persisted_tx, persisted_rx) = oneshot::channel();
+    let event = SessionEvent::File {
+        name: meta.name,
+        kind: meta.kind,
+        width: meta.width,
+        height: meta.height,
+        payload: Arc::new(payload),
+        persisted: persisted_tx,
+    };
+    if event_tx.send(event).await.is_err() {
+        return;
+    }
+    match tokio::time::timeout(FILE_PERSIST_TIMEOUT, persisted_rx).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            // The interface could not keep it: the sender must know.
+            let _ = FileTransfer::reject(sender, role).await;
+            return;
+        }
+        Err(_) => return,
+    }
+    if let Some(fingerprint) = gate.record(false, TranscriptItem::File(meta.hash)) {
+        let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
+    }
+    if let Err(error) = FileTransfer::acknowledge(sender, role).await {
+        let _ = event_tx
+            .send(SessionEvent::Notice(format!(
+                "file completion acknowledgement failed: {error}"
+            )))
+            .await;
     }
 }
 
@@ -1310,24 +1453,21 @@ async fn handle_control_command(
     event_tx: &mpsc::Sender<SessionEvent>,
 ) {
     match command {
-        SessionCommand::SendChat(text) => {
-            if !gate.open() {
-                let _ = event_tx
-                    .send(SessionEvent::Notice(
-                        "SAS not confirmed; chat withheld".to_owned(),
-                    ))
-                    .await;
-                return;
-            }
+        SessionCommand::SendChat { id, text } => {
             let bytes = Zeroizing::new(text.into_bytes());
-            if let Ok(cell) = RatchetCell::new(CELL_CHAT_MSG, 0, bytes.to_vec()) {
-                if sender.send(cell).await.is_err() {
-                    let _ = event_tx
-                        .send(SessionEvent::Closed("tunnel closed".to_owned()))
-                        .await;
-                } else if let Some(fingerprint) = gate.record(true, TranscriptItem::Chat(&bytes)) {
-                    let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
-                }
+            let cell = RatchetCell::new(CELL_CHAT_MSG, 0, bytes.to_vec());
+            let (true, Ok(mut cell)) = (gate.open(), cell) else {
+                let _ = event_tx.send(SessionEvent::ChatNotSent(id)).await;
+                return;
+            };
+            // Before the message leaves: the answer must find it.
+            cell.stream_id = gate.outbox().sent(id);
+            if sender.send(cell).await.is_err() {
+                let _ = event_tx
+                    .send(SessionEvent::Closed("tunnel closed".to_owned()))
+                    .await;
+            } else if let Some(fingerprint) = gate.record(true, TranscriptItem::Chat(&bytes)) {
+                let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
             }
         }
         SessionCommand::SetGear(gear) => {
@@ -1345,11 +1485,11 @@ async fn handle_control_command(
                 }
             }
         }
-        SessionCommand::SendFile { .. } => {
+        // Files have a queue of their own.
+        SessionCommand::SendFile { id, .. } => {
+            let reason = FileFailure::Busy;
             let _ = event_tx
-                .send(SessionEvent::Notice(
-                    "another file transfer is already in progress".to_owned(),
-                ))
+                .send(SessionEvent::FileNotDelivered { id, reason })
                 .await;
         }
     }
@@ -1365,6 +1505,7 @@ async fn handle_file_command(
     gate: &mut SasGate,
 ) {
     let SessionCommand::SendFile {
+        id,
         name,
         kind,
         payload,
@@ -1373,10 +1514,9 @@ async fn handle_file_command(
         return;
     };
     if !gate.open() {
+        let reason = FileFailure::NotVerified;
         let _ = event_tx
-            .send(SessionEvent::Notice(
-                "SAS not confirmed; file withheld".to_owned(),
-            ))
+            .send(SessionEvent::FileNotDelivered { id, reason })
             .await;
         return;
     }
@@ -1392,18 +1532,24 @@ async fn handle_file_command(
     .await
     {
         Ok(hash) => {
+            let _ = event_tx.send(SessionEvent::FileDelivered(id)).await;
             if let Some(fingerprint) = gate.record(true, TranscriptItem::File(hash)) {
                 let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
             }
         }
         Err(NetError::Closed) => {}
         Err(error) => {
+            let reason = FileFailure::from(error);
             let _ = event_tx
-                .send(SessionEvent::Notice(format!("file send failed: {error}")))
+                .send(SessionEvent::FileNotDelivered { id, reason })
                 .await;
         }
     }
 }
+
+/// Maximum length of a chat line, in bytes: what fits in one cell. An accented
+/// letter takes two of them, an emoji four or more.
+pub const MAX_CHAT_BYTES: usize = CELL_DATA_LEN;
 
 /// Maximum number of characters retained from one peer chat cell.
 pub const MAX_CHAT_CHARS: usize = 4096;
@@ -1502,6 +1648,7 @@ mod tests {
         let file_task = tokio::spawn(async move {
             handle_file_command(
                 SessionCommand::SendFile {
+                    id: 0,
                     name: "note.txt".to_owned(),
                     kind: CdrKind::Text,
                     payload: Arc::new(SecretVec::from_slice(b"file").expect("secret")),
@@ -1522,7 +1669,10 @@ mod tests {
         assert_eq!(offer.cell_type, CELL_FILE_OFFER);
 
         handle_control_command(
-            SessionCommand::SendChat("during transfer".to_owned()),
+            SessionCommand::SendChat {
+                id: 1,
+                text: "during transfer".to_owned(),
+            },
             &sender,
             &control_gate,
             &control_event_tx,
@@ -1601,7 +1751,7 @@ mod tests {
                 match event {
                     SessionEvent::Sas(other) => assert!(sas.ct_eq(&other)),
                     SessionEvent::PeerSasConfirmed => saw_peer_sas = true,
-                    SessionEvent::Chat(_) => {
+                    SessionEvent::Chat { .. } => {
                         saw_chat = true;
                         break;
                     }

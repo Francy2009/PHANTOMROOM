@@ -193,7 +193,7 @@ impl FileTransfer {
             match cell.cell_type {
                 CELL_FILE_ACCEPT if cell.stream_id == stream_id && cell.payload.is_empty() => break,
                 CELL_FILE_REJECT if cell.stream_id == stream_id && cell.payload.is_empty() => {
-                    return Err(NetError::QuotaExhausted);
+                    return Err(NetError::FileRefused);
                 }
                 CELL_FILE_REJECT if cell.stream_id == stream_id && cell.payload == REJECT_BUSY => {
                     return Err(NetError::TransferBusy);
@@ -244,7 +244,11 @@ impl FileTransfer {
                     defer_panic(deferred, cell);
                     return Err(NetError::Closed);
                 }
-                CELL_FILE_COMPLETE if cell.stream_id == stream_id => {
+                // Refused after reading it: altered, or not what it says.
+                CELL_FILE_REJECT if cell.stream_id == stream_id && cell.payload.is_empty() => {
+                    return Err(NetError::FileRefused);
+                }
+                CELL_FILE_COMPLETE | CELL_FILE_REJECT if cell.stream_id == stream_id => {
                     return Err(NetError::MalformedFrame);
                 }
                 _ => defer(deferred, cell)?,
@@ -741,6 +745,99 @@ mod tests {
         assert!(matches!(responder, Err(NetError::TransferBusy)));
         initiator_tasks.abort();
         responder_tasks.abort();
+    }
+
+    /// The slowest speed sends four cells a second: the pieces of a file must
+    /// not pile up in a queue longer than the wait for the confirmation, nor
+    /// make a message wait for them.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_at_the_slowest_speed_is_confirmed_and_lets_messages_pass() {
+        const PIECES: usize = 160;
+        let (sender, mut receiver, remote_sender, mut remote_receiver, _local, _remote) =
+            tunnels(35);
+        sender.set_gear(MetronomeGear::Stealth).await.expect("gear");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let contents = vec![7u8; PIECES * FILE_CHUNK_BYTES];
+        let remote = async {
+            let mut pieces = 0;
+            let mut message = None;
+            loop {
+                let cell = remote_receiver.recv().await.expect("cell");
+                match cell.cell_type {
+                    CELL_FILE_OFFER => {
+                        assert_eq!(pieces, 0, "the offer comes first");
+                        send_control(&remote_sender, CELL_FILE_ACCEPT, cell.stream_id)
+                            .await
+                            .expect("accept");
+                    }
+                    CELL_FILE_CHUNK => pieces += 1,
+                    CELL_CHAT_MSG => message = Some((pieces, tokio::time::Instant::now())),
+                    CELL_FILE_COMPLETE => break,
+                    other => panic!("cell {other}"),
+                }
+            }
+            assert_eq!(pieces, PIECES);
+            FileTransfer::acknowledge(&remote_sender, TunnelRole::Responder)
+                .await
+                .expect("acknowledge");
+            message.expect("message")
+        };
+        let writer = sender.clone();
+        let (sent, (pieces, arrived), written) = tokio::join!(
+            FileTransfer::send(
+                &sender,
+                &mut receiver,
+                TunnelRole::Initiator,
+                "lungo.txt",
+                CdrKind::Text,
+                &contents,
+            ),
+            remote,
+            async {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let chat = RatchetCell::new(CELL_CHAT_MSG, 0, b"ciao".to_vec()).expect("cell");
+                writer.send(chat).await.expect("send");
+                tokio::time::Instant::now()
+            }
+        );
+        assert_eq!(
+            sent.expect("confirmed"),
+            *blake3::hash(&contents).as_bytes()
+        );
+        assert!(
+            (40..80).contains(&pieces),
+            "in the middle of the file: {pieces}"
+        );
+        assert!(arrived - written < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_refused_after_reading_it_is_reported_at_once() {
+        let (sender, mut receiver, remote_sender, mut remote_receiver, _local, _remote) =
+            tunnels(36);
+        let mut deferred = VecDeque::new();
+        let before = tokio::time::Instant::now();
+        let (sent, received) = tokio::join!(
+            FileTransfer::send(
+                &sender,
+                &mut receiver,
+                TunnelRole::Initiator,
+                "foto.png",
+                CdrKind::Png,
+                b"not a picture",
+            ),
+            FileTransfer::receive_with(
+                &remote_sender,
+                &mut remote_receiver,
+                TunnelRole::Responder,
+                None,
+                |_| true,
+                &mut deferred,
+            )
+        );
+        assert!(matches!(received, Err(NetError::CdrRejected)));
+        assert!(matches!(sent, Err(NetError::FileRefused)), "{sent:?}");
+        assert!(before.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

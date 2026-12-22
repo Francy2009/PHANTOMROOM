@@ -36,6 +36,15 @@ cargo build --release -p phantom-app
    completes the path), `/apri <n>` shows a received file, `Esc` closes the
    room, `F12` is the panic wipe.
 
+Every message and file you send has a tick: `✓` it is on its way, `✓✓` it has
+appeared in the other person's app (for a file: checked and stored), `✗` it did
+not arrive, or for a file no confirmation came in time: the app says which.
+`✓✓` does not mean that it was read. The confirmation takes the
+place of a noise cell, so nothing changes for whoever watches the traffic. It
+is the other app that sends it: one modified on purpose can lie about what it
+received, but cannot confirm something you did not send. Messages are
+numbered: if one went missing, the app would say so and stop confirming.
+
 ### Security features of the terminal app
 
 - **Confirmation under duress.** On the verification page press `C` instead of
@@ -119,7 +128,8 @@ network), to try the interface. `phantom --help` lists the options.
 ```
 
 Cell types: `0x00 CHAFF`, `0x01 SAS_CONFIRM`, `0x02 CHAT_MSG`,
-`0x03 RATCHET_KEM_INIT`, `0x04 RATCHET_KEM_RESP`, `0x10 FILE_OFFER`,
+`0x03 RATCHET_KEM_INIT`, `0x04 RATCHET_KEM_RESP`, `0x05 CHAT_RECEIPT`
+(every message up to this number was shown, u64 LE), `0x10 FILE_OFFER`,
 `0x11 FILE_ACCEPT`, `0x12 FILE_REJECT`, `0x13 FILE_CHUNK`,
 `0x14 FILE_COMPLETE`, `0xFF PANIC_WIPE`.
 

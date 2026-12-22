@@ -4,6 +4,7 @@ use phantom_crypto::RoomCode;
 use phantom_tripwire::UsbDeviceKey;
 
 use super::*;
+use crate::app_state::Delivery;
 
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -484,4 +485,78 @@ async fn a_tripwire_that_fired_is_not_replaced() {
     fired.fire();
     assert!(!app.ensure_tripwire_armed());
     assert!(Arc::ptr_eq(&app.tripwire().expect("still there"), &fired));
+}
+
+/// The next session event, handled as the main loop does.
+async fn next_event(app: &mut TuiApp) {
+    let rx = app.session_rx().expect("rx");
+    let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("timeout")
+        .expect("event");
+    app.on_session_event(event);
+}
+
+fn deliveries(app: &TuiApp) -> Vec<Delivery> {
+    let lines = app.state().chat().iter();
+    lines
+        .filter_map(|line| Some(line.outgoing?.delivery))
+        .collect()
+}
+
+/// From the keyboard to the second tick, with the peer of the practice room.
+#[tokio::test(start_paused = true)]
+async fn what_is_written_gets_its_ticks() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    while app.screen() != Screen::Verify {
+        next_event(&mut app).await;
+    }
+    app.on_event(&key(KeyCode::Char('s')));
+    while app.screen() != Screen::Chat {
+        next_event(&mut app).await;
+    }
+    for text in ["ciao", "come va?"] {
+        type_text(&mut app, text);
+        app.on_event(&key(KeyCode::Enter));
+    }
+    assert_eq!(deliveries(&app), [Delivery::Travelling; 2]);
+    while deliveries(&app) != [Delivery::Delivered; 2] {
+        next_event(&mut app).await;
+    }
+    assert_eq!(app.missing(), None);
+}
+
+/// A message that does not fit used to disappear without a word.
+#[tokio::test]
+async fn a_message_that_does_not_fit_is_never_lost() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.state.set_screen(Screen::Chat);
+
+    app.on_event(&Event::Paste("è".repeat(MAX_CHAT_BYTES / 2 + 1)));
+    assert_eq!(app.state().chat_input(), "");
+    assert!(app.status().contains("troppo lungo"), "{}", app.status());
+
+    let full = "è".repeat(MAX_CHAT_BYTES / 2);
+    app.on_event(&Event::Paste(full.clone()));
+    app.status.clear();
+    app.on_event(&key(KeyCode::Char('è')));
+    assert_eq!(
+        app.state().chat_input(),
+        full,
+        "one byte is left, it takes two"
+    );
+    assert!(
+        app.status().contains("limite di lunghezza"),
+        "{}",
+        app.status()
+    );
+    app.on_event(&key(KeyCode::Char('.')));
+    assert_eq!(app.state().chat_input().len(), MAX_CHAT_BYTES);
+
+    app.on_event(&key(KeyCode::Enter));
+    assert_eq!(app.state().chat_input(), "");
+    assert_eq!(app.state().chat()[0].text().len(), MAX_CHAT_BYTES);
+    assert_eq!(deliveries(&app), [Delivery::Travelling]);
 }

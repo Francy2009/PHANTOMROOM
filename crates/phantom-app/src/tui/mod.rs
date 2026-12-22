@@ -38,11 +38,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use zeroize::Zeroize;
 
-use crate::app_state::{AppEvent, AppState, ChatParty, Screen};
+use crate::app_state::{AppEvent, AppState, ChatParty, Delivery, Screen};
 use crate::cover::CoverTraffic;
 use crate::observers::{Finding, Severity};
 use crate::outgoing_file::{load_file, LoadedFile};
-use crate::session::{OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL};
+use crate::session::{
+    FileFailure, OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL, MAX_CHAT_BYTES,
+};
 
 /// Words shown for a rotating-verification checkpoint.
 pub const CHECKPOINT_WORDS: usize = 3;
@@ -77,6 +79,13 @@ pub const SAS_WORDS: [&str; 16] = [
     "lucertola",
     "delfino",
 ];
+
+/// Status of the conversation when there is nothing else to say.
+const CHANNEL_READY: &str = "Canale cifrato attivo.";
+
+/// Status when the message being written cannot grow any more.
+const MESSAGE_FULL: &str = "Messaggio al limite di lunghezza (circa 4000 lettere): invialo e \
+                            continua in un altro.";
 
 /// Home menu entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +158,6 @@ pub struct TuiApp {
     tripwire_trigger: Option<Arc<PanicTrigger>>,
     file_loads: JoinSet<(u64, Result<Arc<LoadedFile>, String>)>,
     load_epoch: u64,
-    /// Files this side sent, by vault id (for the file list).
-    sent_files: Vec<u64>,
     /// When the published code stops being accepted (host side only).
     code_deadline: Option<Instant>,
     /// The one-shot onion service was stopped and its keys wiped.
@@ -198,7 +205,6 @@ impl TuiApp {
             tripwire_trigger: None,
             file_loads: JoinSet::new(),
             load_epoch: 0,
-            sent_files: Vec::new(),
             code_deadline: None,
             service_retired: false,
             peer_duress: false,
@@ -280,12 +286,6 @@ impl TuiApp {
     #[must_use]
     pub const fn cage(&self) -> Option<CageReport> {
         self.cage
-    }
-
-    /// Whether this file id was sent (rather than received).
-    #[must_use]
-    pub fn is_sent_file(&self, id: u64) -> bool {
-        self.sent_files.contains(&id)
     }
 
     /// Asks for conversations over several paths (`--percorsi`).
@@ -530,6 +530,12 @@ impl TuiApp {
             }
             Screen::Chat if self.overlay.is_none() => {
                 let mut input = self.state.chat_input().to_owned();
+                if input.len() + clean.len() > MAX_CHAT_BYTES {
+                    self.status = "Testo troppo lungo da incollare: un messaggio ha al massimo \
+                                   circa 4000 lettere. Non è stato inserito."
+                        .to_owned();
+                    return;
+                }
                 input.push_str(&clean);
                 self.state.set_chat_input(input);
             }
@@ -720,9 +726,11 @@ impl TuiApp {
                 return Flow::Continue;
             }
             KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if input.chars().count() < crate::session::MAX_CHAT_CHARS {
-                    input.push(character);
+                if input.len() + character.len_utf8() > MAX_CHAT_BYTES {
+                    self.status = MESSAGE_FULL.to_owned();
+                    return Flow::Continue;
                 }
+                input.push(character);
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -802,9 +810,12 @@ impl TuiApp {
             return Flow::Continue;
         };
         match session.send_chat(line) {
-            Ok(()) => {
-                self.state.send_chat();
+            Ok(id) => {
+                self.state.send_chat(id);
                 self.chat_scroll = 0;
+                if self.status == MESSAGE_FULL {
+                    self.status = CHANNEL_READY.to_owned();
+                }
             }
             Err(error) => self.system(format!("Invio non riuscito: {error}")),
         }
@@ -896,10 +907,13 @@ impl TuiApp {
             self.system("Nessuna connessione attiva: file non inviato.");
             return;
         };
-        if let Err(error) = session.send_file(file.name.clone(), file.kind, file.original.clone()) {
-            self.system(format!("Invio del file non riuscito: {error}"));
-            return;
-        }
+        let sent = match session.send_file(file.name.clone(), file.kind, file.original.clone()) {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.system(format!("Invio del file non riuscito: {error}"));
+                return;
+            }
+        };
         match self.state.store_file(
             file.name.clone(),
             file.kind,
@@ -908,7 +922,7 @@ impl TuiApp {
             file.payload.clone(),
         ) {
             Ok(id) => {
-                self.sent_files.push(id);
+                self.state.mark_file_sent(id, sent);
                 self.system(format!(
                     "File in invio: {} ({}). /apri {} per vederlo.",
                     file.name,
@@ -916,7 +930,10 @@ impl TuiApp {
                     self.file_number(id)
                 ));
             }
-            Err(_) => self.system("File inviato, ma non tenuto in memoria: spazio esaurito."),
+            Err(_) => self.system(format!(
+                "File in invio: {}. Non ne tengo una copia: spazio esaurito.",
+                file.name
+            )),
         }
     }
 
@@ -962,7 +979,7 @@ impl TuiApp {
     fn enter_chat_if_ready(&mut self) {
         if self.state.screen() == Screen::Chat {
             self.chat_scroll = 0;
-            self.status = "Canale cifrato attivo.".to_owned();
+            self.status = CHANNEL_READY.to_owned();
         }
     }
 
@@ -1075,7 +1092,6 @@ impl TuiApp {
         self.paths_declined = false;
         self.silent = false;
         self.balance_cover();
-        self.sent_files.clear();
         self.online = false;
         self.peer_connected = false;
         self.chat_scroll = 0;
@@ -1085,6 +1101,16 @@ impl TuiApp {
         self.peer_duress = false;
         self.checkpoints.clear();
         self.fingerprint = None;
+    }
+
+    /// What was sent and does not appear to have arrived, for whoever is about
+    /// to leave.
+    fn missing(&self) -> Option<String> {
+        match self.state.travelling() {
+            0 => None,
+            1 => Some("Un invio non risulta arrivato.".to_owned()),
+            count => Some(format!("{count} invii non risultano arrivati.")),
+        }
     }
 
     fn invalidate_file_loads(&mut self) {
@@ -1143,7 +1169,7 @@ impl TuiApp {
                     self.system(format!(
                         "⚠ Da {} secondi non arriva più niente: la rete è ferma o l'altra \
                          persona non è più collegata. Quello che scrivi ora arriverà solo se la \
-                         connessione riparte.",
+                         connessione riparte: finché vedi una sola ✓ non è arrivato.",
                         SILENCE_ALERT.as_secs()
                     ));
                     self.status = "Attenzione: la connessione è ferma.".to_owned();
@@ -1179,9 +1205,27 @@ impl TuiApp {
                 self.state.update(AppEvent::PeerSasConfirmed);
                 self.enter_chat_if_ready();
             }
-            SessionEvent::Chat(text) => {
+            SessionEvent::Chat { text, shown } => {
                 self.state.add_chat(ChatParty::Peer, text);
                 self.chat_scroll = 0;
+                shown.confirm();
+            }
+            SessionEvent::ChatDelivered(last) => self.state.chat_delivered(last),
+            SessionEvent::ChatNotSent(id) => {
+                self.state.chat_not_sent(id);
+                self.system("Il messaggio segnato con ✗ non è partito: riscrivilo.");
+            }
+            SessionEvent::FileDelivered(id) => {
+                if self.state.file_outcome(id, Delivery::Delivered).is_none() {
+                    self.system("✓✓ Il file è arrivato.");
+                }
+            }
+            SessionEvent::FileNotDelivered { id, reason } => {
+                let name = self
+                    .state
+                    .file_outcome(id, Delivery::Failed)
+                    .map_or_else(String::new, |name| format!(" {name}"));
+                self.system(format!("✗ File{name} non consegnato: {}.", why(reason)));
             }
             SessionEvent::File {
                 name,
@@ -1215,9 +1259,13 @@ impl TuiApp {
             }
             SessionEvent::Closed(reason) => {
                 let was_chatting = self.state.screen() == Screen::Chat;
+                let missing = self.missing().map_or_else(String::new, |text| text + " ");
                 self.leave_room();
                 self.status = if was_chatting {
-                    format!("La conversazione è terminata ({reason}). Tutto è stato cancellato.")
+                    format!(
+                        "La conversazione è terminata ({reason}). {missing}Tutto è stato \
+                         cancellato."
+                    )
                 } else {
                     format!("Connessione non riuscita: {reason}")
                 };
@@ -1325,6 +1373,23 @@ impl TuiApp {
         if self.observer_watch && self.state.heartbeat().is_multiple_of(OBSERVER_RESCAN_TICKS) {
             self.update_observers(crate::observers::inspect());
         }
+    }
+}
+
+/// Explains why a file was not delivered.
+fn why(reason: FileFailure) -> &'static str {
+    match reason {
+        FileFailure::NotVerified => "la verifica non è completa",
+        FileFailure::Refused => {
+            "l'app dell'altra persona l'ha rifiutato (memoria piena, troppi file, oppure \
+             contenuto diverso da quello dichiarato)"
+        }
+        FileFailure::Busy => "stavate inviando un file tutti e due insieme, riprova",
+        FileFailure::NoAnswer => {
+            "nessuna conferma in tempo. Potrebbe essere arrivato lo stesso: chiedi all'altra \
+             persona"
+        }
+        FileFailure::Failed => "trasferimento interrotto",
     }
 }
 

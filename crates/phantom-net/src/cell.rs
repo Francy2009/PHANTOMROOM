@@ -47,6 +47,8 @@ pub enum CellType {
     RatchetKemInit = 0x03,
     /// X25519 pk (32) + ML-KEM-768 ct (1088) = 1120 bytes.
     RatchetKemResp = 0x04,
+    /// Every chat message up to this number (u64 LE) has been shown.
+    ChatReceipt = 0x05,
     /// Sanitised file metadata + total BLAKE3 hash.
     FileOffer = 0x10,
     /// File transfer accepted.
@@ -77,6 +79,7 @@ impl CellType {
             0x02 => Some(Self::ChatMsg),
             0x03 => Some(Self::RatchetKemInit),
             0x04 => Some(Self::RatchetKemResp),
+            0x05 => Some(Self::ChatReceipt),
             0x10 => Some(Self::FileOffer),
             0x11 => Some(Self::FileAccept),
             0x12 => Some(Self::FileReject),
@@ -95,6 +98,7 @@ impl CellType {
             Self::RatchetKemInit | Self::RatchetKemResp => 200,
             Self::SasConfirm => 180,
             Self::ChatMsg => 160,
+            Self::ChatReceipt => 150,
             Self::FileOffer | Self::FileAccept | Self::FileReject => 120,
             Self::FileChunk | Self::FileComplete => 100,
             Self::Chaff => 0,

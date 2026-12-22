@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use phantom_crypto::pq_ratchet::{
-    RatchetCell, CELL_CHAT_MSG, CELL_FILE_COMPLETE, CELL_SAS_CONFIRM,
+    RatchetCell, CELL_CHAT_MSG, CELL_CHAT_RECEIPT, CELL_FILE_COMPLETE, CELL_SAS_CONFIRM,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -75,8 +75,13 @@ impl DecoyPeerActor {
         let (sender, mut receiver) = connection.split();
 
         let actor = tokio::spawn(async move {
-            let _ = send_chat(&sender, CELL_SAS_CONFIRM, b"sas-ok").await;
-            let _ = send_chat(&sender, CELL_CHAT_MSG, b"status: online").await;
+            let mut chat = Chat {
+                sender: &sender,
+                sent: 0,
+                shown: 0,
+            };
+            let _ = send(&sender, CELL_SAS_CONFIRM, 0, b"sas-ok").await;
+            chat.say(b"status: online").await;
             for (name, text) in DECOY_DOCUMENTS {
                 let _ = FileTransfer::send_unacknowledged(
                     &sender,
@@ -92,9 +97,7 @@ impl DecoyPeerActor {
                     };
                     match cell.cell_type {
                         CELL_FILE_COMPLETE => break,
-                        CELL_CHAT_MSG => {
-                            let _ = send_chat(&sender, CELL_CHAT_MSG, b"ack").await;
-                        }
+                        CELL_CHAT_MSG => chat.answer().await,
                         _ => {}
                     }
                 }
@@ -106,11 +109,11 @@ impl DecoyPeerActor {
                     cell = receiver.recv() => {
                         let Ok(cell) = cell else { break; };
                         if cell.cell_type == CELL_CHAT_MSG {
-                            let _ = send_chat(&sender, CELL_CHAT_MSG, b"ack").await;
+                            chat.answer().await;
                         }
                     }
                     _ = heartbeat.tick() => {
-                        let _ = send_chat(&sender, CELL_CHAT_MSG, b"status: working").await;
+                        chat.say(b"status: working").await;
                     }
                 }
             }
@@ -120,8 +123,34 @@ impl DecoyPeerActor {
     }
 }
 
-async fn send_chat(sender: &TunnelSender, cell_type: u8, payload: &[u8]) -> Result<(), NetError> {
-    let cell =
-        RatchetCell::new(cell_type, 0, payload.to_vec()).map_err(|_| NetError::RatchetFailed)?;
+/// The messages of the conversation, numbered as those of a real person.
+struct Chat<'a> {
+    sender: &'a TunnelSender,
+    sent: u32,
+    shown: u64,
+}
+
+impl Chat<'_> {
+    async fn say(&mut self, text: &[u8]) {
+        self.sent = self.sent.wrapping_add(1);
+        let _ = send(self.sender, CELL_CHAT_MSG, self.sent, text).await;
+    }
+
+    /// Confirms a message and answers it.
+    async fn answer(&mut self) {
+        self.shown += 1;
+        let _ = send(self.sender, CELL_CHAT_RECEIPT, 0, &self.shown.to_le_bytes()).await;
+        self.say(b"ack").await;
+    }
+}
+
+async fn send(
+    sender: &TunnelSender,
+    cell_type: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    let cell = RatchetCell::new(cell_type, stream_id, payload.to_vec())
+        .map_err(|_| NetError::RatchetFailed)?;
     sender.send(cell).await
 }

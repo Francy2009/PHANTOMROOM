@@ -27,6 +27,11 @@ All notable changes to PHANTOMROOM are documented here.
   of the original plan and measurements in `docs/MULTIPATH.md`. **Breaking:**
   code-only sessions exchange one more message, so both people need this
   version.
+- Delivery ticks next to every message and file: `✓` on its way, `✓✓` it has
+  appeared in the other person's app, `✗` not arrived. Leaving a conversation
+  says how many do not appear to have arrived. One new cell type
+  (`0x05 CHAT_RECEIPT`), sent in place of a noise cell. Messages are numbered: a
+  missing one raises an alarm. **Breaking:** both people need this version.
 - `scripts/tor-testnet.sh` and `crates/phantom-app/tests/tor_network.rs`: a
   private Tor network on localhost and end-to-end sessions over it, relays
   killed and frozen included (`test-network` feature, never in releases).
@@ -72,6 +77,15 @@ All notable changes to PHANTOMROOM are documented here.
   messages, and the emergency wipe, arrived one metronome tick late.
 - A code-only host ignored connections until Tor reported its service as
   published, up to three minutes; it now accepts them from the start.
+- `/velocita` had no effect: the new speed lasted for one cell.
+- Messages longer than a cell (4049 bytes; about 2000 letters if all accented)
+  disappeared without a word. The app now stops at the limit and says so.
+- Messages written while a file was travelling waited behind it, up to a minute
+  at the lowest speed, were shown only at its end, and more than 64 of them made
+  it fail.
+- At the lowest speed a file over about 500 KB was reported as failed although it
+  had arrived; one refused after its last piece was reported after 30 seconds, as
+  a timeout.
 - A connection that stopped without closing was never reported, and messages
   looked sent. After 20 seconds without a cell the app now says so, and again
   when the connection is back.

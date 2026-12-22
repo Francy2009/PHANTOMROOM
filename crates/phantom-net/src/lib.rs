@@ -97,6 +97,8 @@ pub enum NetError {
     Backpressure,
     #[error("file transfer rejected: vault quota exhausted")]
     QuotaExhausted,
+    #[error("the other side refused the file")]
+    FileRefused,
     #[error("peer is busy with another file transfer")]
     TransferBusy,
     #[error("file transfer hash mismatch")]

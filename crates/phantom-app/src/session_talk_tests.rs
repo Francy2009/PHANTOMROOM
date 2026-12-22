@@ -15,6 +15,17 @@ struct Peer {
     fingerprint: Option<TranscriptFingerprint>,
     checkpoint: Option<RatchetCheckpoint>,
     chats: Vec<String>,
+    /// Confirmations not given yet, when `reads` is off.
+    unread: Vec<Shown>,
+    /// Whether the app shows the messages as they arrive.
+    reads: bool,
+    chat_delivered: Vec<u64>,
+    chat_not_sent: Vec<u64>,
+    file_delivered: Vec<u64>,
+    file_failed: Vec<(u64, FileFailure)>,
+    /// Whether received files find room.
+    stores: bool,
+    silent: bool,
     files: Vec<(String, CdrKind, Arc<SecretVec>)>,
     panicked: bool,
     /// Order of the SAS-related events (`duress` / `confirm`).
@@ -30,6 +41,14 @@ impl Peer {
             fingerprint: None,
             checkpoint: None,
             chats: Vec::new(),
+            unread: Vec::new(),
+            reads: true,
+            chat_delivered: Vec::new(),
+            chat_not_sent: Vec::new(),
+            file_delivered: Vec::new(),
+            file_failed: Vec::new(),
+            stores: true,
+            silent: false,
             files: Vec::new(),
             panicked: false,
             sas_events: Vec::new(),
@@ -52,7 +71,19 @@ impl Peer {
             }
             SessionEvent::Transcript(fingerprint) => self.fingerprint = Some(fingerprint),
             SessionEvent::Checkpoint(checkpoint) => self.checkpoint = Some(checkpoint),
-            SessionEvent::Chat(text) => self.chats.push(text),
+            SessionEvent::Chat { text, shown } => {
+                self.chats.push(text);
+                if self.reads {
+                    shown.confirm();
+                } else {
+                    self.unread.push(shown);
+                }
+            }
+            SessionEvent::ChatDelivered(last) => self.chat_delivered.push(last),
+            SessionEvent::ChatNotSent(id) => self.chat_not_sent.push(id),
+            SessionEvent::FileDelivered(id) => self.file_delivered.push(id),
+            SessionEvent::FileNotDelivered { id, reason } => self.file_failed.push((id, reason)),
+            SessionEvent::Silence(now) => self.silent = now,
             SessionEvent::File {
                 name,
                 kind,
@@ -60,8 +91,10 @@ impl Peer {
                 persisted,
                 ..
             } => {
-                persisted.send(()).expect("persist file");
-                self.files.push((name, kind, payload));
+                if self.stores {
+                    persisted.send(()).expect("persist file");
+                    self.files.push((name, kind, payload));
+                }
             }
             SessionEvent::PeerPanic => self.panicked = true,
             SessionEvent::Closed(reason) => panic!("session closed: {reason}"),
@@ -69,10 +102,23 @@ impl Peer {
         }
     }
 
-    async fn until(&mut self, mut done: impl FnMut(&Self) -> bool) {
-        while !done(self) {
+    /// Handles the events that are already there.
+    async fn drain(&mut self) {
+        while !self.rx.is_empty() {
             self.step().await;
         }
+    }
+
+    /// Waits at most [`EVENT_TIMEOUT`]: a session at rest still has events.
+    async fn until(&mut self, mut done: impl FnMut(&Self) -> bool) {
+        let all = async {
+            while !done(self) {
+                self.step().await;
+            }
+        };
+        tokio::time::timeout(EVENT_TIMEOUT, all)
+            .await
+            .expect("deadline");
     }
 }
 
@@ -80,6 +126,21 @@ fn fingerprint_with(peer: &Peer, i2r: u64, r2i: u64) -> bool {
     peer.fingerprint.is_some_and(|fingerprint| {
         fingerprint.initiator_to_responder == i2r && fingerprint.responder_to_initiator == r2i
     })
+}
+
+/// Two people who have compared the words.
+async fn verified_pair() -> (SessionHandle, Peer, SessionHandle, Peer) {
+    let (host, mut host_events, joiner, mut joiner_events) = connected_pair();
+    host.confirm_sas().expect("host confirm");
+    joiner.confirm_sas().expect("joiner confirm");
+    host_events.until(|peer| peer.peer_confirmed).await;
+    joiner_events.until(|peer| peer.peer_confirmed).await;
+    (host, host_events, joiner, joiner_events)
+}
+
+/// Lets both sessions work without looking at their events.
+async fn a_while() {
+    tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
 fn connected_pair() -> (SessionHandle, Peer, SessionHandle, Peer) {
@@ -230,4 +291,190 @@ async fn a_wrong_code_never_reaches_the_verification_words() {
         !room.stopped.load(Ordering::Acquire),
         "the code stays valid"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_is_delivered_when_it_is_shown_not_when_it_arrives() {
+    let (host, mut host_events, joiner, mut joiner_events) = verified_pair().await;
+    joiner_events.reads = false;
+    let ids: Vec<u64> = ["uno", "due", "tre"]
+        .map(|text| host.send_chat(text).expect("send"))
+        .to_vec();
+    joiner_events.until(|peer| peer.chats.len() == 3).await;
+    a_while().await;
+    host_events.drain().await;
+    assert!(host_events.chat_delivered.is_empty(), "arrived, not shown");
+
+    // One confirmation is enough for the previous ones too.
+    let third = joiner_events.unread.pop().expect("third");
+    let second = joiner_events.unread.pop().expect("second");
+    second.confirm();
+    host_events
+        .until(|peer| !peer.chat_delivered.is_empty())
+        .await;
+    assert_eq!(host_events.chat_delivered, [ids[1]]);
+    third.confirm();
+    host_events
+        .until(|peer| peer.chat_delivered.len() == 2)
+        .await;
+    assert_eq!(host_events.chat_delivered[1], ids[2]);
+    drop(joiner);
+}
+
+/// Receipts do not count as messages: the fingerprints stay equal, and the two
+/// directions do not disturb each other.
+#[tokio::test(start_paused = true)]
+async fn both_sides_get_their_ticks_and_the_fingerprints_agree() {
+    let (host, mut host_events, joiner, mut joiner_events) = verified_pair().await;
+    let (mut from_host, mut from_joiner) = (0, 0);
+    for round in 0..40 {
+        from_host = host.send_chat(format!("a{round}")).expect("send");
+        from_joiner = joiner.send_chat(format!("b{round}")).expect("send");
+    }
+    let complete =
+        |peer: &Peer, last| peer.chats.len() == 40 && peer.chat_delivered.last() == Some(&last);
+    tokio::join!(
+        host_events.until(|peer| complete(peer, from_host)),
+        joiner_events.until(|peer| complete(peer, from_joiner)),
+    );
+    a_while().await;
+    host_events.drain().await;
+    joiner_events.drain().await;
+    let mine = host_events.fingerprint.expect("fingerprint");
+    assert_eq!(mine.initiator_to_responder, 40);
+    assert_eq!(Some(mine), joiner_events.fingerprint);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_cannot_leave_is_reported() {
+    let (host, mut host_events, _joiner, _joiner_events) = connected_pair();
+    assert!(host.send_chat("è".repeat(MAX_CHAT_BYTES / 2)).is_ok());
+    let too_long = host.send_chat("è".repeat(MAX_CHAT_BYTES / 2 + 1));
+    assert!(matches!(too_long, Err(SessionError::TooLong)));
+
+    // Nobody has compared the words yet.
+    let chat = host.send_chat("troppo presto").expect("queued");
+    let payload = Arc::new(SecretVec::from_slice(b"testo").expect("secret"));
+    let file = host
+        .send_file("a.txt", CdrKind::Text, payload)
+        .expect("queued");
+    host_events
+        .until(|peer| peer.chat_not_sent.contains(&chat) && !peer.file_failed.is_empty())
+        .await;
+    assert_eq!(host_events.file_failed, [(file, FileFailure::NotVerified)]);
+}
+
+/// The longest message arrives whole.
+#[tokio::test(start_paused = true)]
+async fn the_longest_message_arrives_whole() {
+    let (host, mut host_events, _joiner, mut joiner_events) = verified_pair().await;
+    let text = format!("{}.", "è".repeat(MAX_CHAT_BYTES / 2));
+    assert_eq!(text.len(), MAX_CHAT_BYTES);
+    let id = host.send_chat(text.clone()).expect("send");
+    joiner_events.until(|peer| !peer.chats.is_empty()).await;
+    assert_eq!(joiner_events.chats, [text]);
+    host_events.until(|peer| peer.chat_delivered == [id]).await;
+}
+
+/// While a file travels, in both directions what is written arrives, is shown
+/// and is confirmed at once.
+#[tokio::test(start_paused = true)]
+async fn talking_goes_on_while_a_file_travels() {
+    let (host, mut host_events, joiner, mut joiner_events) = verified_pair().await;
+    host.set_gear(MetronomeGear::Stealth).expect("gear");
+    a_while().await;
+    // Ten seconds at this speed, four cells each.
+    let text = "riga\n".repeat(40 * MAX_CHAT_BYTES / 5);
+    let payload = Arc::new(SecretVec::from_slice(text.as_bytes()).expect("secret"));
+    let file = host
+        .send_file("lungo.txt", CdrKind::Text, payload)
+        .expect("file");
+    a_while().await;
+    // More than the cells that a transfer puts aside.
+    let mut from_joiner = 0;
+    for index in 0..80 {
+        from_joiner = joiner.send_chat(format!("{index}")).expect("chat");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let from_host = host.send_chat("durante").expect("chat");
+    let written = tokio::time::Instant::now();
+    tokio::join!(
+        host_events.until(|peer| peer.chats.len() == 80 && peer.chat_delivered == [from_host]),
+        joiner_events
+            .until(|peer| peer.chats == ["durante"]
+                && peer.chat_delivered.last() == Some(&from_joiner)),
+    );
+    assert!(
+        written.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        written.elapsed()
+    );
+    assert!(joiner_events.files.is_empty(), "the file still travels");
+    assert!(host_events.file_delivered.is_empty());
+
+    tokio::join!(
+        host_events.until(|peer| fingerprint_with(peer, 2, 80)),
+        joiner_events.until(|peer| fingerprint_with(peer, 2, 80)),
+    );
+    assert_eq!(host_events.file_delivered, [file]);
+    assert_eq!(joiner_events.files[0].2.as_slice(), text.as_bytes());
+    assert_eq!(host_events.fingerprint, joiner_events.fingerprint);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_is_not_kept_is_not_delivered() {
+    let (host, mut host_events, _joiner, mut joiner_events) = verified_pair().await;
+    let send = |name: &str, kind, bytes: &[u8]| {
+        let payload = Arc::new(SecretVec::from_slice(bytes).expect("secret"));
+        host.send_file(name, kind, payload).expect("queued")
+    };
+    // No room for it.
+    joiner_events.stores = false;
+    let full = send("a.txt", CdrKind::Text, b"testo");
+    // Not a picture.
+    let fake = send("b.png", CdrKind::Png, b"testo");
+    let started = tokio::time::Instant::now();
+    tokio::select! {
+        () = host_events.until(|peer| peer.file_failed.len() == 2) => {}
+        () = joiner_events.until(|_| false) => {}
+    }
+    let refused = FileFailure::Refused;
+    assert_eq!(host_events.file_failed, [(full, refused), (fake, refused)]);
+    assert!(started.elapsed() < Duration::from_secs(10), "said at once");
+
+    joiner_events.stores = true;
+    let kept = send("c.txt", CdrKind::Text, b"testo");
+    tokio::select! {
+        () = host_events.until(|peer| !peer.file_delivered.is_empty()) => {}
+        () = joiner_events.until(|_| false) => {}
+    }
+    assert_eq!(host_events.file_delivered, [kept]);
+    assert_eq!(host_events.file_failed.len(), 2);
+}
+
+/// Somebody makes one message out of three disappear.
+#[tokio::test(start_paused = true)]
+async fn a_missing_message_raises_an_alarm() {
+    let gate = SasGate::default();
+    gate.confirm_local();
+    gate.confirm_peer();
+    let (event_tx, mut events) = mpsc::channel(16);
+    let (mut inbox, shown) = Inbox::new();
+    let mut seen = Vec::new();
+    for number in [1, 3, 4] {
+        let cell = RatchetCell::new(CELL_CHAT_MSG, number, b"testo".to_vec()).expect("cell");
+        handle_message(&cell, &event_tx, &gate, &mut inbox).await;
+        while let Ok(event) = events.try_recv() {
+            seen.push(match event {
+                SessionEvent::Chat { shown, .. } => {
+                    shown.confirm();
+                    "chat"
+                }
+                SessionEvent::SecurityAlert(_) => "alarm",
+                _ => "other",
+            });
+        }
+    }
+    assert_eq!(seen, ["chat", "alarm", "chat", "chat"]);
+    assert_eq!(*shown.borrow(), 1);
 }

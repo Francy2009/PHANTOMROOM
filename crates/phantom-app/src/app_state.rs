@@ -56,6 +56,41 @@ pub enum ChatParty {
     System,
 }
 
+/// What is known of something sent to the other person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Delivery {
+    /// Sent, not confirmed yet.
+    Travelling,
+    /// The other person's app has shown (a message) or stored (a file) it.
+    Delivered,
+    /// It did not leave, or was refused, or nobody confirmed it in time.
+    Failed,
+}
+
+/// Something sent to the other person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outgoing {
+    /// Number given by the session.
+    pub id: u64,
+    /// What became of it.
+    pub delivery: Delivery,
+}
+
+impl Outgoing {
+    /// Just sent.
+    #[must_use]
+    pub const fn new(id: u64) -> Self {
+        Self {
+            id,
+            delivery: Delivery::Travelling,
+        }
+    }
+
+    fn is_travelling(&self) -> bool {
+        self.delivery == Delivery::Travelling
+    }
+}
+
 /// Ephemeral chat line.
 #[derive(Debug)]
 pub struct ChatLine {
@@ -63,6 +98,8 @@ pub struct ChatLine {
     pub from: ChatParty,
     /// Zeroizing text.
     pub text: Zeroizing<String>,
+    /// Present on what this side sent.
+    pub outgoing: Option<Outgoing>,
 }
 
 impl ChatLine {
@@ -72,6 +109,7 @@ impl ChatLine {
         Self {
             from,
             text: Zeroizing::new(text.into()),
+            outgoing: None,
         }
     }
 
@@ -95,6 +133,8 @@ pub struct FileEntry {
     pub width: u32,
     /// Image height (0 for text).
     pub height: u32,
+    /// Present on what this side sent.
+    pub outgoing: Option<Outgoing>,
 }
 
 /// Decrypted, focus-locked preview buffer.
@@ -335,8 +375,9 @@ impl AppState {
         self.chat_input = value;
     }
 
-    /// Sends the local chat input.
-    pub fn send_chat(&mut self) {
+    /// Moves the chat input, sent by the session with number `id`, to the
+    /// conversation.
+    pub fn send_chat(&mut self, id: u64) {
         if !self.session_active {
             return;
         }
@@ -345,7 +386,46 @@ impl AppState {
             return;
         }
         self.add_chat(ChatParty::Local, text);
-        self.chat_input.clear();
+        if let Some(line) = self.chat.last_mut() {
+            line.outgoing = Some(Outgoing::new(id));
+        }
+        self.chat_input.zeroize();
+    }
+
+    /// The other person has every message up to number `last`, included.
+    pub fn chat_delivered(&mut self, last: u64) {
+        for sent in self.chat.iter_mut().filter_map(|l| l.outgoing.as_mut()) {
+            if sent.id <= last && sent.is_travelling() {
+                sent.delivery = Delivery::Delivered;
+            }
+        }
+    }
+
+    /// Message number `id` never left.
+    pub fn chat_not_sent(&mut self, id: u64) {
+        for sent in self.chat.iter_mut().filter_map(|l| l.outgoing.as_mut()) {
+            if sent.id == id {
+                sent.delivery = Delivery::Failed;
+            }
+        }
+    }
+
+    /// What became of file number `id`. Returns its name, if it was kept.
+    pub fn file_outcome(&mut self, id: u64, delivery: Delivery) -> Option<&str> {
+        let file = self
+            .files
+            .iter_mut()
+            .find(|file| file.outgoing.is_some_and(|sent| sent.id == id))?;
+        file.outgoing = Some(Outgoing { id, delivery });
+        Some(&file.name)
+    }
+
+    /// Messages and files sent and not confirmed yet.
+    #[must_use]
+    pub fn travelling(&self) -> usize {
+        let chat = self.chat.iter().filter_map(|line| line.outgoing);
+        let files = self.files.iter().filter_map(|file| file.outgoing);
+        chat.chain(files).filter(Outgoing::is_travelling).count()
     }
 
     /// Appends a chat line.
@@ -380,8 +460,16 @@ impl AppState {
             kind,
             width,
             height,
+            outgoing: None,
         });
         Ok(id)
+    }
+
+    /// Marks a stored file as sent by the session with number `sent`.
+    pub fn mark_file_sent(&mut self, id: u64, sent: u64) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+            file.outgoing = Some(Outgoing::new(sent));
+        }
     }
 
     /// Opens a focus-locked preview for a stored file.
@@ -571,14 +659,48 @@ mod tests {
         let mut state = AppState::new().expect("state");
         state.set_chat_input("not sent".to_owned());
 
-        state.send_chat();
+        state.send_chat(0);
 
         assert!(state.chat().is_empty());
         assert_eq!(state.chat_input(), "not sent");
         state.set_session_active(true);
-        state.send_chat();
+        state.send_chat(0);
         assert_eq!(state.chat().len(), 1);
         assert!(state.chat_input().is_empty());
+    }
+
+    #[test]
+    fn ticks_follow_what_the_session_reports() {
+        let mut state = AppState::new().expect("state");
+        state.set_session_active(true);
+        for id in [3, 4, 6] {
+            state.set_chat_input(format!("message {id}"));
+            state.send_chat(id);
+            state.add_chat(ChatParty::Peer, "answer");
+        }
+        let data = Arc::new(SecretVec::from_slice(b"file").expect("secret"));
+        let file = state
+            .store_file("a.txt".to_owned(), CdrKind::Text, 0, 0, data)
+            .expect("store");
+        assert_eq!(state.travelling(), 3, "a received file is not travelling");
+        state.mark_file_sent(file, 5);
+        assert_eq!(state.travelling(), 4);
+
+        let ticks = |state: &AppState| -> Vec<Delivery> {
+            let lines = state.chat().iter();
+            lines.filter_map(|l| Some(l.outgoing?.delivery)).collect()
+        };
+        state.chat_not_sent(3);
+        state.chat_delivered(4);
+        assert_eq!(
+            ticks(&state),
+            [Delivery::Failed, Delivery::Delivered, Delivery::Travelling],
+            "what never left cannot be delivered"
+        );
+        assert_eq!(state.travelling(), 2);
+        assert_eq!(state.file_outcome(9, Delivery::Delivered), None);
+        assert_eq!(state.file_outcome(5, Delivery::Delivered), Some("a.txt"));
+        assert_eq!(state.travelling(), 1);
     }
 
     #[test]

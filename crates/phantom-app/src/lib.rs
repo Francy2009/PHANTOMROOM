@@ -6,6 +6,7 @@
 
 pub mod app_state;
 pub mod cover;
+pub mod delivery;
 pub mod hardening;
 pub mod observers;
 pub mod outgoing_file;
@@ -13,6 +14,9 @@ pub mod session;
 pub mod tui;
 
 pub use app_state::{
-    AppEvent, AppState, ChatLine, ChatParty, FileEntry, PreviewBuffer, Screen, MAX_CHAT_LINES,
+    AppEvent, AppState, ChatLine, ChatParty, Delivery, FileEntry, Outgoing, PreviewBuffer, Screen,
+    MAX_CHAT_LINES,
 };
-pub use session::{ProgressStep, SessionCommand, SessionError, SessionEvent, SessionHandle};
+pub use session::{
+    FileFailure, ProgressStep, SessionCommand, SessionError, SessionEvent, SessionHandle,
+};

@@ -118,6 +118,7 @@ fn handle(run: impl FnOnce(SessionChannels) -> JoinHandle<()>) -> SessionHandle 
         command_tx,
         control_tx,
         panic_tx,
+        next_id: Arc::default(),
         tasks: Arc::new(SessionTasks {
             handles: vec![run(channels)],
         }),
@@ -271,7 +272,7 @@ impl Room {
     }
 
     async fn talk(&mut self, text: &str) {
-        let same = |event: &SessionEvent| matches!(event, SessionEvent::Chat(line) if line == text);
+        let same = |event: &SessionEvent| matches!(event, SessionEvent::Chat { text: line, .. } if line == text);
         self.host.send_chat(text).expect("send");
         until(&mut self.joiner_rx, same).await;
         self.joiner.send_chat(text).expect("send");

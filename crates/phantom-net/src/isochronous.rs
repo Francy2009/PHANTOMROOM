@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phantom_crypto::pq_ratchet::{
-    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_DATA_LEN, CELL_PANIC_WIPE,
-    CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP, CELL_WIRE_LEN,
+    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_DATA_LEN, CELL_FILE_CHUNK,
+    CELL_FILE_COMPLETE, CELL_PANIC_WIPE, CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP,
+    CELL_WIRE_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -48,6 +49,11 @@ pub const MAX_CONSECUTIVE_INVALID_CELLS: u32 = 64;
 /// channel applies backpressure instead of letting memory grow without bound.
 pub const MAX_PENDING_CELLS: usize = 256;
 
+/// Pieces of a file waiting for their turn. Few, because each one leaves only
+/// when there is nothing else to send: what is written during a file does not
+/// queue behind it, and whoever sends the file knows when it has left.
+const MAX_PENDING_FILE_CELLS: usize = 4;
+
 /// Tunnel gears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetronomeGear {
@@ -75,6 +81,10 @@ impl MetronomeGear {
     pub fn cell_interval_micros(self) -> u64 {
         let cells_per_sec = self.bytes_per_sec() / CELL_WIRE_LEN as u64;
         1_000_000u64.checked_div(cells_per_sec).unwrap_or(1_000_000)
+    }
+
+    fn cell_interval(self) -> Duration {
+        Duration::from_micros(self.cell_interval_micros())
     }
 }
 
@@ -108,6 +118,7 @@ impl Default for TunnelConfig {
 /// Application-side connection.
 pub struct TunnelConnection {
     outbound: mpsc::Sender<RatchetCell>,
+    file: mpsc::Sender<RatchetCell>,
     urgent: mpsc::Sender<RatchetCell>,
     inbound: mpsc::Receiver<RatchetCell>,
     security: mpsc::UnboundedReceiver<()>,
@@ -123,6 +134,7 @@ impl TunnelConnection {
         (
             TunnelSender {
                 outbound: self.outbound,
+                file: self.file,
                 urgent: self.urgent,
                 gear: self.gear,
             },
@@ -137,7 +149,10 @@ impl TunnelConnection {
 
     /// Queues a cell.
     pub async fn send(&self, cell: RatchetCell) -> Result<(), NetError> {
-        self.outbound.send(cell).await.map_err(|_| NetError::Closed)
+        queue_for(&self.outbound, &self.file, &cell)
+            .send(cell)
+            .await
+            .map_err(|_| NetError::Closed)
     }
 
     /// Receives a data cell.
@@ -146,18 +161,35 @@ impl TunnelConnection {
     }
 }
 
+/// The contents of files have a queue of their own.
+fn queue_for<'a>(
+    outbound: &'a mpsc::Sender<RatchetCell>,
+    file: &'a mpsc::Sender<RatchetCell>,
+    cell: &RatchetCell,
+) -> &'a mpsc::Sender<RatchetCell> {
+    match cell.cell_type {
+        CELL_FILE_CHUNK | CELL_FILE_COMPLETE => file,
+        _ => outbound,
+    }
+}
+
 /// Cloneable tunnel sender.
 #[derive(Clone)]
 pub struct TunnelSender {
     outbound: mpsc::Sender<RatchetCell>,
+    file: mpsc::Sender<RatchetCell>,
     urgent: mpsc::Sender<RatchetCell>,
     gear: mpsc::Sender<MetronomeGear>,
 }
 
 impl TunnelSender {
-    /// Queues a cell.
+    /// Queues a cell. The contents of a file wait until there is nothing else
+    /// to send.
     pub async fn send(&self, cell: RatchetCell) -> Result<(), NetError> {
-        self.outbound.send(cell).await.map_err(|_| NetError::Closed)
+        queue_for(&self.outbound, &self.file, &cell)
+            .send(cell)
+            .await
+            .map_err(|_| NetError::Closed)
     }
 
     /// Queues a cell on the urgent lane, bypassing the metronome queue.
@@ -201,6 +233,22 @@ impl TunnelReceiver {
     #[must_use]
     pub fn silence(&self) -> watch::Receiver<bool> {
         self.silence.clone()
+    }
+
+    /// A second receiver, filled by hand through the returned sender. Whoever
+    /// reads the tunnel can so handle some cells at once and pass the others to
+    /// [`FileTransfer`](crate::FileTransfer), which wants a receiver.
+    #[must_use]
+    pub fn branch(&self) -> (mpsc::Sender<RatchetCell>, Self) {
+        let (sender, inbound) = mpsc::channel(256);
+        let (_, security) = mpsc::unbounded_channel();
+        let branch = Self {
+            inbound,
+            security,
+            checkpoints: self.checkpoints.clone(),
+            silence: self.silence.clone(),
+        };
+        (sender, branch)
     }
 
     /// Returns and clears a pending security alert.
@@ -257,6 +305,7 @@ impl IsochronousTunnel {
         let ratchet = Arc::new(Mutex::new(ratchet));
 
         let (outbound_tx, outbound_rx) = mpsc::channel(256);
+        let (file_tx, file_rx) = mpsc::channel(MAX_PENDING_FILE_CELLS);
         let (urgent_tx, urgent_rx) = mpsc::channel(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
         let (security_tx, security_rx) = mpsc::unbounded_channel();
@@ -269,6 +318,7 @@ impl IsochronousTunnel {
             Arc::clone(&ratchet),
             SendChannels {
                 outbound: outbound_rx,
+                file: file_rx,
                 urgent: urgent_rx,
                 control: control_rx,
                 gear: gear_rx,
@@ -293,6 +343,7 @@ impl IsochronousTunnel {
         (
             TunnelConnection {
                 outbound: outbound_tx,
+                file: file_tx,
                 urgent: urgent_tx,
                 inbound: inbound_rx,
                 security: security_rx,
@@ -338,6 +389,7 @@ impl Ord for PrioritizedCell {
 
 struct SendChannels {
     outbound: mpsc::Receiver<RatchetCell>,
+    file: mpsc::Receiver<RatchetCell>,
     urgent: mpsc::Receiver<RatchetCell>,
     control: mpsc::Receiver<Vec<u8>>,
     gear: mpsc::Receiver<MetronomeGear>,
@@ -355,17 +407,12 @@ async fn send_loop<W>(
 {
     let SendChannels {
         mut outbound,
+        mut file,
         mut urgent,
         mut control,
         gear: mut gear_rx,
     } = channels;
-    let mut interval = tokio::time::interval(Duration::from_micros(gear.cell_interval_micros()));
-    // Default is `Burst`: after a stall (slow peer, blocked writer, busy app)
-    // the missed ticks fire back to back and the constant-bit-rate pattern
-    // collapses into a burst, which is exactly the signal the metronome exists
-    // to hide. Skip the missed ticks instead: the wire rate stays constant and
-    // no catch-up burst is produced.
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut interval = metronome(gear, Duration::ZERO);
     let mut control_wire = VecDeque::new();
     let mut wire_queue: VecDeque<(Vec<u8>, bool)> = VecDeque::new();
     let mut cells = BinaryHeap::new();
@@ -378,6 +425,13 @@ async fn send_loop<W>(
     loop {
         tokio::select! {
             _ = interval.tick() => {
+                if cells.is_empty() {
+                    // The offer of a file is queued before its contents: it
+                    // must leave before them too.
+                    if let Ok(cell) = outbound.try_recv().or_else(|_| file.try_recv()) {
+                        enqueue(&mut cells, &mut sequence, cell);
+                    }
+                }
                 let Ok((wire, is_control)) = next_wire(&ratchet, &mut control_wire, &mut wire_queue, &mut cells).await else {
                     break;
                 };
@@ -442,12 +496,7 @@ async fn send_loop<W>(
                             }
                         }
                     }
-                    Some(cell) => {
-                        let priority = CellType::from_u8(cell.cell_type)
-                            .map_or(0, CellType::priority);
-                        cells.push(PrioritizedCell { priority, sequence, cell });
-                        sequence = sequence.wrapping_add(1);
-                    }
+                    Some(cell) => enqueue(&mut cells, &mut sequence, cell),
                     None => outbound_open = false,
                 }
             }
@@ -460,7 +509,9 @@ async fn send_loop<W>(
             result = gear_rx.recv(), if gear_open => {
                 match result {
                     Some(new_gear) => {
-                        interval.reset_after(Duration::from_micros(new_gear.cell_interval_micros()));
+                        // Not `Interval::reset_after`: it moves only the next
+                        // tick and leaves the rhythm as it was.
+                        interval = metronome(new_gear, new_gear.cell_interval());
                     }
                     None => gear_open = false,
                 }
@@ -470,6 +521,29 @@ async fn send_loop<W>(
             break;
         }
     }
+}
+
+/// The rhythm of `gear`, starting in a moment.
+fn metronome(gear: MetronomeGear, first: Duration) -> tokio::time::Interval {
+    let start = tokio::time::Instant::now() + first;
+    let mut interval = tokio::time::interval_at(start, gear.cell_interval());
+    // Default is `Burst`: after a stall (slow peer, blocked writer, busy app)
+    // the missed ticks fire back to back and the constant-bit-rate pattern
+    // collapses into a burst, which is exactly the signal the metronome exists
+    // to hide. Skip the missed ticks instead: the wire rate stays constant and
+    // no catch-up burst is produced.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
+fn enqueue(cells: &mut BinaryHeap<PrioritizedCell>, sequence: &mut u64, cell: RatchetCell) {
+    let priority = CellType::from_u8(cell.cell_type).map_or(0, CellType::priority);
+    cells.push(PrioritizedCell {
+        priority,
+        sequence: *sequence,
+        cell,
+    });
+    *sequence = sequence.wrapping_add(1);
 }
 
 async fn next_wire(
@@ -692,6 +766,42 @@ mod tests {
 
         tasks.abort();
         drain.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_speed_lasts() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (observer, mut sent) = mpsc::unbounded_channel();
+        let (connection, _tasks) = IsochronousTunnel::spawn(
+            client,
+            [9u8; 32],
+            TunnelRole::Initiator,
+            TunnelConfig {
+                gear: MetronomeGear::Balanced,
+                frame_observer: Some(observer),
+            },
+        );
+        let (sender, _receiver) = connection.split();
+        let (mut server_read, _server_write) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let mut buffer = [0u8; CELL_WIRE_LEN];
+            while server_read.read_exact(&mut buffer).await.is_ok() {}
+        });
+        for (gear, per_second) in [
+            (MetronomeGear::Stealth, 4),
+            (MetronomeGear::Burst, 128),
+            (MetronomeGear::Balanced, 32),
+        ] {
+            sender.set_gear(gear).await.expect("gear");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while sent.try_recv().is_ok() {}
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut cells = 0u32;
+            while sent.try_recv().is_ok() {
+                cells += 1;
+            }
+            assert!(cells.abs_diff(10 * per_second) <= 1, "{gear:?}: {cells}");
+        }
     }
 
     #[tokio::test]

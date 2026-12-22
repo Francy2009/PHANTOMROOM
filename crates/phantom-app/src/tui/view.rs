@@ -19,7 +19,7 @@ use super::{
     gear_label, kind_label, CodeHint, Flow, MenuItem, Overlay, TuiApp, CODE_FIELDS, MENU,
     PANIC_FLUSH_DELAY,
 };
-use crate::app_state::{ChatParty, Screen};
+use crate::app_state::{ChatParty, Delivery, Screen};
 use crate::cover::CoverStatus;
 use crate::observers::Severity;
 use phantom_crypto::multipath::PATHS;
@@ -156,7 +156,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
     match app.overlay() {
         Some(Overlay::Help) => draw_help(frame),
         Some(Overlay::Preview { scroll }) => draw_preview(frame, app, *scroll),
-        Some(Overlay::ConfirmLeave) => draw_confirm_leave(frame),
+        Some(Overlay::ConfirmLeave) => draw_confirm_leave(frame, app),
         None => {}
     }
 }
@@ -702,6 +702,16 @@ fn draw_verify(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     );
 }
 
+/// The tick of something sent, always two columns wide.
+fn tick(delivery: Delivery) -> Span<'static> {
+    let (mark, style) = match delivery {
+        Delivery::Travelling => ("✓ ", Style::new().fg(DIM)),
+        Delivery::Delivered => ("✓✓", Style::new().fg(OK)),
+        Delivery::Failed => ("✗ ", Style::new().fg(DANGER).bold()),
+    };
+    Span::styled(mark, style)
+}
+
 fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let [main, side] =
         Layout::horizontal([Constraint::Min(30), Constraint::Length(34)]).areas(area);
@@ -722,16 +732,18 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         };
         let mut first = true;
         for part in line.text().split('\n') {
-            let prefix = if first {
-                Span::styled(format!("{label:>7} │ "), style)
-            } else {
-                Span::styled("        │ ".to_owned(), Style::new().fg(DIM))
+            let mut spans = match line.outgoing {
+                Some(sent) if first => vec![
+                    Span::styled(format!("{label:>4} "), style),
+                    tick(sent.delivery),
+                    Span::styled(" │ ", style),
+                ],
+                _ if first => vec![Span::styled(format!("{label:>7} │ "), style)],
+                _ => vec![Span::styled("        │ ", Style::new().fg(DIM))],
             };
             first = false;
-            lines.push(Line::from(vec![
-                prefix,
-                Span::styled(part.to_owned(), text_style),
-            ]));
+            spans.push(Span::styled(part.to_owned(), text_style));
+            lines.push(Line::from(spans));
         }
     }
     let inner_height = messages.height.saturating_sub(2);
@@ -744,12 +756,19 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
     let bottom = total.saturating_sub(inner_height);
     let scroll = bottom.saturating_sub(app.chat_scroll());
-    frame.render_widget(
-        paragraph
-            .block(panel("Conversazione cifrata"))
-            .scroll((scroll, 0)),
-        messages,
-    );
+    let mut block = panel("Conversazione cifrata");
+    if app
+        .state()
+        .chat()
+        .iter()
+        .any(|line| line.outgoing.is_some())
+    {
+        block = block.title_bottom(Line::from(Span::styled(
+            " ✓ in viaggio  ✓✓ arrivato  ✗ non arrivato ",
+            Style::new().fg(DIM),
+        )));
+    }
+    frame.render_widget(paragraph.block(block).scroll((scroll, 0)), messages);
 
     let input_text = app.state().chat_input();
     let placeholder = input_text.is_empty();
@@ -784,16 +803,20 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         )));
     }
     for (index, file) in app.state().files().iter().enumerate() {
-        let arrow = if app.is_sent_file(file.id) {
-            Span::styled("↑ ", Style::new().fg(ACCENT))
-        } else {
-            Span::styled("↓ ", Style::new().fg(OK))
-        };
-        side_lines.push(Line::from(vec![
-            Span::styled(format!("{:>2}. ", index + 1), Style::new().fg(DIM)),
-            arrow,
-            Span::raw(file.name.clone()),
-        ]));
+        let mut spans = vec![Span::styled(
+            format!("{:>2}. ", index + 1),
+            Style::new().fg(DIM),
+        )];
+        match file.outgoing {
+            Some(sent) => spans.extend([
+                Span::styled("↑ ", Style::new().fg(ACCENT)),
+                tick(sent.delivery),
+                Span::raw(" "),
+            ]),
+            None => spans.push(Span::styled("↓ ", Style::new().fg(OK))),
+        }
+        spans.push(Span::raw(file.name.clone()));
+        side_lines.push(Line::from(spans));
         side_lines.push(Line::from(Span::styled(
             format!("      {}", kind_label(file.kind, file.width, file.height)),
             Style::new().fg(DIM),
@@ -875,7 +898,7 @@ fn popup(frame: &mut Frame<'_>, width: u16, height: u16) -> Rect {
 }
 
 fn draw_help(frame: &mut Frame<'_>) {
-    let rect = popup(frame, 78, 25);
+    let rect = popup(frame, 78, 26);
     let rows = [
         (
             "Vai online",
@@ -891,6 +914,10 @@ fn draw_help(frame: &mut Frame<'_>) {
         ),
         ("", ""),
         ("Invio", "invia il messaggio"),
+        (
+            "✓  ✓✓  ✗",
+            "in viaggio, arrivato (non per forza letto), non arrivato",
+        ),
         (
             "/file <percorso>",
             "invia un file (Tab completa il percorso)",
@@ -993,12 +1020,18 @@ fn draw_preview(frame: &mut Frame<'_>, app: &TuiApp, scroll: u16) {
     );
 }
 
-fn draw_confirm_leave(frame: &mut Frame<'_>) {
-    let rect = popup(frame, 56, 7);
-    let lines = vec![
+fn draw_confirm_leave(frame: &mut Frame<'_>, app: &TuiApp) {
+    let missing = app.missing();
+    let rect = popup(frame, 56, if missing.is_some() { 8 } else { 7 });
+    let mut lines = vec![
         Line::default(),
         Line::from("Chiudere la conversazione? Messaggi e file").centered(),
         Line::from("verranno cancellati dalla memoria.").centered(),
+    ];
+    if let Some(missing) = missing {
+        lines.push(Line::from(Span::styled(missing, Style::new().fg(WARN).bold())).centered());
+    }
+    lines.extend([
         Line::default(),
         Line::from(vec![
             Span::styled(" S ", Style::new().fg(Color::Black).bg(DANGER).bold()),
@@ -1007,7 +1040,7 @@ fn draw_confirm_leave(frame: &mut Frame<'_>) {
             Span::raw(" resta"),
         ])
         .centered(),
-    ];
+    ]);
     frame.render_widget(Paragraph::new(lines).block(panel("Esci")), rect);
 }
 
@@ -1160,5 +1193,92 @@ mod render_tests {
         let screen = render(&app);
         assert!(screen.contains("ne usate uno solo"), "{screen}");
         assert!(screen.contains("● Tor connesso") || !screen.contains("percorsi su"));
+    }
+
+    /// Something sent goes from one tick to two, or to a cross.
+    #[tokio::test]
+    async fn ticks_next_to_messages_and_files() {
+        use std::sync::Arc;
+
+        use crate::session::{FileFailure, SessionEvent};
+
+        let mut app = TuiApp::new(None, true).expect("app");
+        app.state.set_session_active(true);
+        app.state.set_screen(Screen::Chat);
+        assert!(!render(&app).contains("in viaggio"), "nothing sent yet");
+        for (id, text) in [(1, "primo"), (2, "secondo"), (3, "terzo")] {
+            app.state.set_chat_input(text.to_owned());
+            app.state.send_chat(id);
+        }
+        for (name, sent) in [("a.txt", Some(4)), ("b.txt", Some(5)), ("c.txt", None)] {
+            let data = phantom_mem::SecretVec::from_slice(b"testo").expect("secret");
+            let id = app
+                .state
+                .store_file(name.to_owned(), CdrKind::Text, 0, 0, Arc::new(data))
+                .expect("store");
+            if let Some(sent) = sent {
+                app.state.mark_file_sent(id, sent);
+            }
+        }
+        let row = |screen: &str, text: &str| {
+            let row = screen.lines().find(|row| row.contains(text));
+            row.unwrap_or_else(|| panic!("no {text}\n{screen}"))
+                .to_owned()
+        };
+        let screen = render(&app);
+        for text in ["primo", "secondo", "terzo"] {
+            assert!(
+                row(&screen, text).contains(&format!("tu ✓  │ {text}")),
+                "{screen}"
+            );
+        }
+        assert!(screen.contains("✓ in viaggio  ✓✓ arrivato  ✗ non arrivato"));
+        app.overlay = Some(Overlay::ConfirmLeave);
+        assert!(render(&app).contains("5 invii non risultano arrivati."));
+        app.overlay = None;
+
+        app.on_session_event(SessionEvent::ChatNotSent(1));
+        app.on_session_event(SessionEvent::ChatDelivered(2));
+        app.on_session_event(SessionEvent::FileDelivered(4));
+        app.on_session_event(SessionEvent::FileNotDelivered {
+            id: 5,
+            reason: FileFailure::NoAnswer,
+        });
+        let screen = render(&app);
+        assert!(row(&screen, "primo").contains("tu ✗  │ primo"), "{screen}");
+        assert!(
+            row(&screen, "secondo").contains("tu ✓✓ │ secondo"),
+            "{screen}"
+        );
+        assert!(row(&screen, "terzo").contains("tu ✓  │ terzo"), "{screen}");
+        assert!(screen.contains("1. ↑ ✓✓ a.txt"), "{screen}");
+        assert!(screen.contains("2. ↑ ✗  b.txt"), "{screen}");
+        assert!(screen.contains("3. ↓ c.txt"), "{screen}");
+        assert!(screen.contains("✗ File b.txt non consegnato"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+
+        app.on_session_event(SessionEvent::Closed("tunnel closed".to_owned()));
+        assert!(
+            app.status().contains("Un invio non risulta arrivato."),
+            "{}",
+            app.status()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_help_fits_its_window() {
+        let mut app = TuiApp::new(None, true).expect("app");
+        app.overlay = Some(Overlay::Help);
+        let screen = render(&app);
+        assert!(
+            screen.contains("✓  ✓✓  ✗  in viaggio, arrivato"),
+            "{screen}"
+        );
+        assert!(screen.contains("premi un tasto per chiudere"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
     }
 }

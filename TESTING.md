@@ -48,6 +48,9 @@ commit that gets signed.
 | Hides commands or reversed text in a message or in a file name | Removed before anything is shown | `chat_sanitizer_strips_ansi_and_bidi`, `a_received_name_shows_what_it_is`, fuzz `text`, fuzz `files` |
 | Reads the memory of the process, or a core dump | Secrets are left out of dumps; guard pages stop reads that run over | `secrets_are_left_out_of_core_dumps`, `guard_pages_stop_reads_outside_the_secret`, AddressSanitizer, Valgrind |
 | Makes the process write to disk or start programs | The kernel refuses | `zero_disk_cage_blocks_file_creation_and_exec`, source rules |
+| Confirms messages that were never sent, twice, or going back | Nothing changes: a tick only for what left | `a_receipt_confirms_what_was_sent_and_nothing_else`, `a_receipt_is_exactly_one_number` |
+| Makes a message disappear | An alarm, and nothing after it is confirmed | `nothing_is_confirmed_after_a_missing_message`, `a_missing_message_raises_an_alarm` |
+| Stops the network while somebody writes | The message has one tick until it is on the other screen | `a_message_is_delivered_when_it_is_shown_not_when_it_arrives`, `a_guard_that_freezes_…` (Tor) |
 | Forces somebody to confirm the words | The other person is warned, the screen looks the same | `hidden_duress_key_confirms_like_a_normal_key`, `duress_flag_reaches_only_the_other_peer` |
 
 What the tests do **not** prove is in the threat model of the README. In

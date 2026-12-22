@@ -44,12 +44,14 @@ pub const CELL_DATA_LEN: usize = CELL_CIPHERTEXT_LEN - CELL_HEADER_LEN;
 pub const CELL_CHAFF: u8 = 0x00;
 /// Cell type: SAS confirmation.
 pub const CELL_SAS_CONFIRM: u8 = 0x01;
-/// Cell type: ephemeral chat message.
+/// Cell type: ephemeral chat message. Its `stream_id` is its number, from 1.
 pub const CELL_CHAT_MSG: u8 = 0x02;
 /// Cell type: X25519 pk + ML-KEM-768 ek (1216 bytes).
 pub const CELL_RATCHET_KEM_INIT: u8 = 0x03;
 /// Cell type: X25519 pk + ML-KEM-768 ct (1120 bytes).
 pub const CELL_RATCHET_KEM_RESP: u8 = 0x04;
+/// Cell type: every chat message up to this number (u64 LE) has been shown.
+pub const CELL_CHAT_RECEIPT: u8 = 0x05;
 /// Cell type: sanitised file metadata + total BLAKE3 hash.
 pub const CELL_FILE_OFFER: u8 = 0x10;
 /// Cell type: file transfer accepted.

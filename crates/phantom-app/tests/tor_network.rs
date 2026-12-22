@@ -123,6 +123,8 @@ struct Person {
     paths: Option<PathStatus>,
     /// Told that nothing is arriving.
     silent: bool,
+    /// Last message with two ticks.
+    delivered: Option<u64>,
     start: Instant,
 }
 
@@ -139,6 +141,8 @@ fn describe(event: &SessionEvent) -> String {
         SessionEvent::PeerSasConfirmed => "peer confirmed the SAS".into(),
         SessionEvent::PeerPanic => "peer panic".into(),
         SessionEvent::File { name, .. } => format!("file {name:?}"),
+        SessionEvent::FileDelivered(_) => "the file was delivered".into(),
+        SessionEvent::FileNotDelivered { reason, .. } => format!("file not delivered: {reason:?}"),
         SessionEvent::Closed(reason) => format!("closed: {reason}"),
         _ => String::new(),
     }
@@ -165,6 +169,7 @@ impl Person {
                     SessionEvent::Closed(reason) => return Err(reason.clone()),
                     SessionEvent::Paths(paths) => self.paths = Some(*paths),
                     SessionEvent::Silence(silent) => self.silent = *silent,
+                    SessionEvent::ChatDelivered(last) => self.delivered = Some(*last),
                     _ => {}
                 }
                 if let Some(value) = pick(event) {
@@ -178,10 +183,24 @@ impl Person {
 
     async fn hears(&mut self, text: &str) -> Result<(), String> {
         self.next(Duration::from_secs(60), |event| match event {
-            SessionEvent::Chat(line) if line == text => Some(()),
+            SessionEvent::Chat { text: line, shown } if line == text => {
+                shown.confirm();
+                Some(())
+            }
             _ => None,
         })
         .await
+    }
+
+    /// Waits for the second tick of message `id`.
+    async fn sees_delivered(&mut self, id: u64) -> Result<(), String> {
+        while self.delivered < Some(id) {
+            self.next(Duration::from_secs(60), |event| {
+                matches!(event, SessionEvent::ChatDelivered(_)).then_some(())
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -212,6 +231,7 @@ async fn meet(gear: MetronomeGear, paths: PathPolicy) -> (Person, Person) {
             events,
             paths: None,
             silent: false,
+            delivered: None,
             start,
         }
     };
@@ -235,7 +255,8 @@ async fn meet(gear: MetronomeGear, paths: PathPolicy) -> (Person, Person) {
     (host, joiner)
 }
 
-/// `count` messages each way; returns the round-trip times.
+/// `count` messages each way, all with their second tick; returns the
+/// round-trip times.
 async fn talk(
     host: &mut Person,
     joiner: &mut Person,
@@ -246,16 +267,19 @@ async fn talk(
     for turn in 0..count {
         let text = format!("{topic} {turn}");
         let sent = Instant::now();
-        host.session
+        let from_host = host
+            .session
             .send_chat(text.as_str())
             .map_err(|e| e.to_string())?;
         joiner.hears(&text).await?;
-        joiner
+        let from_joiner = joiner
             .session
             .send_chat(text.as_str())
             .map_err(|e| e.to_string())?;
         host.hears(&text).await?;
         times.push(sent.elapsed());
+        host.sees_delivered(from_host).await?;
+        joiner.sees_delivered(from_joiner).await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Ok(times)
@@ -348,7 +372,8 @@ async fn session_over_three_circuits() {
     let text = "Una riga di testo che viaggia in tre pezzi.\n".repeat(6_000);
     let payload = Arc::new(SecretVec::from_slice(text.as_bytes()).expect("memory"));
     let started = Instant::now();
-    host.session
+    let file = host
+        .session
         .send_file("nota.txt", CdrKind::Text, payload)
         .expect("send");
     let received = joiner
@@ -365,6 +390,14 @@ async fn session_over_three_circuits() {
         .expect("file");
     assert!(received.as_slice() == text.as_bytes());
     println!("    {} bytes in {:.1?}", text.len(), started.elapsed());
+    host.next(MINUTES, |event| match event {
+        SessionEvent::FileDelivered(id) => Some(id == file),
+        _ => None,
+    })
+    .await
+    .expect("confirmation")
+    .then_some(())
+    .expect("of this file");
 
     host.session.panic().expect("panic");
     tokio::time::sleep(phantom_app::tui::PANIC_FLUSH_DELAY).await;
@@ -501,6 +534,7 @@ async fn a_guard_that_freezes_is_reported_and_the_conversation_restarts() {
         let before = joiner.paths;
         let frozen = Broken::frozen(guard);
         let started = Instant::now();
+        let mut into_the_void = 0;
         for (broken, wanted) in [(Some(frozen), true), (None, false)] {
             for person in [&mut host, &mut joiner] {
                 person
@@ -512,8 +546,17 @@ async fn a_guard_that_freezes_is_reported_and_the_conversation_restarts() {
                     .expect("the person must be told");
             }
             println!("    silence {wanted} after {:.1?}", started.elapsed());
+            if wanted {
+                into_the_void = host.session.send_chat("nel vuoto").expect("queued");
+                let early = host.next(Duration::from_secs(1), |event| {
+                    matches!(event, SessionEvent::ChatDelivered(_)).then_some(())
+                });
+                early.await.expect_err("nothing can have arrived");
+            }
             drop(broken);
         }
+        joiner.hears("nel vuoto").await.expect("late, not lost");
+        host.sees_delivered(into_the_void).await.expect("tick");
         let mut times = talk(&mut host, &mut joiner, "dopo", 10)
             .await
             .expect("chat");
