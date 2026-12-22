@@ -20,6 +20,7 @@ use crate::aead;
 use crate::handshake::{MLKEM768_CIPHERTEXT_LEN, MLKEM768_ENCAPS_KEY_LEN, X25519_PUBLIC_KEY_LEN};
 use crate::key::{without_traces, Key};
 use crate::pq::{self, MlKemSecret};
+use crate::spoken::spoken_words;
 
 /// Exact on-wire size of a PHANTOMROOM cell.
 pub const CELL_WIRE_LEN: usize = 4096;
@@ -89,7 +90,7 @@ pub const KDF_CONTEXT_ROOT: &str = "phantomroom 2026 ratchet root v1";
 pub const KDF_CONTEXT_REKEY_ROOT: &str = "phantomroom 2026 ratchet rekey root v1";
 
 /// Domain separation context for fresh chain seeds.
-pub const KDF_CONTEXT_CHAIN_SEED: &str = "phantomroom 2026 ratchet chain seed v1";
+pub const KDF_CONTEXT_CHAIN_SEED: &str = "phantomroom 2026 ratchet chain seed v2";
 
 /// Domain separation context for the re-key transcript.
 pub const KDF_CONTEXT_REKEY_TRANSCRIPT: &str = "phantomroom 2026 ratchet rekey transcript v1";
@@ -104,6 +105,14 @@ pub const KDF_CONTEXT_CHECKPOINT: &str = "phantomroom 2026 rotating verification
 /// keys diverged (e.g. a man-in-the-middle of a re-key after a state
 /// compromise, or of the initial handshake when the SAS check was skipped).
 pub const CHECKPOINT_EVERY_GENERATIONS: u64 = 8;
+
+/// Words shown for a checkpoint: 38 bits.
+///
+/// Fewer than for a conversation fingerprint. The keys of one side come from
+/// its own random numbers, so whoever is in the middle has to find, for the
+/// other, the same words and not any two equal ones; and the time is what a
+/// re-key may take ([`REKEY_TIMEOUT_SECS`]).
+pub const CHECKPOINT_WORDS: usize = 3;
 
 /// Maximum out-of-order message keys retained per receive chain.
 pub const MAX_SKIPPED_MESSAGE_KEYS: usize = 32;
@@ -419,6 +428,18 @@ impl RatchetCheckpoint {
             generation,
             fingerprint: *Key::derive(KDF_CONTEXT_CHECKPOINT, &[root_key, &number]),
         }
+    }
+
+    /// Number of the turn: the two people compare the words of the same one.
+    #[must_use]
+    pub const fn turn(&self) -> u64 {
+        self.generation / CHECKPOINT_EVERY_GENERATIONS
+    }
+
+    /// The words to compare by voice. Slow: see [`spoken_words`].
+    #[must_use]
+    pub fn words(&self) -> Vec<&'static str> {
+        spoken_words(&self.fingerprint, CHECKPOINT_WORDS)
     }
 }
 
@@ -777,15 +798,10 @@ fn derive_activation(
     mlkem_shared: &[u8; 32],
     transcript: &[u8; 32],
 ) -> RekeyActivation {
+    let parts = [&old_root[..], x_shared, mlkem_shared, transcript];
     RekeyActivation {
-        root_key: Key::derive(
-            KDF_CONTEXT_ROOT,
-            &[old_root, x_shared, mlkem_shared, transcript],
-        ),
-        chain_seed: Key::derive(
-            KDF_CONTEXT_CHAIN_SEED,
-            &[x_shared, mlkem_shared, transcript],
-        ),
+        root_key: Key::derive(KDF_CONTEXT_ROOT, &parts),
+        chain_seed: Key::derive(KDF_CONTEXT_CHAIN_SEED, &parts),
     }
 }
 
@@ -1173,8 +1189,9 @@ mod tests {
             checkpoint.fingerprint,
             vectors::array("ratchet.checkpoint_8")
         );
+        assert_eq!(checkpoint.turn(), 1);
         assert_eq!(
-            crate::transcript::digest_words(&checkpoint.fingerprint, 3).join(" "),
+            checkpoint.words().join(" "),
             vectors::text("ratchet.checkpoint_8_words")
         );
     }

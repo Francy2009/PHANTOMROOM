@@ -27,8 +27,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use phantom_crypto::code::{word_index, words_with_prefix};
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::multipath::{PathPolicy, PATHS, PATH_THRESHOLD};
-use phantom_crypto::transcript::{digest_words, TranscriptFingerprint};
-use phantom_crypto::{RatchetCheckpoint, RoomCode};
+use phantom_crypto::transcript::TranscriptFingerprint;
+use phantom_crypto::RoomCode;
 use phantom_mem::CageReport;
 use phantom_net::{MetronomeGear, PathStatus, SILENCE_ALERT};
 use phantom_tripwire::{
@@ -46,21 +46,15 @@ use crate::cover::CoverTraffic;
 use crate::observers::{Finding, Severity};
 use crate::outgoing_file::{load_file, LoadedFile};
 use crate::session::{
-    FileFailure, OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL,
+    FileFailure, OnlineOptions, ProgressStep, SessionEvent, SessionHandle, Turn, CODE_TTL,
 };
-
-/// Words shown for a rotating-verification checkpoint.
-pub const CHECKPOINT_WORDS: usize = 3;
-
-/// Words shown for the conversation fingerprint.
-pub const FINGERPRINT_WORDS: usize = 4;
 
 /// Ticks (250 ms each) between two scans for terminal observers.
 pub const OBSERVER_RESCAN_TICKS: u64 = 40;
 
-/// Recent checkpoints kept so two people can find a common turn even when
-/// the fast gears rotate them every few seconds.
-pub const CHECKPOINT_HISTORY: usize = 8;
+/// Recent turns of the rotating verification, kept so that two people find one
+/// in common even when the fast gears change them every few seconds.
+pub const TURN_HISTORY: usize = 8;
 
 /// Italian names of the SAS emoji, index-aligned with
 /// [`phantom_crypto::handshake::SAS_EMOJI`].
@@ -131,6 +125,14 @@ pub enum Flow {
     AbortAfterFlush,
 }
 
+/// What a job in the background leaves for the interface.
+pub enum Done {
+    /// A file to send is ready, or why it cannot be sent.
+    File(Result<Arc<LoadedFile>, String>),
+    /// The words of the conversation, ready to be shown.
+    Fingerprint(String),
+}
+
 /// Status of a code being typed on the Connect screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeHint {
@@ -166,16 +168,18 @@ pub struct TuiApp {
     session_rx: Option<mpsc::Receiver<SessionEvent>>,
     tripwire_task: Option<tokio::task::JoinHandle<()>>,
     tripwire_trigger: Option<Arc<PanicTrigger>>,
-    file_loads: JoinSet<(u64, Result<Arc<LoadedFile>, String>)>,
-    load_epoch: u64,
+    /// What takes long, away from the interface. Each job carries the number
+    /// of the room it was started in.
+    jobs: JoinSet<(u64, Done)>,
+    room: u64,
     /// When the published code stops being accepted (host side only).
     code_deadline: Option<Instant>,
     /// The one-shot onion service was stopped and its keys wiped.
     service_retired: bool,
     /// The peer covertly confirmed under duress.
     peer_duress: bool,
-    /// Recent rotating-verification checkpoints, newest last.
-    checkpoints: VecDeque<RatchetCheckpoint>,
+    /// Recent turns of the rotating verification, newest last.
+    turns: VecDeque<Turn>,
     /// Latest conversation fingerprint.
     fingerprint: Option<TranscriptFingerprint>,
     /// What may be watching or recording this terminal.
@@ -216,12 +220,12 @@ impl TuiApp {
             session_rx: None,
             tripwire_task: None,
             tripwire_trigger: None,
-            file_loads: JoinSet::new(),
-            load_epoch: 0,
+            jobs: JoinSet::new(),
+            room: 0,
             code_deadline: None,
             service_retired: false,
             peer_duress: false,
-            checkpoints: VecDeque::with_capacity(CHECKPOINT_HISTORY),
+            turns: VecDeque::with_capacity(TURN_HISTORY),
             fingerprint: None,
             observers: Vec::new(),
             observer_watch: false,
@@ -435,33 +439,26 @@ impl TuiApp {
         self.peer_duress
     }
 
-    /// Latest rotating-verification checkpoint: `(turn, words)`.
+    /// Latest turn of the rotating verification.
     #[must_use]
-    pub fn checkpoint_words(&self) -> Option<(u64, Vec<&'static str>)> {
-        self.checkpoints.back().map(checkpoint_words)
+    pub fn turn(&self) -> Option<&Turn> {
+        self.turns.back()
     }
 
-    /// Latest conversation fingerprint: `(sent, received, words)`.
+    /// Messages and files sent and received, as the conversation fingerprint
+    /// counts them.
     #[must_use]
-    pub fn fingerprint_words(&self) -> Option<(u64, u64, Vec<&'static str>)> {
-        let fingerprint = self.fingerprint.as_ref()?;
-        // The joiner is the responder, the host the initiator.
-        let (sent, received) = if self.state.is_joining() {
-            (
-                fingerprint.responder_to_initiator,
-                fingerprint.initiator_to_responder,
-            )
-        } else {
-            (
-                fingerprint.initiator_to_responder,
-                fingerprint.responder_to_initiator,
-            )
+    pub fn exchanged(&self) -> (u64, u64) {
+        let Some(fingerprint) = &self.fingerprint else {
+            return (0, 0);
         };
-        Some((
-            sent,
-            received,
-            digest_words(&fingerprint.digest, FINGERPRINT_WORDS),
-        ))
+        let host = fingerprint.initiator_to_responder;
+        let joiner = fingerprint.responder_to_initiator;
+        if self.state.is_joining() {
+            (joiner, host)
+        } else {
+            (host, joiner)
+        }
     }
 
     /// Live hint for the code being typed.
@@ -481,27 +478,22 @@ impl TuiApp {
         self.session_rx.as_mut()
     }
 
-    /// Session receiver and pending file loads, borrowed together so the
+    /// Session receiver and jobs in the background, borrowed together so the
     /// main loop can wait on both.
     #[allow(clippy::type_complexity)]
     pub fn io_handles(
         &mut self,
     ) -> (
         Option<&mut mpsc::Receiver<SessionEvent>>,
-        &mut JoinSet<(u64, Result<Arc<LoadedFile>, String>)>,
+        &mut JoinSet<(u64, Done)>,
     ) {
-        (self.session_rx.as_mut(), &mut self.file_loads)
+        (self.session_rx.as_mut(), &mut self.jobs)
     }
 
     /// The armed USB panic trigger (for the main loop).
     #[must_use]
     pub fn tripwire(&self) -> Option<Arc<PanicTrigger>> {
         self.tripwire_trigger.clone()
-    }
-
-    /// Pending file loads (for the main loop).
-    pub fn file_loads(&mut self) -> &mut JoinSet<(u64, Result<Arc<LoadedFile>, String>)> {
-        &mut self.file_loads
     }
 
     // ---- input ----------------------------------------------------------------
@@ -763,7 +755,7 @@ impl TuiApp {
                     Flow::Continue
                 }
                 "verifica" | "verify" => {
-                    self.show_checkpoints();
+                    self.show_turns();
                     Flow::Continue
                 }
                 "impronta" | "fingerprint" => {
@@ -797,18 +789,15 @@ impl TuiApp {
         Flow::Continue
     }
 
-    fn show_checkpoints(&mut self) {
-        if self.checkpoints.is_empty() {
+    fn show_turns(&mut self) {
+        if self.turns.is_empty() {
             self.system("Nessuna verifica a rotazione ancora disponibile.");
             return;
         }
         let rows: Vec<String> = self
-            .checkpoints
+            .turns
             .iter()
-            .map(|checkpoint| {
-                let (turn, words) = checkpoint_words(checkpoint);
-                format!("turno {turn}: {}", words.join(" "))
-            })
+            .map(|turn| format!("turno {}: {}", turn.number, turn.words.join(" ")))
             .collect();
         self.system(format!(
             "Verifica a rotazione: leggete a voce un turno che vedete entrambi.\n{}",
@@ -817,14 +806,20 @@ impl TuiApp {
     }
 
     fn show_fingerprint(&mut self) {
-        match self.fingerprint_words() {
-            Some((sent, received, words)) => self.system(format!(
-                "Impronta della conversazione: {}  (inviati {sent}, ricevuti {received}). \
-                 Coincide con quella dell'altra persona quando i suoi numeri sono invertiti.",
-                words.join(" ")
-            )),
-            None => self.system("Impronta: nessun messaggio o file scambiato finora."),
-        }
+        let Some(fingerprint) = self.fingerprint else {
+            self.system("Impronta: nessun messaggio o file scambiato finora.");
+            return;
+        };
+        let (sent, received) = self.exchanged();
+        let room = self.room;
+        self.jobs.spawn_blocking(move || {
+            let words = fingerprint.words().join(" ");
+            let text = format!(
+                "Impronta della conversazione: {words}  (inviati {sent}, ricevuti {received}). \
+                 Coincide con quella dell'altra persona quando i suoi numeri sono invertiti."
+            );
+            (room, Done::Fingerprint(text))
+        });
     }
 
     fn show_newest(&mut self) {
@@ -865,16 +860,23 @@ impl TuiApp {
             "Preparo il file {} …",
             quoted(&path.to_string_lossy())
         ));
-        let epoch = self.load_epoch;
-        self.file_loads
-            .spawn(async move { (epoch, load_file(path).await) });
+        let room = self.room;
+        self.jobs
+            .spawn(async move { (room, Done::File(load_file(path).await)) });
     }
 
-    /// Handles a finished file load from the main loop.
-    pub fn on_file_loaded(&mut self, epoch: u64, result: Result<Arc<LoadedFile>, String>) {
-        if epoch != self.load_epoch || self.state.panic_triggered() {
+    /// Handles what a job started in `room` has done.
+    pub fn on_done(&mut self, room: u64, done: Done) {
+        if room != self.room || self.state.panic_triggered() {
             return;
         }
+        match done {
+            Done::File(result) => self.on_file_loaded(result),
+            Done::Fingerprint(text) => self.system(text),
+        }
+    }
+
+    fn on_file_loaded(&mut self, result: Result<Arc<LoadedFile>, String>) {
         let file = match result {
             Ok(file) => file,
             Err(error) => {
@@ -988,7 +990,7 @@ impl TuiApp {
         let gear = self.state.gear();
         // Reuse the Tor client of the background noise once it is ready.
         let shared = self.cover.as_ref().and_then(CoverTraffic::provider);
-        self.invalidate_file_loads();
+        self.abandon_jobs();
         let options = OnlineOptions {
             gear,
             shared,
@@ -1004,7 +1006,7 @@ impl TuiApp {
         self.code_deadline = (!joining && !self.demo).then(|| Instant::now() + CODE_TTL);
         self.service_retired = false;
         self.peer_duress = false;
-        self.checkpoints.clear();
+        self.turns.clear();
         self.fingerprint = None;
         self.paths = None;
         self.paths_declined = false;
@@ -1061,7 +1063,7 @@ impl TuiApp {
 
     /// Aborts the session and wipes the room-scoped state.
     pub fn leave_room(&mut self) {
-        self.invalidate_file_loads();
+        self.abandon_jobs();
         self.overlay = None;
         if let Some(session) = self.session.take() {
             session.abort();
@@ -1081,7 +1083,7 @@ impl TuiApp {
         self.code_deadline = None;
         self.service_retired = false;
         self.peer_duress = false;
-        self.checkpoints.clear();
+        self.turns.clear();
         self.fingerprint = None;
     }
 
@@ -1095,9 +1097,10 @@ impl TuiApp {
         }
     }
 
-    fn invalidate_file_loads(&mut self) {
-        self.load_epoch = self.load_epoch.wrapping_add(1);
-        self.file_loads.abort_all();
+    /// What they do belongs to a room that ends here.
+    fn abandon_jobs(&mut self) {
+        self.room = self.room.wrapping_add(1);
+        self.jobs.abort_all();
     }
 
     /// Handles one session event.
@@ -1168,12 +1171,12 @@ impl TuiApp {
                 );
             }
             SessionEvent::Transcript(fingerprint) => self.fingerprint = Some(fingerprint),
-            SessionEvent::Checkpoint(checkpoint) => {
-                if self.checkpoints.back() != Some(&checkpoint) {
-                    if self.checkpoints.len() == CHECKPOINT_HISTORY {
-                        self.checkpoints.pop_front();
+            SessionEvent::Turn(turn) => {
+                if self.turns.back() != Some(&turn) {
+                    if self.turns.len() == TURN_HISTORY {
+                        self.turns.pop_front();
                     }
-                    self.checkpoints.push_back(checkpoint);
+                    self.turns.push_back(turn);
                 }
             }
             SessionEvent::Sas(sas) => {
@@ -1305,7 +1308,7 @@ impl TuiApp {
         if self.state.panic_triggered() {
             return Flow::AbortAfterFlush;
         }
-        self.invalidate_file_loads();
+        self.abandon_jobs();
         self.disarm_tripwire();
         self.state.update(AppEvent::PanicRequested);
         match &self.session {
@@ -1392,15 +1395,6 @@ fn why(reason: FileFailure) -> &'static str {
         }
         FileFailure::Failed => "trasferimento interrotto",
     }
-}
-
-/// Turn number and words of a rotating-verification checkpoint.
-#[must_use]
-pub fn checkpoint_words(checkpoint: &RatchetCheckpoint) -> (u64, Vec<&'static str>) {
-    (
-        checkpoint.generation / phantom_crypto::pq_ratchet::CHECKPOINT_EVERY_GENERATIONS,
-        digest_words(&checkpoint.fingerprint, CHECKPOINT_WORDS),
-    )
 }
 
 /// Number of fields of a complete code (slot + words).

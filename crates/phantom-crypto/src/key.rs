@@ -2,9 +2,19 @@
 
 use std::ops::Deref;
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::SysRng;
 use rand::TryRng;
 use zeroize::{Zeroize, Zeroizing};
+
+/// Argon2id memory cost in KiB (64 MiB).
+pub const STRETCH_MEMORY_KIB: u32 = 64 * 1024;
+
+/// Argon2id passes.
+pub const STRETCH_ITERATIONS: u32 = 3;
+
+/// Argon2id lanes.
+pub const STRETCH_PARALLELISM: u32 = 1;
 
 /// 32 secret bytes that never change place.
 ///
@@ -53,15 +63,36 @@ impl Key {
         key
     }
 
+    /// Argon2id: whoever wants to try many secrets pays, for each, 64 MiB of
+    /// memory and a fraction of a second. So does whoever calls this.
+    #[must_use]
+    pub fn stretch(secret: &[u8], salt: &[u8]) -> Self {
+        let params = Params::new(
+            STRETCH_MEMORY_KIB,
+            STRETCH_ITERATIONS,
+            STRETCH_PARALLELISM,
+            Some(32),
+        );
+        let argon = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            params.expect("valid parameters"),
+        );
+        let mut key = Self::empty();
+        argon
+            .hash_password_into(secret, salt, &mut key.0[..])
+            .expect("valid lengths");
+        key
+    }
+
     fn empty() -> Self {
         Self(Box::new(Zeroizing::new([0; 32])))
     }
 }
 
-/// Written here because the derived one goes through the stack.
 impl Clone for Key {
     fn clone(&self) -> Self {
-        Self::new(self)
+        without_traces(|| Self(self.0.clone()))
     }
 }
 
@@ -102,4 +133,60 @@ pub(crate) fn without_traces<T>(work: impl FnOnce() -> T) -> T {
     let result = run(work);
     wipe();
     result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod tests {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
+    use super::*;
+
+    /// Whether `work` leaves any 8 bytes of `secret` on the stack.
+    pub(crate) fn leaves_on_the_stack<T>(secret: &[u8], work: impl FnOnce() -> T) -> bool {
+        // Below the functions that look for it, which would write over it.
+        #[inline(never)]
+        fn deeper<T>(work: impl FnOnce() -> T) -> T {
+            let room = [0u8; 8192];
+            zeroize::optimization_barrier(&room);
+            let result = work();
+            zeroize::optimization_barrier(&room);
+            result
+        }
+        let _result = deeper(work);
+        let mut parts = secret.as_chunks::<8>().0.iter();
+        let stack = stack_below();
+        parts.any(|part| stack.windows(8).any(|bytes| bytes == part))
+    }
+
+    #[inline(never)]
+    fn stack_below() -> Vec<u8> {
+        let here = 0u8;
+        let mut bytes = vec![0; 100 * 1024];
+        let start = std::ptr::from_ref(&here) as usize - bytes.len();
+        File::open("/proc/self/mem")
+            .expect("memory")
+            .read_exact_at(&mut bytes, start as u64)
+            .expect("the stack of a test is larger");
+        bytes
+    }
+
+    #[inline(never)]
+    fn use_by_value(secret: [u8; 32]) {
+        zeroize::optimization_barrier(&secret);
+    }
+
+    #[test]
+    fn copying_a_key_does_not_leave_it_on_the_stack() {
+        let key = Key::random();
+        assert!(!leaves_on_the_stack(&key[..], || key.clone()));
+        assert!(leaves_on_the_stack(&key[..], || use_by_value(*key)));
+    }
+
+    #[test]
+    fn what_was_computed_does_not_stay_on_the_stack() {
+        let key = Key::random();
+        let work = || without_traces(|| use_by_value(*key));
+        assert!(!leaves_on_the_stack(&key[..], work));
+    }
 }

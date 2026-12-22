@@ -10,9 +10,10 @@ compares `vectors.txt` with the protocol as documented, computed with the
 primitives of `primitives.py`. A change that alters a key, a word shown on the
 screen or a byte on the wire breaks one of the two.
 
-Stretching the room code (Argon2id, 64 MiB, 3 passes) takes this program more
-than a minute. Without `--full` its result is read from `vectors.txt`, so
-that one value is checked only by the Rust tests and by the weekly run.
+Argon2id (64 MiB, 3 passes), used for the room code and for the words read
+aloud, takes this program more than a minute each time. Without `--full` its
+results are read from `vectors.txt`, so those three values are checked only by
+the Rust tests and by the weekly run.
 
 The secrets in here are test values, used nowhere else.
 """
@@ -59,6 +60,19 @@ def filler(label, length):
     return hashlib.shake_256(b"phantomroom test vector " + label.encode()).digest(length)
 
 
+def stretch(out, name, secret, salt, known):
+    """Argon2id, or its result in `known`."""
+    out[name] = known.get(name) or argon2id(secret, salt, 3, 64 * 1024, 1, 32)
+    return out[name]
+
+
+def spoken(out, name, count, known):
+    """Words read aloud for the digest called `name`."""
+    salt = b"phantomroom 2026 spoken words v1"
+    pairs = struct.unpack("<16H", stretch(out, f"{name}_stretched", out[name], salt, known))
+    out[f"{name}_words"] = " ".join(WORDS[value % len(WORDS)] for value in pairs[:count])
+
+
 # ---- room code -------------------------------------------------------------------
 
 
@@ -83,14 +97,12 @@ def onion_address(seed):
     return base64.b32encode(public + checksum + b"\x03").decode().lower() + ".onion"
 
 
-def code_vectors(out, stretched):
+def code_vectors(out, known):
     code = room_code(4071, [0, 7775, 1234, 4096, 17, 6000, 2718, 3141, 5555])
     out["code"] = code
     out["code.pake_secret"] = blake3_derive_key("phantomroom 2026 spake2 secret v1", code.encode())
-    master = stretched or argon2id(
-        code.encode(), b"phantomroom 2026 code stretch v1", 3, 64 * 1024, 1, 32
-    )
-    out["code.stretched"] = master
+    salt = b"phantomroom 2026 code stretch v1"
+    master = stretch(out, "code.stretched", code.encode(), salt, known)
     seed = blake3_derive_key("phantomroom 2026 onion identity v2", master)
     out["code.onion_seed"] = seed
     out["code.stretched_pake_secret"] = blake3_derive_key(
@@ -128,9 +140,9 @@ def handshake_vectors(out):
     public_i, public_r = x25519(secret_i), x25519(secret_r)
     commitment = blake3_derive_key("phantomroom 2026 sas commitment v1", nonce_i)
     body_i = public_i + u64(len(ek)) + ek + commitment
-    mac_i = blake3_keyed(mac_key, b"phantomroom-init-v2" + body_i)
+    mac_i = blake3_keyed(mac_key, b"phantomroom-init-v3" + body_i)
     body_r = public_r + u64(len(ct)) + ct + nonce_r
-    mac_r = blake3_keyed(mac_key, b"phantomroom-resp-v2" + body_i + mac_i + body_r)
+    mac_r = blake3_keyed(mac_key, b"phantomroom-resp-v3" + body_i + mac_i + body_r)
 
     x_shared = x25519(secret_i, public_r)
     assert x_shared == x25519(secret_r, public_i)
@@ -179,10 +191,10 @@ def checkpoint(root, generation):
     return blake3_derive_key("phantomroom 2026 rotating verification v1", root + u64(generation))
 
 
-def ratchet_vectors(out):
+def ratchet_vectors(out, known):
     handshake_root = out["handshake.root_key"]
     root = blake3_derive_key("phantomroom 2026 ratchet rekey root v1", handshake_root)
-    seed = blake3_derive_key("phantomroom 2026 ratchet chain seed v1", handshake_root)
+    seed = blake3_derive_key("phantomroom 2026 ratchet chain seed v2", handshake_root)
     host, joiner = Chain(seed, "i2r"), Chain(seed, "r2i")
     out["ratchet.checkpoint_0"] = checkpoint(root, 0)
 
@@ -200,9 +212,9 @@ def ratchet_vectors(out):
     transcript = blake3(
         b"phantomroom 2026 ratchet rekey transcript v1" + u64(CELL) + init + u64(CELL) + resp
     )
-    fresh = x25519(secret_i, x25519(secret_r)) + kem_shared + transcript
-    root = blake3_derive_key("phantomroom 2026 ratchet root v1", root + fresh)
-    seed = blake3_derive_key("phantomroom 2026 ratchet chain seed v1", fresh)
+    mixed = root + x25519(secret_i, x25519(secret_r)) + kem_shared + transcript
+    root = blake3_derive_key("phantomroom 2026 ratchet root v1", mixed)
+    seed = blake3_derive_key("phantomroom 2026 ratchet chain seed v2", mixed)
     out["ratchet.rekey_x25519_secret"] = secret_i
     out["ratchet.rekey_mlkem_seed"] = kem_seed
     out["ratchet.rekey_init"], out["ratchet.rekey_resp"] = init, resp
@@ -210,12 +222,7 @@ def ratchet_vectors(out):
     out["ratchet.joiner_cell_after_rekey"] = Chain(seed, "r2i").seal(CHAT, 7, b"new keys")
     # Shown every eight re-keys.
     out["ratchet.checkpoint_8"] = checkpoint(root, 8)
-    out["ratchet.checkpoint_8_words"] = words_of(out["ratchet.checkpoint_8"], 3)
-
-
-def words_of(digest, count):
-    pairs = struct.unpack("<16H", digest)
-    return " ".join(WORDS[value % len(WORDS)] for value in pairs[:count])
+    spoken(out, "ratchet.checkpoint_8", 3, known)
 
 
 # ---- sharing ---------------------------------------------------------------------------
@@ -276,7 +283,7 @@ def multipath_vectors(out):
 # ---- the rest -----------------------------------------------------------------------------
 
 
-def transcript_vectors(out):
+def transcript_vectors(out, known):
     def link(previous, tag, item):
         return blake3_derive_key(
             "phantomroom 2026 transcript link v1",
@@ -297,16 +304,16 @@ def transcript_vectors(out):
         "phantomroom 2026 transcript summary v1", b"".join(chains) + b"".join(map(u64, counts))
     )
     out["transcript.digest"] = digest
-    out["transcript.words"] = words_of(digest, 4)
+    spoken(out, "transcript.digest", 6, known)
 
 
-def compute(stretched):
+def compute(known):
     out = {}
-    code_vectors(out, stretched)
+    code_vectors(out, known)
     handshake_vectors(out)
-    ratchet_vectors(out)
+    ratchet_vectors(out, known)
     multipath_vectors(out)
-    transcript_vectors(out)
+    transcript_vectors(out, known)
     return {
         name: value.hex() if isinstance(value, bytes) else value for name, value in out.items()
     }
@@ -314,15 +321,18 @@ def compute(stretched):
 
 def main():
     arguments = set(sys.argv[1:])
-    if not arguments <= {"--check", "--emit", "--full"} or len(arguments - {"--full"}) != 1:
+    if arguments not in ({"--check"}, {"--check", "--full"}, {"--emit", "--full"}):
         raise SystemExit(__doc__)
     self_check()
     committed = {}
     if VECTORS.exists():
         lines = VECTORS.read_text().splitlines()
         committed = dict(line.split(" = ", 1) for line in lines if line and line[0] != "#")
-    stretched = None if "--full" in arguments else bytes.fromhex(committed["code.stretched"])
-    computed = compute(stretched)
+    known = {}
+    if "--full" not in arguments:
+        slow = [name for name in committed if name.endswith("stretched")]
+        known = {name: bytes.fromhex(committed[name]) for name in slow}
+    computed = compute(known)
     if "--emit" in arguments:
         print("# Written by reference.py: do not edit, see TESTING.md.")
         for name, value in computed.items():
@@ -332,8 +342,8 @@ def main():
     if wrong:
         raise SystemExit("vectors.txt differs from the reference: " + ", ".join(wrong))
     print(f"{len(computed)} vectors match the independent computation")
-    if stretched:
-        print("not recomputed here (use --full): code.stretched")
+    if known:
+        print("not recomputed here (use --full):", ", ".join(known))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@
 //!   ([`multipath`]);
 //! * hybrid X25519 + ML-KEM-768 handshake and SAS derivation ([`handshake`]);
 //! * continuous post-quantum double ratchet for 4096-byte cells
-//!   ([`pq_ratchet`]).
+//!   ([`pq_ratchet`]);
+//! * words that two people compare by voice ([`spoken`]).
 //!
 //! The crate is pure computation: it performs no I/O and never persists a
 //! secret. Keys are wiped as soon as they are used, stack included ([`key`]).
@@ -23,6 +24,7 @@ pub mod key;
 pub mod multipath;
 pub mod pq_ratchet;
 pub mod shamir;
+pub mod spoken;
 pub mod transcript;
 
 #[cfg(test)]

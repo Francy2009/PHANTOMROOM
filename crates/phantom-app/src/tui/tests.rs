@@ -1,5 +1,6 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use phantom_crypto::handshake::SasCode;
+use phantom_crypto::transcript::FINGERPRINT_WORDS;
 use phantom_crypto::RoomCode;
 use phantom_tripwire::UsbDeviceKey;
 
@@ -15,6 +16,10 @@ fn type_text(app: &mut TuiApp, text: &str) {
     for character in text.chars() {
         app.on_event(&key(KeyCode::Char(character)));
     }
+}
+
+fn last_line(app: &TuiApp) -> &str {
+    app.state().chat().last().expect("a line").text()
 }
 
 #[test]
@@ -342,20 +347,6 @@ async fn hidden_duress_key_confirms_like_a_normal_key() {
     pump_until(&mut app, |app| app.screen() == Screen::Chat).await;
     assert!(!app.peer_duress(), "the decoy peer confirms normally");
 
-    // The ratchet publishes its first checkpoint; the transcript starts
-    // with the first chat line.
-    pump_until(&mut app, |app| app.checkpoint_words().is_some()).await;
-    let (turn, words) = app.checkpoint_words().expect("checkpoint");
-    assert_eq!(turn, 0);
-    assert_eq!(words.len(), CHECKPOINT_WORDS);
-    assert!(app.fingerprint_words().is_none());
-    type_text(&mut app, "ciao");
-    app.on_event(&key(KeyCode::Enter));
-    pump_until(&mut app, |app| app.fingerprint_words().is_some()).await;
-    let (sent, received, words) = app.fingerprint_words().expect("fingerprint");
-    assert_eq!((sent, received), (1, 0));
-    assert_eq!(words.len(), FINGERPRINT_WORDS);
-
     // `/ok` re-sends the duress flag mid-conversation; the local echo is a
     // bare tick and nothing else.
     let before = app.state().chat().len();
@@ -367,6 +358,41 @@ async fn hidden_duress_key_confirms_like_a_normal_key() {
         .collect();
     assert_eq!(added, ["✓"]);
     app.leave_room();
+}
+
+#[tokio::test]
+async fn words_to_compare_are_ready_when_asked_for() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.show_fingerprint();
+    assert!(last_line(&app).contains("nessun messaggio"));
+    pump_until(&mut app, |app| app.screen() == Screen::Verify).await;
+    app.on_event(&key(KeyCode::Char('s')));
+    pump_until(&mut app, |app| app.turn().is_some()).await;
+    assert_eq!(app.turn().expect("words").number, 0);
+    pump_until(&mut app, |app| app.screen() == Screen::Chat).await;
+
+    type_text(&mut app, "ciao");
+    app.on_event(&key(KeyCode::Enter));
+    pump_until(&mut app, |app| app.exchanged().0 == 1).await;
+    let (sent, received) = app.exchanged();
+    let words = app.fingerprint.expect("fingerprint").words();
+    assert_eq!(words.len(), FINGERPRINT_WORDS);
+    type_text(&mut app, "/impronta");
+    app.on_event(&key(KeyCode::Enter));
+    let (room, done) = app.jobs.join_next().await.expect("job").expect("done");
+    app.on_done(room, done);
+    let shown = last_line(&app).to_owned();
+    assert!(shown.contains(&words.join(" ")), "{shown}");
+    let numbers = format!("(inviati {sent}, ricevuti {received})");
+    assert!(shown.contains(&numbers), "{shown}");
+
+    // What belongs to a room that was left does not reach the next one.
+    app.show_fingerprint();
+    let (room, done) = app.jobs.join_next().await.expect("job").expect("done");
+    app.leave_room();
+    app.on_done(room, done);
+    assert!(app.state().chat().is_empty());
 }
 
 #[tokio::test]
@@ -385,21 +411,20 @@ async fn peer_duress_is_shown_and_cleared_with_the_room() {
 }
 
 #[tokio::test]
-async fn checkpoint_history_is_bounded_and_deduplicated() {
+async fn turn_history_is_bounded_and_deduplicated() {
     let mut app = TuiApp::new(None, true).expect("app");
     app.on_event(&key(KeyCode::Char('1')));
-    let checkpoint = |generation: u64| RatchetCheckpoint {
-        generation,
-        fingerprint: [u8::try_from(generation % 256).expect("byte"); 32],
-    };
-    for turn in 0..20u64 {
-        let value = checkpoint(turn * 8);
-        app.on_session_event(SessionEvent::Checkpoint(value));
-        app.on_session_event(SessionEvent::Checkpoint(value));
+    for number in 0..20 {
+        let turn = Turn {
+            number,
+            words: vec!["abacus", "abdomen", "abide"],
+        };
+        app.on_session_event(SessionEvent::Turn(turn.clone()));
+        app.on_session_event(SessionEvent::Turn(turn));
     }
-    assert_eq!(app.checkpoints.len(), CHECKPOINT_HISTORY);
-    assert_eq!(app.checkpoint_words().expect("latest").0, 19);
-    assert_eq!(app.checkpoints.front().expect("oldest").generation, 12 * 8);
+    assert_eq!(app.turns.len(), TURN_HISTORY);
+    assert_eq!(app.turn().expect("latest").number, 19);
+    assert_eq!(app.turns.front().expect("oldest").number, 12);
 }
 
 #[tokio::test]

@@ -60,12 +60,7 @@ pub async fn run(app: &mut TuiApp) -> std::io::Result<()> {
 enum Wake {
     Terminal(Option<std::io::Result<crossterm::event::Event>>),
     Session(Option<crate::session::SessionEvent>),
-    FileLoaded(
-        Option<(
-            u64,
-            Result<std::sync::Arc<crate::outgoing_file::LoadedFile>, String>,
-        )>,
-    ),
+    Job(Option<(u64, super::Done)>),
     Tripwire,
     Tick,
     End,
@@ -112,8 +107,8 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io
     loop {
         terminal.draw(|frame| draw(frame, app))?;
         let tripwire = app.tripwire();
-        let (session_rx, file_loads) = app.io_handles();
-        let has_loads = !file_loads.is_empty();
+        let (session_rx, jobs) = app.io_handles();
+        let has_jobs = !jobs.is_empty();
         let wake = tokio::select! {
             event = events.next() => Wake::Terminal(event),
             event = async {
@@ -122,13 +117,13 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io
                     None => std::future::pending().await,
                 }
             } => Wake::Session(event),
-            loaded = async {
-                if has_loads {
-                    file_loads.join_next().await.and_then(Result::ok)
+            done = async {
+                if has_jobs {
+                    jobs.join_next().await.and_then(Result::ok)
                 } else {
                     std::future::pending().await
                 }
-            } => Wake::FileLoaded(loaded),
+            } => Wake::Job(done),
             () = async {
                 match tripwire {
                     Some(trigger) => trigger.wait().await,
@@ -147,11 +142,11 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut TuiApp) -> std::io
                 app.on_session_gone();
                 Flow::Continue
             }
-            Wake::FileLoaded(Some((epoch, result))) => {
-                app.on_file_loaded(epoch, result);
+            Wake::Job(Some((room, done))) => {
+                app.on_done(room, done);
                 Flow::Continue
             }
-            Wake::FileLoaded(None) | Wake::Tick => {
+            Wake::Job(None) | Wake::Tick => {
                 app.on_tick();
                 Flow::Continue
             }
@@ -969,37 +964,27 @@ fn file_lines(files: &[FileEntry], width: usize, height: usize) -> Vec<Line<'sta
     lines
 }
 
-/// Duress banner, rotating verification and conversation fingerprint.
+/// Duress banner, rotating verification and what the fingerprint covers.
 fn verification_lines(app: &TuiApp) -> Vec<Line<'static>> {
     let bold = Style::new().bold();
-    let words =
-        |words: Vec<&str>| Line::from(Span::styled(words.join(" "), Style::new().fg(ACCENT)));
     let mut lines = Vec::new();
     if app.peer_duress() {
         let banner = Style::new().fg(Color::Black).bg(DANGER).bold();
         lines.push(Line::from(Span::styled(" ⚠ L'ALTRA PERSONA È  ", banner)));
         lines.push(Line::from(Span::styled("   SOTTO MINACCIA     ", banner)));
     }
-    match app.checkpoint_words() {
-        Some((turn, checkpoint)) => {
-            lines.push(Line::from(Span::styled(
-                format!("Verifica, turno {turn}"),
-                bold,
-            )));
-            lines.push(words(checkpoint));
+    match app.turn() {
+        Some(turn) => {
+            let title = format!("Verifica, turno {}", turn.number);
+            lines.push(Line::from(Span::styled(title, bold)));
+            let words = Span::styled(turn.words.join(" "), Style::new().fg(ACCENT));
+            lines.push(Line::from(words));
         }
         None => lines.push(Line::from(Span::styled("Verifica a rotazione: …", bold))),
     }
-    match app.fingerprint_words() {
-        Some((sent, received, fingerprint)) => {
-            lines.push(Line::from(Span::styled(
-                format!("Impronta, ↑{sent} ↓{received}"),
-                bold,
-            )));
-            lines.push(words(fingerprint));
-        }
-        None => lines.push(Line::from(Span::styled("Impronta: nessuno scambio", bold))),
-    }
+    let (sent, received) = app.exchanged();
+    let exchanged = format!("Scambiati: ↑{sent} ↓{received}");
+    lines.push(Line::from(Span::styled(exchanged, bold)));
     lines.push(Line::from(Span::styled(
         "/verifica  /impronta",
         Style::new().fg(DIM),
@@ -1230,16 +1215,16 @@ mod render_tests {
     #[tokio::test]
     async fn chat_side_panel_shows_verification_and_duress() {
         use phantom_crypto::transcript::TranscriptFingerprint;
-        use phantom_crypto::RatchetCheckpoint;
 
-        use crate::session::SessionEvent;
+        use crate::session::{SessionEvent, Turn};
 
         let mut app = TuiApp::new(None, true).expect("app");
         app.state.set_session_active(true);
         app.state.set_screen(Screen::Chat);
-        app.on_session_event(SessionEvent::Checkpoint(RatchetCheckpoint {
-            generation: 16,
-            fingerprint: [7; 32],
+        // Three of the longest words.
+        app.on_session_event(SessionEvent::Turn(Turn {
+            number: 2,
+            words: vec!["abdominal", "abnormal", "absentee"],
         }));
         app.on_session_event(SessionEvent::Transcript(TranscriptFingerprint {
             initiator_to_responder: 3,
@@ -1248,12 +1233,9 @@ mod render_tests {
         }));
         app.on_session_event(SessionEvent::PeerDuress);
         let screen = render(&mut app);
-        let (turn, checkpoint) = app.checkpoint_words().expect("checkpoint");
-        assert_eq!(turn, 2);
-        assert!(screen.contains(&checkpoint.join(" ")), "{screen}");
-        let (_, _, fingerprint) = app.fingerprint_words().expect("fingerprint");
-        assert!(screen.contains(&fingerprint.join(" ")), "{screen}");
-        assert!(screen.contains("↑3 ↓2"), "{screen}");
+        assert!(screen.contains("Verifica, turno 2"), "{screen}");
+        assert!(screen.contains("abdominal abnormal absentee"), "{screen}");
+        assert!(screen.contains("Scambiati: ↑3 ↓2"), "{screen}");
         assert!(screen.contains("SOTTO MINACCIA"), "{screen}");
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
@@ -1517,15 +1499,13 @@ mod render_tests {
     /// The names of the files are chosen by the other person.
     #[tokio::test]
     async fn names_cannot_hide_or_imitate_the_words_to_compare() {
-        use phantom_crypto::RatchetCheckpoint;
+        use crate::session::{SessionEvent, Turn};
 
         let mut app = chatting();
-        app.on_session_event(crate::session::SessionEvent::Checkpoint(
-            RatchetCheckpoint {
-                generation: 8,
-                fingerprint: [7; 32],
-            },
-        ));
+        app.on_session_event(SessionEvent::Turn(Turn {
+            number: 1,
+            words: vec!["abacus", "abdomen", "abide"],
+        }));
         let forged = "Verifica, turno 1           parole false da leggere";
         for number in 0..40 {
             let name = phantom_net::clean_name(&format!("{number}{}{forged}", " ".repeat(25)));
@@ -1541,9 +1521,8 @@ mod render_tests {
             .take(22)
             .map(|row| row.chars().skip(67).take(32).collect())
             .collect();
-        let words = app.checkpoint_words().expect("checkpoint").1.join(" ");
         assert!(side[0].starts_with("Verifica, turno 1 "), "{screen}");
-        assert!(side[1].starts_with(&words), "{screen}");
+        assert!(side[1].starts_with("abacus abdomen abide "), "{screen}");
         let alike = |row: &&String| row.starts_with("Verifica") || row.starts_with("parole");
         assert_eq!(side.iter().filter(alike).count(), 1, "{screen}");
         assert!(screen.contains("40. ↓ "), "the newest are seen\n{screen}");

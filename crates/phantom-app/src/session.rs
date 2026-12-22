@@ -116,8 +116,8 @@ pub enum SessionEvent {
     PeerDuress,
     /// Updated conversation fingerprint (after every chat line or file).
     Transcript(TranscriptFingerprint),
-    /// New rotating-verification checkpoint of the ratchet.
-    Checkpoint(RatchetCheckpoint),
+    /// New turn of the rotating verification.
+    Turn(Turn),
     /// Progress of a code-only Tor session (see [`SessionHandle::go_online`]).
     Progress(ProgressStep),
     /// The host's onion service is published: the code can be shared now.
@@ -146,6 +146,16 @@ pub enum SessionEvent {
     SecurityAlert(String),
     /// Session closed.
     Closed(String),
+}
+
+/// Words that depend on the current keys and change with them: the same for
+/// both people, unless somebody is between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    /// The two people compare the words of the same turn.
+    pub number: u64,
+    /// To be read aloud.
+    pub words: Vec<&'static str>,
 }
 
 /// Why a file was not delivered.
@@ -536,8 +546,29 @@ async fn tor_provider(
 async fn stretch_code(code: RoomCode) -> Result<StretchedCode, SessionError> {
     tokio::task::spawn_blocking(move || code.stretch())
         .await
-        .map_err(|_| SessionError::Closed)?
-        .map_err(|_| SessionError::Codec)
+        .map_err(|_| SessionError::Closed)
+}
+
+/// Reports the words of each checkpoint until the session stops. They take a
+/// while to compute: if checkpoints come faster, only the last one counts.
+async fn report_turns(
+    mut checkpoints: watch::Receiver<RatchetCheckpoint>,
+    mut stop: watch::Receiver<()>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) {
+    loop {
+        let checkpoint = *checkpoints.borrow_and_update();
+        let words = tokio::task::spawn_blocking(move || checkpoint.words());
+        if let Ok(words) = words.await {
+            let number = checkpoint.turn();
+            let turn = Turn { number, words };
+            let _ = event_tx.send(SessionEvent::Turn(turn)).await;
+        }
+        tokio::select! {
+            changed = checkpoints.changed() => if changed.is_err() { return },
+            _ = stop.changed() => return,
+        }
+    }
 }
 
 /// Removes the code-derived onion service from the RAM keystore on drop.
@@ -959,7 +990,7 @@ async fn run_authenticated(
         },
     );
     let (sender, receiver) = connection.split();
-    let mut checkpoints = receiver.checkpoints();
+    let checkpoints = receiver.checkpoints();
     let mut silence = receiver.silence();
     let paths = link.paths.map(|paths| {
         let now = *paths.borrow();
@@ -986,7 +1017,7 @@ async fn run_authenticated(
     let control_sender = sender.clone();
     let (stop_tx, stop_rx) = watch::channel(());
     let mut panic_stop = stop_rx.clone();
-    let mut checkpoint_stop = stop_rx.clone();
+    let turns_stop = stop_rx.clone();
     let paths_stop = stop_rx.clone();
     let mut silence_stop = stop_rx.clone();
     let mut receipt_stop = stop_rx.clone();
@@ -1037,22 +1068,7 @@ async fn run_authenticated(
                 }
             }
         },
-        async {
-            let initial = *checkpoints.borrow_and_update();
-            let _ = event_tx.send(SessionEvent::Checkpoint(initial)).await;
-            loop {
-                tokio::select! {
-                    changed = checkpoints.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        let checkpoint = *checkpoints.borrow_and_update();
-                        let _ = event_tx.send(SessionEvent::Checkpoint(checkpoint)).await;
-                    }
-                    _ = checkpoint_stop.changed() => break,
-                }
-            }
-        },
+        report_turns(checkpoints, turns_stop, event_tx),
         async {
             if let Some((paths, now)) = paths {
                 report_paths(paths, now, paths_stop, event_tx).await;

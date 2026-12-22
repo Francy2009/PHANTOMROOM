@@ -20,8 +20,8 @@ fn full_host_joiner_simulation() {
     assert_eq!(parsed, code);
     assert!((1..=9999).contains(&code.slot()));
 
-    let key_a = code.stretch().expect("stretch").pake_secret();
-    let key_b = parsed.stretch().expect("stretch").pake_secret();
+    let key_a = code.stretch().pake_secret();
+    let key_b = parsed.stretch().pake_secret();
     assert_eq!(&*key_a, &*key_b, "the same code gives the same key");
 
     // Hybrid PQ handshake.
@@ -51,8 +51,8 @@ fn full_host_joiner_simulation() {
 fn mitm_with_different_pake_secret_fails_closed() {
     let code_a = RoomCode::generate();
     let code_b = RoomCode::generate();
-    let key_a = code_a.stretch().expect("stretch").pake_secret();
-    let key_b = code_b.stretch().expect("stretch").pake_secret();
+    let key_a = code_a.stretch().pake_secret();
+    let key_b = code_b.stretch().pake_secret();
     assert_ne!(
         &*key_a, &*key_b,
         "different codes must yield different keys"

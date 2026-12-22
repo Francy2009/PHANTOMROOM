@@ -2,6 +2,8 @@
 //! words, panic. Same path as over Tor, from the handshake on, with circuits
 //! in memory.
 
+use phantom_crypto::pq_ratchet::CHECKPOINT_WORDS;
+
 use super::paths_tests::{room, room_with_keys, until, Room};
 use super::*;
 
@@ -13,7 +15,7 @@ struct Peer {
     duress: bool,
     peer_confirmed: bool,
     fingerprint: Option<TranscriptFingerprint>,
-    checkpoint: Option<RatchetCheckpoint>,
+    turn: Option<Turn>,
     chats: Vec<String>,
     /// Confirmations not given yet, when `reads` is off.
     unread: Vec<Shown>,
@@ -39,7 +41,7 @@ impl Peer {
             duress: false,
             peer_confirmed: false,
             fingerprint: None,
-            checkpoint: None,
+            turn: None,
             chats: Vec::new(),
             unread: Vec::new(),
             reads: true,
@@ -70,7 +72,7 @@ impl Peer {
                 self.sas_events.push("confirm");
             }
             SessionEvent::Transcript(fingerprint) => self.fingerprint = Some(fingerprint),
-            SessionEvent::Checkpoint(checkpoint) => self.checkpoint = Some(checkpoint),
+            SessionEvent::Turn(turn) => self.turn = Some(turn),
             SessionEvent::Chat { text, shown } => {
                 self.chats.push(text);
                 if self.reads {
@@ -191,20 +193,19 @@ async fn duress_flag_reaches_only_the_other_peer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn both_peers_agree_on_fingerprint_and_checkpoint() {
+async fn both_peers_agree_on_fingerprint_and_words() {
     let (host, mut host_events, joiner, mut joiner_events) = connected_pair();
     host.confirm_sas().expect("host confirm");
     joiner.confirm_sas().expect("joiner confirm");
     host_events.until(|peer| peer.peer_confirmed).await;
     joiner_events.until(|peer| peer.peer_confirmed).await;
 
-    // The initial checkpoint (generation 0) is identical on both ends.
-    host_events.until(|peer| peer.checkpoint.is_some()).await;
-    joiner_events.until(|peer| peer.checkpoint.is_some()).await;
-    let host_first = host_events.checkpoint.expect("host checkpoint");
-    let joiner_first = joiner_events.checkpoint.expect("joiner checkpoint");
-    assert_eq!(host_first.generation, 0);
-    assert_eq!(host_first, joiner_first);
+    // The words of the first turn are the same on both ends.
+    host_events.until(|peer| peer.turn.is_some()).await;
+    joiner_events.until(|peer| peer.turn.is_some()).await;
+    let first = host_events.turn.take().expect("host words");
+    assert_eq!((first.number, first.words.len()), (0, CHECKPOINT_WORDS));
+    assert_eq!(Some(first), joiner_events.turn);
 
     host.send_chat("primo").expect("host chat");
     joiner.send_chat("secondo").expect("joiner chat");

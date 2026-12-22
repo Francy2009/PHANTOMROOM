@@ -67,22 +67,13 @@ pub const KDF_CONTEXT_STRETCHED_PAKE: &str = "phantomroom 2026 stretched pake se
 /// users; the salt only separates this KDF from any other Argon2id use.
 pub const STRETCH_SALT: &[u8] = b"phantomroom 2026 code stretch v1";
 
-/// Argon2id memory cost in KiB (64 MiB).
-pub const STRETCH_MEMORY_KIB: u32 = 64 * 1024;
-
-/// Argon2id passes.
-pub const STRETCH_ITERATIONS: u32 = 3;
-
-/// Argon2id lanes.
-pub const STRETCH_PARALLELISM: u32 = 1;
-
 /// Number of code words carried by the first half (after the slot).
 ///
-/// The halves are balanced by *entropy*, not by word count: the first half is
-/// the slot (~13.3 bits) plus four random words (~51.7 bits) = ~65.0 bits; the
-/// second half is the remaining five random words (~64.6 bits) plus the
-/// checksum word, which adds no entropy. Whoever intercepts one half still
-/// has to search ≥ 2^64 codes, each costing one Argon2id evaluation.
+/// Whoever has only this half misses five random words: 64.6 bits. Whoever has
+/// only the other misses the slot and four words, 65 bits, but can discard all
+/// those that do not agree with the checksum word: 52 bits are left. No other
+/// split does better. Each attempt that is left costs one Argon2id, and is
+/// useless once the code is used or has expired.
 pub const FIRST_HALF_WORDS: usize = 4;
 
 /// Domain separation context for the checksum word.
@@ -110,19 +101,15 @@ pub fn word_index(word: &str) -> Option<usize> {
 #[derive(PartialEq, Eq)]
 pub struct RoomCode(Box<Zeroizing<Parts>>);
 
-#[derive(Default, PartialEq, Eq, Zeroize)]
+#[derive(Clone, Default, PartialEq, Eq, Zeroize)]
 struct Parts {
     slot: u16,
     words: [u16; WORDS_PER_CODE],
 }
 
-/// Written here because the derived one goes through the stack.
 impl Clone for RoomCode {
     fn clone(&self) -> Self {
-        let mut code = Self(Box::default());
-        code.0.slot = self.0.slot;
-        code.0.words.copy_from_slice(&self.0.words);
-        code
+        without_traces(|| Self(self.0.clone()))
     }
 }
 
@@ -223,26 +210,14 @@ impl RoomCode {
     /// [`RoomCode::halves`]) or matching guesses against published onion
     /// descriptors. Run it on a blocking worker: it takes a fraction of a
     /// second in release builds.
-    pub fn stretch(&self) -> Result<StretchedCode, CodeError> {
-        use argon2::{Algorithm, Argon2, Params, Version};
-
+    #[must_use]
+    pub fn stretch(&self) -> StretchedCode {
         without_traces(|| {
-            let params = Params::new(
-                STRETCH_MEMORY_KIB,
-                STRETCH_ITERATIONS,
-                STRETCH_PARALLELISM,
-                Some(32),
-            )
-            .map_err(|_| CodeError::Stretch)?;
-            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-            let mut master = Zeroizing::new([0u8; 32]);
-            argon
-                .hash_password_into(self.as_string().as_bytes(), STRETCH_SALT, &mut master[..])
-                .map_err(|_| CodeError::Stretch)?;
-            Ok(StretchedCode {
+            let master = Key::stretch(self.as_string().as_bytes(), STRETCH_SALT);
+            StretchedCode {
                 onion_seed: Key::derive(KDF_CONTEXT_ONION_IDENTITY, &[&master[..]]),
                 pake_secret: Key::derive(KDF_CONTEXT_STRETCHED_PAKE, &[&master[..]]),
-            })
+            }
         })
     }
 
@@ -361,8 +336,6 @@ pub enum CodeError {
     ChecksumMismatch,
     #[error("room code is not canonical")]
     NonCanonical,
-    #[error("room code stretching failed")]
-    Stretch,
 }
 
 #[cfg(test)]
@@ -402,9 +375,9 @@ mod tests {
     fn stretched_secrets_are_deterministic_and_separated() {
         let code = RoomCode::generate();
         let other = RoomCode::generate();
-        let first = code.stretch().expect("stretch");
-        let again = code.stretch().expect("stretch");
-        let different = other.stretch().expect("stretch");
+        let first = code.stretch();
+        let again = code.stretch();
+        let different = other.stretch();
         assert_eq!(first.onion_seed(), again.onion_seed());
         assert_eq!(*first.pake_secret(), *again.pake_secret());
         assert_ne!(first.onion_seed(), different.onion_seed());
@@ -426,15 +399,14 @@ mod tests {
         )
         .hash_password_into(code.as_string().as_bytes(), STRETCH_SALT, &mut master)
         .expect("argon2");
-        let stretched = code.stretch().expect("stretch");
         assert_eq!(
-            stretched.onion_seed(),
+            code.stretch().onion_seed(),
             &blake3::derive_key(KDF_CONTEXT_ONION_IDENTITY, &master)
         );
     }
 
     #[test]
-    fn halves_rejoin_and_each_carry_at_least_64_bits() {
+    fn halves_rejoin_and_neither_gives_the_other_away() {
         let code = RoomCode::generate();
         let (first, second) = code.halves();
         let joined = format!("{} {}", first.as_str(), second.as_str());
@@ -442,12 +414,15 @@ mod tests {
         assert_eq!(first.split(' ').count(), 1 + FIRST_HALF_WORDS);
         assert_eq!(second.split(' ').count(), WORDS_PER_CODE - FIRST_HALF_WORDS);
 
+        // Bits that whoever has one half still has to guess.
         let word_bits = (WORDLIST_SIZE as f64).log2();
-        let first_bits = (SLOT_MAX as f64).log2() + FIRST_HALF_WORDS as f64 * word_bits;
-        // The checksum word of the second half adds no entropy.
-        let second_bits = (RANDOM_WORDS - FIRST_HALF_WORDS) as f64 * word_bits;
-        assert!(first_bits >= 64.0, "first half: {first_bits} bits");
-        assert!(second_bits >= 64.0, "second half: {second_bits} bits");
+        let without_second = (RANDOM_WORDS - FIRST_HALF_WORDS) as f64 * word_bits;
+        assert!(without_second >= 64.0, "{without_second} bits");
+        // The checksum word, which is in the second half, says something of the
+        // first one too.
+        let first = f64::from(SLOT_MAX).log2() + FIRST_HALF_WORDS as f64 * word_bits;
+        let without_first = first - word_bits;
+        assert!(without_first >= 52.0, "{without_first} bits");
     }
 
     #[test]
@@ -497,6 +472,17 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copying_a_code_does_not_leave_it_on_the_stack() {
+        use crate::key::tests::leaves_on_the_stack;
+
+        let code = RoomCode::generate();
+        let numbers = code.0.words.map(u16::to_le_bytes);
+        assert!(!leaves_on_the_stack(numbers.as_flattened(), || code.clone()));
+        assert!(code.clone() == code);
+    }
+
     #[test]
     fn debug_output_does_not_reveal_room_secrets() {
         let code = RoomCode::generate();
@@ -519,7 +505,7 @@ mod tests {
 
         let code = RoomCode::parse(vectors::text("code")).expect("code");
         assert_eq!(*code.pake_secret(), vectors::array("code.pake_secret"));
-        let stretched = code.stretch().expect("stretch");
+        let stretched = code.stretch();
         assert_eq!(*stretched.onion_seed(), vectors::array("code.onion_seed"));
         assert_eq!(
             *stretched.pake_secret(),

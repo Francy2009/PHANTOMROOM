@@ -344,7 +344,7 @@ fn compute_init_mac(
 ) -> [u8; MAC_LEN] {
     let key = Key::derive(KDF_CONTEXT_TRANSCRIPT_MAC, &[k_pake]);
     let mut hasher = blake3::Hasher::new_keyed(&key);
-    hasher.update(b"phantomroom-init-v2");
+    hasher.update(b"phantomroom-init-v3");
     hasher.update(x_public);
     hasher.update(&(ek.len() as u64).to_le_bytes());
     hasher.update(ek);
@@ -361,7 +361,7 @@ fn compute_resp_mac(
 ) -> [u8; MAC_LEN] {
     let key = Key::derive(KDF_CONTEXT_TRANSCRIPT_MAC, &[k_pake]);
     let mut hasher = blake3::Hasher::new_keyed(&key);
-    hasher.update(b"phantomroom-resp-v2");
+    hasher.update(b"phantomroom-resp-v3");
     hasher.update(&init.x25519_public);
     hasher.update(&(init.mlkem_ek.len() as u64).to_le_bytes());
     hasher.update(&init.mlkem_ek);

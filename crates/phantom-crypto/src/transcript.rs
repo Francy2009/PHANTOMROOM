@@ -9,7 +9,8 @@
 //! transfer. A summary of both chains plus their lengths is rendered as a few
 //! words that the two people can compare at any time: a message that was
 //! dropped, reordered, injected or altered anywhere makes the fingerprints
-//! differ.
+//! differ. The words are slow to compute, for the reason explained in
+//! [`crate::spoken`].
 //!
 //! Chat lines are hashed as the exact bytes on the wire (before the
 //! receiver's display sanitisation); files as the verified BLAKE3 digest of
@@ -19,6 +20,7 @@
 //! to one authenticated session and reveals nothing about the messages.
 
 use crate::key::{without_traces, Key};
+use crate::spoken::spoken_words;
 
 /// Domain separation context for the chain seed.
 pub const KDF_CONTEXT_TRANSCRIPT_SEED: &str = "phantomroom 2026 transcript seed v1";
@@ -28,6 +30,13 @@ pub const KDF_CONTEXT_TRANSCRIPT_LINK: &str = "phantomroom 2026 transcript link 
 
 /// Domain separation context for the displayed summary.
 pub const KDF_CONTEXT_TRANSCRIPT_SUMMARY: &str = "phantomroom 2026 transcript summary v1";
+
+/// Words shown for a fingerprint: 77 bits.
+///
+/// Whoever is in the middle can vary what both people receive, and is looking
+/// for any two conversations with the same words: the attempts it takes are
+/// the square root of the combinations.
+pub const FINGERPRINT_WORDS: usize = 6;
 
 const TAG_CHAT: u8 = 0x01;
 const TAG_FILE: u8 = 0x02;
@@ -64,6 +73,14 @@ pub struct TranscriptFingerprint {
     pub responder_to_initiator: u64,
     /// Summary digest of the four chains and their lengths.
     pub digest: [u8; 32],
+}
+
+impl TranscriptFingerprint {
+    /// The words to compare by voice. Slow: see [`spoken_words`].
+    #[must_use]
+    pub fn words(&self) -> Vec<&'static str> {
+        spoken_words(&self.digest, FINGERPRINT_WORDS)
+    }
 }
 
 /// Per-session transcript state (four hash chains).
@@ -150,24 +167,6 @@ fn link(previous: &[u8; 32], tag: u8, bytes: &[u8]) -> Key {
         KDF_CONTEXT_TRANSCRIPT_LINK,
         &[previous, &[tag], &length, bytes],
     )
-}
-
-/// Renders a digest as `count` words of the embedded code wordlist.
-///
-/// Each word carries ~12.9 bits (two bytes reduced modulo the list size; the
-/// tiny modulo bias is irrelevant for human comparison).
-#[must_use]
-pub fn digest_words(digest: &[u8; 32], count: usize) -> Vec<&'static str> {
-    digest
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .take(count)
-        .map(|pair| {
-            let index = usize::from(u16::from_le_bytes(*pair)) % crate::code::WORDLIST_SIZE;
-            crate::code::word_at(index).unwrap_or("?")
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -305,16 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn digest_words_are_stable_list_words() {
-        let words = digest_words(&[0u8; 32], 3);
-        assert_eq!(words.len(), 3);
-        assert!(words
-            .iter()
-            .all(|word| crate::code::word_index(word).is_some()));
-        assert_eq!(words, digest_words(&[0u8; 32], 3));
-    }
-
-    #[test]
     fn matches_the_independent_reference() {
         use crate::vectors;
 
@@ -329,11 +318,11 @@ mod tests {
             TranscriptItem::File(*blake3::hash(b"a file").as_bytes()),
         );
         transcript.append(joiner, TranscriptItem::Chat(&[b'x'; 4049]));
-        let digest = transcript.fingerprint().digest;
-        assert_eq!(digest, vectors::array("transcript.digest"));
+        let fingerprint = transcript.fingerprint();
+        assert_eq!(fingerprint.digest, vectors::array("transcript.digest"));
         assert_eq!(
-            digest_words(&digest, 4).join(" "),
-            vectors::text("transcript.words")
+            fingerprint.words().join(" "),
+            vectors::text("transcript.digest_words")
         );
     }
 }
