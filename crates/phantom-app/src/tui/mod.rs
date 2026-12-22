@@ -678,14 +678,19 @@ impl TuiApp {
         if self.state.local_sas_confirmed() {
             return;
         }
-        self.state.update(AppEvent::SasConfirmed);
         if let Some(session) = &self.session {
-            let _ = if duress {
+            let sent = if duress {
                 session.confirm_sas_under_duress()
             } else {
                 session.confirm_sas()
             };
+            // The session has just ended, and the event that says so is on its
+            // way: nobody would receive this confirmation.
+            if sent.is_err() {
+                return;
+            }
         }
+        self.state.update(AppEvent::SasConfirmed);
         self.enter_chat_if_ready();
     }
 
@@ -746,10 +751,14 @@ impl TuiApp {
                 // Covert duress signal during the conversation. The local
                 // echo is a bare tick, so a shoulder-surfer learns nothing.
                 "ok" => {
-                    if let Some(session) = &self.session {
-                        let _ = session.confirm_sas_under_duress();
+                    let sent = self
+                        .session
+                        .as_ref()
+                        .map(SessionHandle::confirm_sas_under_duress);
+                    match sent {
+                        Some(Err(error)) => self.system(format!("Invio non riuscito: {error}")),
+                        _ => self.system("✓"),
                     }
-                    self.system("✓");
                     Flow::Continue
                 }
                 "verifica" | "verify" => {
@@ -1119,11 +1128,11 @@ impl TuiApp {
                 self.peer_connected = true;
                 self.status = "Richiesta di connessione in arrivo: verifica in corso…".to_owned();
             }
-            SessionEvent::PeerRejected(_) => {
+            SessionEvent::PeerRejected(reason) => {
                 self.peer_connected = false;
-                self.status = "Un tentativo di connessione non conosceva il codice ed è stato \
-                               rifiutato. Il codice resta valido."
-                    .to_owned();
+                self.status = format!(
+                    "Un tentativo di connessione non è riuscito ({reason}). Il codice resta valido."
+                );
             }
             SessionEvent::ServiceRetired => {
                 self.service_retired = true;
@@ -1537,6 +1546,10 @@ fn progress_label(step: ProgressStep) -> String {
         ProgressStep::BootstrappingTor => {
             "Connessione alla rete Tor (solo in RAM)… può richiedere fino a un minuto.".to_owned()
         }
+        ProgressStep::TorSlow => "Tor non riesce ancora a collegarsi: controlla la connessione. \
+                                  Se questa rete lo blocca, premi Esc e riavvia il programma con \
+                                  --ponti. Intanto continuo a provare…"
+            .to_owned(),
         ProgressStep::Publishing => "Pubblicazione del tuo indirizzo segreto su Tor…".to_owned(),
         ProgressStep::PublishingSlow => {
             "La pubblicazione è lenta: comunica comunque il codice, resto in attesa.".to_owned()

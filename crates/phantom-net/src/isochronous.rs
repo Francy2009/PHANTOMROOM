@@ -8,14 +8,14 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as Atomic};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use phantom_crypto::pq_ratchet::{
-    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_CHAT_MSG, CELL_CHAT_RECEIPT,
-    CELL_DATA_LEN, CELL_FILE_ACCEPT, CELL_FILE_CHUNK, CELL_FILE_COMPLETE, CELL_FILE_OFFER,
-    CELL_FILE_REJECT, CELL_PANIC_WIPE, CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP,
-    CELL_SAS_CONFIRM, CELL_WIRE_LEN, LIVE_GAP,
+    PqDoubleRatchet, RatchetCell, RatchetCheckpoint, RatchetError, CELL_CHAFF, CELL_CHAT_MSG,
+    CELL_CHAT_RECEIPT, CELL_DATA_LEN, CELL_FILE_ACCEPT, CELL_FILE_CHUNK, CELL_FILE_COMPLETE,
+    CELL_FILE_OFFER, CELL_FILE_REJECT, CELL_PANIC_WIPE, CELL_RATCHET_KEM_INIT,
+    CELL_RATCHET_KEM_RESP, CELL_SAS_CONFIRM, CELL_WIRE_LEN, LIVE_GAP,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -204,10 +204,23 @@ impl TunnelSender {
     }
 }
 
+/// Why nothing more can be received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelEnd {
+    /// The stream ended: the other side left or the connection was lost.
+    Closed,
+    /// [`MAX_CONSECUTIVE_INVALID_CELLS`] cells in a row were not from the other
+    /// side.
+    Forged,
+    /// The other side never answered a renewal of the keys, and the old ones
+    /// are not used for ever.
+    KeysExpired,
+}
+
 /// Tunnel receiver.
 pub struct TunnelReceiver {
     inbound: mpsc::Receiver<RatchetCell>,
-    security: mpsc::UnboundedReceiver<()>,
+    end: Arc<OnceLock<TunnelEnd>>,
     checkpoints: watch::Receiver<RatchetCheckpoint>,
     silence: watch::Receiver<bool>,
     alive: Arc<AtomicU64>,
@@ -219,9 +232,10 @@ impl TunnelReceiver {
         self.inbound.recv().await.ok_or(NetError::Closed)
     }
 
-    /// Receives an immediate tunnel security alert.
-    pub async fn recv_security(&mut self) -> Result<(), NetError> {
-        self.security.recv().await.ok_or(NetError::Closed)
+    /// Why [`TunnelReceiver::recv`] failed.
+    #[must_use]
+    pub fn end(&self) -> TunnelEnd {
+        self.end.get().copied().unwrap_or(TunnelEnd::Closed)
     }
 
     /// Rotating-verification checkpoints of the ratchet (latest value).
@@ -249,20 +263,14 @@ impl TunnelReceiver {
     #[must_use]
     pub fn branch(&self) -> (mpsc::Sender<RatchetCell>, Self) {
         let (sender, inbound) = mpsc::channel(256);
-        let (_, security) = mpsc::unbounded_channel();
         let branch = Self {
             inbound,
-            security,
+            end: Arc::clone(&self.end),
             checkpoints: self.checkpoints.clone(),
             silence: self.silence.clone(),
             alive: Arc::clone(&self.alive),
         };
         (sender, branch)
-    }
-
-    /// Returns and clears a pending security alert.
-    pub fn take_security_alert(&mut self) -> bool {
-        self.security.try_recv().is_ok()
     }
 }
 
@@ -317,7 +325,7 @@ impl IsochronousTunnel {
         let (file_tx, file_rx) = mpsc::channel(MAX_PENDING_FILE_CELLS);
         let (urgent_tx, urgent_rx) = mpsc::channel(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(256);
-        let (security_tx, security_rx) = mpsc::unbounded_channel();
+        let end = Arc::new(OnceLock::new());
         let (control_tx, control_rx) = mpsc::channel(256);
         let (gear_tx, gear_rx) = mpsc::channel(8);
         let (silence_tx, silence_rx) = watch::channel(false);
@@ -342,7 +350,7 @@ impl IsochronousTunnel {
             ratchet,
             ReceiveChannels {
                 inbound: inbound_tx,
-                security: security_tx,
+                end: Arc::clone(&end),
                 control: control_tx,
                 checkpoints: checkpoint_tx,
                 silence: silence_tx,
@@ -363,7 +371,7 @@ impl IsochronousTunnel {
                 },
                 receiver: TunnelReceiver {
                     inbound: inbound_rx,
-                    security: security_rx,
+                    end,
                     checkpoints: checkpoint_rx,
                     silence: silence_rx,
                     alive,
@@ -676,7 +684,7 @@ where
 
 struct ReceiveChannels {
     inbound: mpsc::Sender<RatchetCell>,
-    security: mpsc::UnboundedSender<()>,
+    end: Arc<OnceLock<TunnelEnd>>,
     control: mpsc::Sender<Vec<u8>>,
     checkpoints: Arc<watch::Sender<RatchetCheckpoint>>,
     silence: watch::Sender<bool>,
@@ -693,7 +701,7 @@ async fn recv_loop<R>(
 {
     let ReceiveChannels {
         inbound,
-        security,
+        end,
         control,
         checkpoints,
         silence,
@@ -738,19 +746,27 @@ async fn recv_loop<R>(
                     return;
                 }
             }
-            Err(_) => {
-                // Replayed, corrupted or unauthenticated cell: drop it and keep
-                // the session alive, but bound the flood so an attacker cannot
-                // keep the receiver busy forever.
-                consecutive_invalid = consecutive_invalid.saturating_add(1);
-                if consecutive_invalid >= MAX_CONSECUTIVE_INVALID_CELLS {
-                    let _ = security.send(());
+            Err(error) => {
+                if let Some(why) = end_after(&error, &mut consecutive_invalid) {
+                    let _ = end.set(why);
                     break;
                 }
                 tokio::task::yield_now().await;
             }
         }
     }
+}
+
+/// Whether a cell that could not be read ends the tunnel.
+fn end_after(error: &RatchetError, consecutive_invalid: &mut u32) -> Option<TunnelEnd> {
+    if *error == RatchetError::RekeyTimeout {
+        // Nothing can be read any more, from whoever it comes.
+        return Some(TunnelEnd::KeysExpired);
+    }
+    // Replayed, corrupted or unauthenticated: the cell is dropped and the
+    // session goes on, but an attacker cannot keep the receiver busy forever.
+    *consecutive_invalid = consecutive_invalid.saturating_add(1);
+    (*consecutive_invalid >= MAX_CONSECUTIVE_INVALID_CELLS).then_some(TunnelEnd::Forged)
 }
 
 fn is_control_cell(cell_type: u8) -> bool {
@@ -847,7 +863,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_cell_flood_emits_a_specific_alert() {
+    async fn a_flood_of_invalid_cells_ends_the_tunnel_and_says_so() {
         let root = [8u8; 32];
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (connection, tasks) = IsochronousTunnel::spawn(
@@ -867,12 +883,30 @@ mod tests {
         }
         server_write.flush().await.expect("flush");
 
-        tokio::time::timeout(Duration::from_secs(2), receiver.recv_security())
-            .await
-            .expect("security alert deadline")
-            .expect("security alert");
-        assert!(matches!(receiver.recv().await, Err(NetError::Closed)));
+        let end = tokio::time::timeout(Duration::from_secs(2), receiver.recv()).await;
+        assert!(matches!(end, Ok(Err(NetError::Closed))));
+        assert_eq!(receiver.end(), TunnelEnd::Forged);
         tasks.abort();
+    }
+
+    /// Keys that expire are not an attack.
+    #[test]
+    fn the_end_of_the_tunnel_has_the_right_reason() {
+        let mut invalid = 0;
+        for _ in 1..MAX_CONSECUTIVE_INVALID_CELLS {
+            let end = end_after(&RatchetError::AuthenticationFailed, &mut invalid);
+            assert_eq!(end, None);
+        }
+        let mut untouched = invalid;
+        assert_eq!(
+            end_after(&RatchetError::RekeyTimeout, &mut untouched),
+            Some(TunnelEnd::KeysExpired)
+        );
+        assert_eq!(untouched, invalid);
+        assert_eq!(
+            end_after(&RatchetError::AuthenticationFailed, &mut invalid),
+            Some(TunnelEnd::Forged)
+        );
     }
 
     #[tokio::test]

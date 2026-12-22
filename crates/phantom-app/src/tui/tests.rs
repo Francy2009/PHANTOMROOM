@@ -6,7 +6,7 @@ use phantom_tripwire::UsbDeviceKey;
 
 use super::*;
 use crate::app_state::Delivery;
-use crate::session::MAX_CHAT_BYTES;
+use crate::session::{SessionError, MAX_CHAT_BYTES};
 
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -393,6 +393,35 @@ async fn words_to_compare_are_ready_when_asked_for() {
     app.leave_room();
     app.on_done(room, done);
     assert!(app.state().chat().is_empty());
+}
+
+/// What the session could not take is not shown as sent.
+#[tokio::test]
+async fn a_confirmation_that_does_not_leave_is_not_given() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    pump_until(&mut app, |app| app.screen() == Screen::Verify).await;
+    let session = app.session.clone().expect("session");
+    session.abort();
+    let ended = async {
+        while !matches!(
+            session.set_gear(MetronomeGear::Burst),
+            Err(SessionError::Closed)
+        ) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("the session ends");
+
+    app.on_event(&key(KeyCode::Char('s')));
+    assert!(!app.state().local_sas_confirmed());
+
+    app.state.set_screen(Screen::Chat);
+    type_text(&mut app, "/ok");
+    app.on_event(&key(KeyCode::Enter));
+    assert!(last_line(&app).contains("Invio non riuscito"));
 }
 
 #[tokio::test]

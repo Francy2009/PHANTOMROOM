@@ -7,6 +7,7 @@
 //! a peer inside the process. There is no way to connect to an IP address.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,8 +32,8 @@ use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEO
 use phantom_net::{
     onion_address_from_seed, ArtiTorProvider, BoxedPath, DecoyPeerActor, FileTransfer,
     IsochronousTunnel, MetronomeGear, MultipathTunnel, NetError, PathAcceptor, PathDialer,
-    PathStatus, TunnelConfig, TunnelReceiver, TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT,
-    MAX_FILE_BYTES,
+    PathStatus, TunnelConfig, TunnelEnd, TunnelReceiver, TunnelRole, TunnelSender,
+    FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -190,6 +191,8 @@ impl From<NetError> for FileFailure {
 pub enum ProgressStep {
     /// Arti is bootstrapping (RAM-only state).
     BootstrappingTor,
+    /// Arti has not reached the network yet; it goes on trying.
+    TorSlow,
     /// The host is publishing its code-derived onion service.
     Publishing,
     /// Publication takes longer than usual; the host keeps waiting.
@@ -224,6 +227,10 @@ pub struct OnlineOptions {
 
 /// Maximum time the host waits for its descriptor before announcing anyway.
 pub const ONLINE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long Tor may take to start before the person is told that something is
+/// in the way.
+pub const TOR_START_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Lifetime of a code-only host code without an authenticated peer.
 pub const CODE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -267,32 +274,39 @@ pub enum SessionCommand {
     },
 }
 
-/// Session failures.
+/// Session failures. The messages are shown to the person.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     /// I/O on the stream failed.
-    #[error("session I/O failed: {0}")]
+    #[error("la connessione si è interrotta")]
     Io(#[from] std::io::Error),
     /// Framing/serialisation failed.
-    #[error("session framing failed")]
+    #[error("dati non validi: forse le due persone usano versioni diverse del programma")]
     Codec,
-    /// Handshake failed.
-    #[error("session handshake failed: {0}")]
+    /// Handshake failed. Without the right code nobody gets this far: a
+    /// different version of the application has other keys for its messages.
+    #[error(
+        "verifica non superata: le due persone usano versioni diverse del programma, oppure \
+         qualcuno si è messo in mezzo"
+    )]
     Handshake(#[from] HandshakeError),
     /// Handshake did not complete within [`HANDSHAKE_TIMEOUT`].
-    #[error("session handshake timed out")]
+    #[error("l'altra parte non ha risposto in tempo")]
     HandshakeTimeout,
     /// Tunnel failed.
-    #[error("session network failed: {0}")]
+    #[error(transparent)]
     Net(#[from] NetError),
     /// A chat line longer than [`MAX_CHAT_BYTES`].
-    #[error("message too long")]
+    #[error("il messaggio è troppo lungo")]
     TooLong,
     /// Command queue is full.
-    #[error("session command queue is full")]
+    #[error("ci sono già troppi invii in attesa")]
     Backpressure,
+    /// More than [`MAX_REJECTED_CONNECTIONS`] attempts failed.
+    #[error("troppi tentativi non riusciti")]
+    TooManyRejected,
     /// Session is closed.
-    #[error("session is closed")]
+    #[error("la conversazione è chiusa")]
     Closed,
 }
 
@@ -539,7 +553,24 @@ async fn tor_provider(
     let _ = event_tx
         .send(SessionEvent::Progress(ProgressStep::BootstrappingTor))
         .await;
-    Ok(Arc::new(ArtiTorProvider::new().await?))
+    let provider = or_say_it_is_slow(ArtiTorProvider::new(), event_tx).await?;
+    Ok(Arc::new(provider))
+}
+
+/// Waits for Tor to start. Where it is blocked Arti goes on trying for hours:
+/// after [`TOR_START_PATIENCE`] the person is told, and can decide.
+async fn or_say_it_is_slow<T>(
+    start: impl Future<Output = T>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) -> T {
+    let mut start = std::pin::pin!(start);
+    if let Ok(started) = tokio::time::timeout(TOR_START_PATIENCE, &mut start).await {
+        return started;
+    }
+    let _ = event_tx
+        .send(SessionEvent::Progress(ProgressStep::TorSlow))
+        .await;
+    start.await
 }
 
 /// Stretches the code with Argon2id on a blocking worker.
@@ -705,7 +736,7 @@ impl OnlineHost {
                         .send(SessionEvent::PeerRejected(error.to_string()))
                         .await;
                     if rejected >= MAX_REJECTED_CONNECTIONS {
-                        return Err(SessionError::Closed);
+                        return Err(SessionError::TooManyRejected);
                     }
                 }
                 Err(error) => return Err(error),
@@ -1226,27 +1257,7 @@ async fn conversation(
     mut inbox: Inbox,
     file_cells: mpsc::Sender<RatchetCell>,
 ) {
-    let mut security_alerted = false;
-    loop {
-        let incoming = receiver.recv().await;
-        let flooded = receiver.take_security_alert();
-        if flooded && !security_alerted {
-            security_alerted = true;
-            let _ = event_tx
-                .send(SessionEvent::SecurityAlert(
-                    "unauthenticated cell flood detected".to_owned(),
-                ))
-                .await;
-        }
-        let Ok(cell) = incoming else {
-            let reason = if security_alerted {
-                "tunnel closed after invalid-cell flood"
-            } else {
-                "tunnel closed"
-            };
-            let _ = event_tx.send(SessionEvent::Closed(reason.to_owned())).await;
-            return;
-        };
+    while let Ok(cell) = receiver.recv().await {
         match cell.cell_type {
             CELL_FILE_OFFER if sender.role().is_peer_transfer(cell.stream_id) && !gate.open() => {
                 // Never run CDR or touch the vault before the SAS gate opens.
@@ -1259,6 +1270,16 @@ async fn conversation(
             _ => handle_message(&cell, event_tx, &gate, &mut inbox).await,
         }
     }
+    let reason = match receiver.end() {
+        TunnelEnd::Closed => NetError::Closed.to_string(),
+        TunnelEnd::Forged => {
+            "sono arrivati troppi dati falsi: qualcuno ha disturbato la connessione".to_owned()
+        }
+        TunnelEnd::KeysExpired => {
+            "l'altra parte non ha risposto al rinnovo delle chiavi".to_owned()
+        }
+    };
+    let _ = event_tx.send(SessionEvent::Closed(reason)).await;
 }
 
 /// A cell that is not part of a file.
@@ -1373,9 +1394,10 @@ async fn handle_file_offer(
     if gate.files_accepted >= MAX_FILES_PER_SESSION {
         let _ = FileTransfer::reject(sender, transfer).await;
         let _ = event_tx
-            .send(SessionEvent::Notice(
-                "file budget exhausted for this session".to_owned(),
-            ))
+            .send(SessionEvent::Notice(format!(
+                "File rifiutato: in una conversazione se ne possono ricevere al massimo \
+                 {MAX_FILES_PER_SESSION}."
+            )))
             .await;
         return;
     }
@@ -1395,9 +1417,7 @@ async fn handle_file_offer(
         Err(NetError::Closed) => return,
         Err(error) => {
             let _ = event_tx
-                .send(SessionEvent::Notice(format!(
-                    "file receive failed: {error}"
-                )))
+                .send(SessionEvent::Notice(format!("File non ricevuto: {error}.")))
                 .await;
             return;
         }
@@ -1421,13 +1441,8 @@ async fn handle_file_offer(
     if let Some(fingerprint) = gate.record(false, TranscriptItem::File(meta.hash)) {
         let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
     }
-    if let Err(error) = FileTransfer::acknowledge(sender, transfer).await {
-        let _ = event_tx
-            .send(SessionEvent::Notice(format!(
-                "file completion acknowledgement failed: {error}"
-            )))
-            .await;
-    }
+    // It fails only if the connection has closed: that is told to the person.
+    let _ = FileTransfer::acknowledge(sender, transfer).await;
 }
 
 /// Whether the interface kept the file. After the answer it can no longer say
@@ -1459,9 +1474,8 @@ async fn handle_control_command(
             // Before the message leaves: the answer must find it.
             cell.stream_id = gate.outbox().sent(id);
             if sender.send(cell).await.is_err() {
-                let _ = event_tx
-                    .send(SessionEvent::Closed("tunnel closed".to_owned()))
-                    .await;
+                let reason = NetError::Closed.to_string();
+                let _ = event_tx.send(SessionEvent::Closed(reason)).await;
             } else if let Some(fingerprint) = gate.record(true, TranscriptItem::Chat(&bytes)) {
                 let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
             }
@@ -1558,6 +1572,23 @@ pub fn sanitize_chat_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_of_tor_is_told() {
+        let (event_tx, mut events) = mpsc::channel(4);
+        for (wait, told) in [
+            (TOR_START_PATIENCE / 2, false),
+            (TOR_START_PATIENCE * 2, true),
+        ] {
+            or_say_it_is_slow(tokio::time::sleep(wait), &event_tx).await;
+            let slow = matches!(
+                events.try_recv(),
+                Ok(SessionEvent::Progress(ProgressStep::TorSlow))
+            );
+            assert_eq!(slow, told, "{wait:?}");
+            assert!(events.try_recv().is_err());
+        }
+    }
 
     #[tokio::test]
     async fn chat_control_is_processed_while_a_file_waits_for_acceptance() {

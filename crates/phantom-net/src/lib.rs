@@ -26,9 +26,9 @@ pub use file_transfer::{
     clean_name, FileTransfer, ReceivedFile, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 pub use isochronous::{
-    IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelReceiver, TunnelRole,
-    TunnelSender, TunnelTasks, BALANCED_BYTES_PER_SEC, BURST_BYTES_PER_SEC, FILE_CHUNK_BYTES,
-    SILENCE_ALERT, STEALTH_BYTES_PER_SEC,
+    IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelEnd, TunnelReceiver,
+    TunnelRole, TunnelSender, TunnelTasks, BALANCED_BYTES_PER_SEC, BURST_BYTES_PER_SEC,
+    FILE_CHUNK_BYTES, SILENCE_ALERT, STEALTH_BYTES_PER_SEC,
 };
 pub use multipath::{
     BoxedPath, MultipathStream, MultipathTunnel, PathAcceptor, PathDialer, PathStatus,
@@ -37,37 +37,43 @@ pub use tor_engine::{
     onion_address_from_seed, ArtiTorProvider, OnionClient, OnionService, RENDEZVOUS_TIMEOUT_SECS,
 };
 
-/// Network-layer failures shared by the transport, tunnel and decoy.
+/// Network-layer failures shared by the transport, tunnel and decoy. The
+/// messages are shown to the person.
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
-    #[error("transport initialisation failed: {0}")]
+    /// Tor could not be started, or not the part of it named here.
+    #[error("Tor non si è avviato ({0})")]
     TransportInit(&'static str),
-    #[error("transport endpoint unreachable")]
+    /// Nobody answers at the address that comes from the code.
+    #[error(
+        "nessuno risponde a questo codice: è scaduto o già usato, oppure l'altra persona non è \
+         più online"
+    )]
     Unreachable,
-    #[error("transport request timed out")]
+    #[error("la rete Tor non ha risposto in tempo")]
     Timeout,
-    #[error("malformed transport frame")]
+    #[error("dati non validi")]
     MalformedFrame,
-    #[error("ratchet failure")]
+    #[error("cifratura non riuscita")]
     RatchetFailed,
-    #[error("CDR rejected file")]
+    #[error("il contenuto non è quello dichiarato, oppure è danneggiato")]
     CdrRejected,
-    #[error("vault operation failed")]
+    #[error("memoria protetta non disponibile")]
     VaultFailed,
-    #[error("tunnel transport closed")]
+    #[error("la connessione si è chiusa")]
     Closed,
-    #[error("tunnel backpressure deadline exceeded")]
+    #[error("la rete è troppo lenta")]
     Backpressure,
-    #[error("file transfer rejected: vault quota exhausted")]
+    #[error("spazio esaurito")]
     QuotaExhausted,
-    #[error("the other side refused the file")]
+    #[error("rifiutato dall'altra parte")]
     FileRefused,
-    #[error("peer is busy with another file transfer")]
+    #[error("è in corso il trasferimento di un altro file")]
     TransferBusy,
-    #[error("file transfer hash mismatch")]
+    #[error("è arrivato danneggiato")]
     HashMismatch,
-    #[error("a path could not be authenticated")]
+    #[error("un percorso non è autentico")]
     PathRejected,
-    #[error("fewer than two paths could be opened")]
+    #[error("non è stato possibile aprire almeno due percorsi")]
     TooFewPaths,
 }

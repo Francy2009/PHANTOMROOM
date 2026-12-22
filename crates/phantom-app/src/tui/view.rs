@@ -1373,7 +1373,9 @@ mod render_tests {
             println!("{screen}");
         }
 
-        app.on_session_event(SessionEvent::Closed("tunnel closed".to_owned()));
+        app.on_session_event(SessionEvent::Closed(
+            "la connessione si è chiusa".to_owned(),
+        ));
         assert!(
             app.status().contains("Un invio non risulta arrivato."),
             "{}",

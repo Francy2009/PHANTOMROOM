@@ -4,8 +4,6 @@
 //! directories, launches the onion service of the host and opens the circuits
 //! of the joiner.
 
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "test-network")]
 use std::sync::Mutex;
@@ -119,7 +117,7 @@ impl OnionService {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Err(NetError::TransportInit("onion address unavailable"))
+        Err(NetError::TransportInit("indirizzo del servizio mancante"))
     }
 
     /// Whether the service has published a descriptor and is reachable.
@@ -264,7 +262,7 @@ impl ArtiTorProvider {
     pub async fn new_on_test_network(description: &str) -> Result<Self, NetError> {
         let (mut builder, ram_dir) = Self::ram_config(None)?;
         crate::test_network::apply(&mut builder, description)
-            .ok_or(NetError::TransportInit("test network description"))?;
+            .ok_or(NetError::TransportInit("descrizione della rete di prova"))?;
         Self::bootstrap(builder, ram_dir).await
     }
 
@@ -275,10 +273,10 @@ impl ArtiTorProvider {
     ) -> Result<Self, NetError> {
         let config = builder
             .build()
-            .map_err(|_| NetError::TransportInit("arti configuration"))?;
+            .map_err(|_| NetError::TransportInit("configurazione"))?;
         let client = arti_client::TorClient::create_bootstrapped(config)
             .await
-            .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
+            .map_err(|_| NetError::TransportInit("la rete non si raggiunge"))?;
         Ok(Self {
             client,
             #[cfg(feature = "test-network")]
@@ -297,13 +295,13 @@ impl ArtiTorProvider {
         let (builder, ram_dir) = Self::ram_config(bridges)?;
         let config = builder
             .build()
-            .map_err(|_| NetError::TransportInit("arti configuration"))?;
+            .map_err(|_| NetError::TransportInit("configurazione"))?;
         let client = arti_client::TorClient::builder()
             .config(config)
             .bootstrap_behavior(arti_client::BootstrapBehavior::OnDemand)
             .create_unbootstrapped_async()
             .await
-            .map_err(|_| NetError::TransportInit("arti client"))?;
+            .map_err(|_| NetError::TransportInit("avvio"))?;
         Ok(Self {
             client,
             #[cfg(feature = "test-network")]
@@ -330,20 +328,18 @@ impl ArtiTorProvider {
         // or when `/dev/shm` is not really RAM-backed, so Arti never writes its
         // state into a directory owned by somebody else or onto a disk.
         let ram_dir = phantom_mem::RamDir::create(phantom_mem::scratch(), "phantomroom-arti")
-            .map_err(|_| NetError::TransportInit("state directory"))?;
+            .map_err(|_| NetError::TransportInit("cartella in RAM"))?;
         let state = ram_dir.join("state");
         let cache = ram_dir.join("cache");
         // 0700 explicitly: with the common umask 022 a plain `create_dir`
         // yields 0755, which Arti's permission checks (fs-mistrust) reject.
-        let private_dir = |path: &Path, what: &'static str| {
+        for path in [&state, &cache] {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(path)
-                .map_err(|_| NetError::TransportInit(what))
-        };
-        private_dir(&state, "state directory")?;
-        private_dir(&cache, "cache directory")?;
+                .map_err(|_| NetError::TransportInit("cartella in RAM"))?;
+        }
 
         let mut builder =
             arti_client::config::TorClientConfigBuilder::from_directories(&state, &cache);
@@ -359,7 +355,7 @@ impl ArtiTorProvider {
             // Fail closed: never fall back to a direct connection.
             bridges
                 .apply(&mut builder)
-                .map_err(|_| NetError::TransportInit("bridge configuration"))?;
+                .map_err(|_| NetError::TransportInit("configurazione dei ponti"))?;
         }
         Ok((builder, ram_dir))
     }
@@ -369,9 +365,7 @@ impl ArtiTorProvider {
     #[cfg(not(target_os = "linux"))]
     pub async fn new() -> Result<Self, NetError> {
         install_rustls_provider();
-        Err(NetError::TransportInit(
-            "Arti RAM-backed state requires Linux /dev/shm",
-        ))
+        Err(NetError::TransportInit("serve Linux, con /dev/shm"))
     }
 
     /// Launches an onion service with the identity derived from
@@ -389,10 +383,10 @@ impl ArtiTorProvider {
         // A name in the state directory, which nobody else sees.
         let name = format!("phantom-{:016x}", rand::random::<u64>());
         let nickname = HsNickname::new(name.clone())
-            .map_err(|_| NetError::TransportInit("invalid onion nickname"))?;
+            .map_err(|_| NetError::TransportInit("nome del servizio"))?;
         let client_nickname: HsClientNickname = "phantomroom"
             .parse()
-            .map_err(|_| NetError::TransportInit("invalid client auth nickname"))?;
+            .map_err(|_| NetError::TransportInit("nome del servizio"))?;
         let mut builder = OnionServiceConfigBuilder::default();
         builder.nickname(nickname);
         let restricted = builder.restricted_discovery();
@@ -403,7 +397,7 @@ impl ArtiTorProvider {
         ));
         let config = builder
             .build()
-            .map_err(|_| NetError::TransportInit("onion service config"))?;
+            .map_err(|_| NetError::TransportInit("configurazione del servizio"))?;
         // Before the launch, which may fail after storing the identity.
         let keys = ServiceKeys {
             client: Arc::clone(&self.client),
@@ -412,8 +406,8 @@ impl ArtiTorProvider {
         let (running, requests) = self
             .client
             .launch_onion_service_with_hsid(config, identity_keypair_from_seed(identity_seed))
-            .map_err(|_| NetError::TransportInit("launch onion service"))?
-            .ok_or(NetError::TransportInit("onion service disabled"))?;
+            .map_err(|_| NetError::TransportInit("avvio del servizio"))?
+            .ok_or(NetError::TransportInit("avvio del servizio"))?;
         Ok(OnionService {
             running,
             requests: Box::pin(handle_rend_requests(requests)),
@@ -427,14 +421,14 @@ impl ArtiTorProvider {
     pub fn visit(&self, onion: &str, client_key: &[u8; 32]) -> Result<OnionClient<'_>, NetError> {
         let id: tor_hscrypto::pk::HsId = onion
             .parse()
-            .map_err(|_| NetError::TransportInit("invalid onion id"))?;
+            .map_err(|_| NetError::TransportInit("indirizzo del servizio"))?;
         let key = HsClientDescEncKeypairSpecifier::new(id);
         let place = tor_keymgr::KeystoreSelector::Primary;
         self.client
             .keymgr()
-            .map_err(|_| NetError::TransportInit("keymgr unavailable"))?
+            .map_err(|_| NetError::TransportInit("archivio delle chiavi"))?
             .insert(client_keypair(client_key), &key, place, true)
-            .map_err(|_| NetError::TransportInit("client auth insertion"))?;
+            .map_err(|_| NetError::TransportInit("archivio delle chiavi"))?;
         Ok(OnionClient {
             provider: self,
             onion: onion.to_owned(),
@@ -464,7 +458,7 @@ mod identity_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn launched_identity_matches_derived_address_and_is_forgotten() {
-        if !Path::new("/dev/shm").is_dir() {
+        if !std::path::Path::new("/dev/shm").is_dir() {
             return;
         }
         let provider = ArtiTorProvider::new_unbootstrapped(None)
@@ -497,7 +491,7 @@ mod identity_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn client_with_bridges_is_created_offline() {
-        if !Path::new("/dev/shm").is_dir() {
+        if !std::path::Path::new("/dev/shm").is_dir() {
             return;
         }
         let lines = crate::pluggable::parse_bridge_lines(
