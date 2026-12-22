@@ -183,6 +183,9 @@ jobs:
           sudo systemctl disable --now tor.service tor@default.service || true
       - name: Build
         run: cargo test --locked --release -p phantom-app --features test-network --test tor_network --no-run
+      # The compiler may keep a copy of a key only when it optimises.
+      - name: Keys and messages do not stay in memory
+        run: cargo test --locked --release -p phantom-app --features test-network --lib -- memory
       - name: Start the network
         run: scripts/tor-testnet.sh start "$RUNNER_TEMP/tor"
       - name: Conversations, broken relays, volume of the traffic

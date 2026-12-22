@@ -4,6 +4,24 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The names of the source files stay in the module, and with it in the
+/// program: whoever receives it must not find the folders, and so the name, of
+/// whoever compiled it. The later ones win over the earlier ones.
+fn without_folders(folders: &[(PathBuf, &str)]) -> String {
+    let flags: Vec<String> = folders
+        .iter()
+        .map(|(folder, name)| {
+            let flag = format!("--remap-path-prefix={}={name}", folder.display());
+            format!("{flag:?}")
+        })
+        .collect();
+    // It is added to what the guest has in `.cargo/config.toml`.
+    format!(
+        "target.wasm32-unknown-unknown.rustflags=[{}]",
+        flags.join(",")
+    )
+}
+
 fn guest_build_command(cargo: OsString, guest_manifest: &Path) -> Command {
     let mut command = Command::new(cargo);
     command
@@ -42,7 +60,21 @@ fn main() {
     let guest_manifest = guest_dir.join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let libraries = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let libraries = libraries.or_else(|| Some(home.as_ref()?.join(".cargo")));
+    let sources = std::fs::canonicalize(manifest.join("../..")).expect("sources");
+    let folders: Vec<_> = [
+        (home, "~"),
+        (libraries, "/cargo"),
+        (Some(sources), "/phantom"),
+    ]
+    .into_iter()
+    .filter_map(|(folder, name)| Some((folder?, name)))
+    .collect();
+
     let status = guest_build_command(cargo, &guest_manifest)
+        .args(["--config", &without_folders(&folders)])
         .status()
         .expect("failed to spawn cargo for cdr-guest");
     assert!(status.success(), "cdr-guest build failed");
@@ -77,6 +109,18 @@ mod tests {
         );
         assert!(args.contains(&OsStr::new("wasm32-unknown-unknown")));
         assert!(args.contains(&OsStr::new("--release")));
+    }
+
+    #[test]
+    fn folders_are_left_out_of_the_guest() {
+        let folders = [
+            (PathBuf::from("/home/a \"b\""), "~"),
+            (PathBuf::from("/x"), "/phantom"),
+        ];
+        assert_eq!(
+            without_folders(&folders),
+            r#"target.wasm32-unknown-unknown.rustflags=["--remap-path-prefix=/home/a \"b\"=~","--remap-path-prefix=/x=/phantom"]"#
+        );
     }
 
     #[test]
