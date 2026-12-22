@@ -75,6 +75,9 @@ fn main() {
             }
         };
         app.watch_observers(observers);
+        if options.multipath {
+            app.enable_multipath();
+        }
         if options.cover {
             app.enable_cover();
         }
@@ -92,6 +95,7 @@ fn main() {
 struct Options {
     demo: bool,
     cover: bool,
+    multipath: bool,
     bridges: Option<PathBuf>,
     transport: Option<PathBuf>,
 }
@@ -117,6 +121,7 @@ impl Options {
                 "--demo" => options.demo = true,
                 "--require-locked-secrets" => {}
                 "--rumore" | "--cover" => options.cover = true,
+                "--percorsi" | "--multipath" => options.multipath = true,
                 "--ponti" | "--bridges" => options.bridges = Some(value("un file di ponti")?),
                 "--trasporto" | "--transport" => {
                     options.transport = Some(value("il percorso del programma")?);
@@ -132,6 +137,9 @@ impl Options {
         }
         if options.demo && options.cover {
             return Err("--demo non usa la rete: niente rumore".to_owned());
+        }
+        if options.demo && options.multipath {
+            return Err("--demo non usa la rete: niente percorsi".to_owned());
         }
         Ok(options)
     }
@@ -192,7 +200,10 @@ fn print_usage() {
            --ponti FILE               nasconde l'uso di Tor: usa i ponti (bridge) del\n\
                                       file, una riga per ponte (da bridges.torproject.org)\n\
            --rumore                   traffico Tor costante anche quando non parli\n\
-                                      (circa 1,4 GB al giorno per direzione)\n\
+                                      (circa 1,4 GB al giorno per direzione; 4,2 con\n\
+                                      --percorsi)\n\
+           --percorsi                 divide ogni messaggio su 3 percorsi Tor: ne bastano\n\
+                                      2, uno solo non dice nulla (traffico triplo)\n\
            --trasporto PROGRAMMA      percorso di lyrebird / obfs4proxy / snowflake-client\n\
                                       (di solito trovato da solo)\n\
            -h, --help                 questo aiuto",
@@ -216,11 +227,13 @@ mod tests {
                 "--ponti",
                 "/a/b.txt",
                 "--rumore",
+                "--percorsi",
                 "--trasporto=/usr/bin/lyrebird"
             ]),
             Ok(Options {
                 demo: false,
                 cover: true,
+                multipath: true,
                 bridges: Some("/a/b.txt".into()),
                 transport: Some("/usr/bin/lyrebird".into()),
             })
@@ -230,6 +243,7 @@ mod tests {
         assert!(parse(&["--trasporto", "/x"]).is_err());
         assert!(parse(&["--demo", "--ponti", "f"]).is_err());
         assert!(parse(&["--demo", "--rumore"]).is_err());
+        assert!(parse(&["--demo", "--percorsi"]).is_err());
         assert!(parse(&["--boh"]).is_err());
         assert!(parse(&["--demo", "--require-locked-secrets"]).is_ok_and(|o| o.demo));
     }

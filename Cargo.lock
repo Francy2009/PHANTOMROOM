@@ -3887,6 +3887,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "phantom-app"
 version = "3.0.5"
 dependencies = [
+ "async-trait",
  "crossterm",
  "futures",
  "iced",
@@ -3973,6 +3974,7 @@ dependencies = [
  "tor-hsservice",
  "tor-keymgr",
  "tor-llcrypto",
+ "tor-proto",
  "tor-rtcompat",
  "zeroize",
 ]

@@ -11,6 +11,11 @@ description = "Ephemeral Arti Tor transport, quorum rendezvous, isochronous 4096
 [lints]
 workspace = true
 
+[features]
+# Tests only: lets `ArtiTorProvider` boot on the private Tor network built by
+# `scripts/tor-testnet.sh`. Never enabled by a released binary.
+test-network = ["dep:tor-proto"]
+
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
@@ -30,6 +35,7 @@ tor-keymgr.workspace = true
 tor-llcrypto.workspace = true
 tor-config.workspace = true
 tor-cell.workspace = true
+tor-proto = { workspace = true, features = ["stream-ctrl"], optional = true }
 rustls.workspace = true
 safelog = "0.10"
 blake3.workspace = true
@@ -40,5 +46,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Simulated clock for the multi-path tests.
+tokio = { workspace = true, features = ["test-util"] }
 png = "0.18"
 crc32fast = "1"

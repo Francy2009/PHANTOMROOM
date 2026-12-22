@@ -29,6 +29,10 @@ pub const BALANCED_BYTES_PER_SEC: u64 = 128 * 1024;
 /// Burst gear: 512 KiB/s.
 pub const BURST_BYTES_PER_SEC: u64 = 512 * 1024;
 
+/// The peer's metronome never stops, not even when there is nothing to say:
+/// this long without a cell means that the network, or the peer, stopped.
+pub const SILENCE_ALERT: Duration = Duration::from_secs(20);
+
 /// Maximum file payload carried by one `FILE_CHUNK` cell.
 pub const FILE_CHUNK_BYTES: usize = CELL_DATA_LEN;
 
@@ -109,6 +113,7 @@ pub struct TunnelConnection {
     security: mpsc::UnboundedReceiver<()>,
     gear: mpsc::Sender<MetronomeGear>,
     checkpoints: watch::Receiver<RatchetCheckpoint>,
+    silence: watch::Receiver<bool>,
 }
 
 impl TunnelConnection {
@@ -125,6 +130,7 @@ impl TunnelConnection {
                 inbound: self.inbound,
                 security: self.security,
                 checkpoints: self.checkpoints,
+                silence: self.silence,
             },
         )
     }
@@ -171,6 +177,7 @@ pub struct TunnelReceiver {
     inbound: mpsc::Receiver<RatchetCell>,
     security: mpsc::UnboundedReceiver<()>,
     checkpoints: watch::Receiver<RatchetCheckpoint>,
+    silence: watch::Receiver<bool>,
 }
 
 impl TunnelReceiver {
@@ -188,6 +195,12 @@ impl TunnelReceiver {
     #[must_use]
     pub fn checkpoints(&self) -> watch::Receiver<RatchetCheckpoint> {
         self.checkpoints.clone()
+    }
+
+    /// `true` while nothing has arrived for [`SILENCE_ALERT`].
+    #[must_use]
+    pub fn silence(&self) -> watch::Receiver<bool> {
+        self.silence.clone()
     }
 
     /// Returns and clears a pending security alert.
@@ -249,6 +262,7 @@ impl IsochronousTunnel {
         let (security_tx, security_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::channel(256);
         let (gear_tx, gear_rx) = mpsc::channel(8);
+        let (silence_tx, silence_rx) = watch::channel(false);
 
         let send_task = tokio::spawn(send_loop(
             writer,
@@ -266,11 +280,14 @@ impl IsochronousTunnel {
         let recv_task = tokio::spawn(recv_loop(
             reader,
             ratchet,
-            inbound_tx,
-            security_tx,
-            control_tx,
+            ReceiveChannels {
+                inbound: inbound_tx,
+                security: security_tx,
+                control: control_tx,
+                checkpoints: checkpoint_tx,
+                silence: silence_tx,
+            },
             config.frame_observer,
-            checkpoint_tx,
         ));
 
         (
@@ -281,6 +298,7 @@ impl IsochronousTunnel {
                 security: security_rx,
                 gear: gear_tx,
                 checkpoints: checkpoint_rx,
+                silence: silence_rx,
             },
             TunnelTasks {
                 send: send_task,
@@ -493,6 +511,10 @@ where
         .write_all(&wire)
         .await
         .map_err(|_| NetError::Closed)?;
+    // Tor sends relay cells of about 500 bytes and keeps an incomplete one
+    // until it is flushed: without this the last piece of every cell, the
+    // emergency wipe included, would leave at the next tick.
+    writer.flush().await.map_err(|_| NetError::Closed)?;
     if let Some(observer) = observer {
         let _ = observer.send((Instant::now(), wire.len()));
     }
@@ -523,21 +545,56 @@ where
     Ok(())
 }
 
-async fn recv_loop<R>(
-    mut reader: R,
-    ratchet: Arc<Mutex<PqDoubleRatchet>>,
+/// Reads one cell, reporting on `silence` when it takes too long.
+///
+/// Only waiting for the network counts: while this end is busy with what it
+/// already received, nobody is calling.
+async fn read_cell<R>(
+    reader: &mut R,
+    wire: &mut [u8],
+    silence: &watch::Sender<bool>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let read = reader.read_exact(wire);
+    tokio::pin!(read);
+    if let Ok(arrived) = tokio::time::timeout(SILENCE_ALERT, &mut read).await {
+        return arrived.map(|_| ());
+    }
+    silence.send_replace(true);
+    read.await?;
+    silence.send_replace(false);
+    Ok(())
+}
+
+struct ReceiveChannels {
     inbound: mpsc::Sender<RatchetCell>,
     security: mpsc::UnboundedSender<()>,
     control: mpsc::Sender<Vec<u8>>,
-    observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
     checkpoints: Arc<watch::Sender<RatchetCheckpoint>>,
+    silence: watch::Sender<bool>,
+}
+
+async fn recv_loop<R>(
+    mut reader: R,
+    ratchet: Arc<Mutex<PqDoubleRatchet>>,
+    channels: ReceiveChannels,
+    observer: Option<mpsc::UnboundedSender<(Instant, usize)>>,
 ) where
     R: AsyncRead + Unpin,
 {
+    let ReceiveChannels {
+        inbound,
+        security,
+        control,
+        checkpoints,
+        silence,
+    } = channels;
     let mut wire = vec![0u8; CELL_WIRE_LEN];
     let mut consecutive_invalid = 0u32;
     loop {
-        if reader.read_exact(&mut wire).await.is_err() {
+        if read_cell(&mut reader, &mut wire, &silence).await.is_err() {
             break;
         }
         if let Some(observer) = &observer {
@@ -734,6 +791,83 @@ mod tests {
         .await;
         assert!(delivered.is_ok(), "panic cell was not delivered");
 
+        tasks.abort();
+    }
+
+    /// Tor buffers an incomplete relay cell until it is flushed: a cell must
+    /// not wait for the next tick to leave completely.
+    #[tokio::test(start_paused = true)]
+    async fn every_cell_is_flushed_when_it_is_written() {
+        let root = [10u8; 32];
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let (connection, tasks) = IsochronousTunnel::spawn(
+            tokio::io::BufStream::with_capacity(16 * 1024, 16 * 1024, client),
+            root,
+            TunnelRole::Initiator,
+            TunnelConfig {
+                gear: MetronomeGear::Stealth,
+                frame_observer: None,
+            },
+        );
+        let (sender, _receiver) = connection.split();
+        // Between two ticks of 250 ms.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sender
+            .send_urgent(RatchetCell::new(CELL_PANIC_WIPE, 0, Vec::new()).expect("cell"))
+            .await
+            .expect("send panic");
+        let sent = tokio::time::Instant::now();
+        let mut responder = PqDoubleRatchet::new_responder(root);
+        let mut buffer = [0u8; CELL_WIRE_LEN];
+        loop {
+            server.read_exact(&mut buffer).await.expect("frame");
+            let outcome = responder.decrypt(&buffer).expect("decrypt frame");
+            if outcome.cell.cell_type == CELL_PANIC_WIPE {
+                break;
+            }
+        }
+        assert_eq!(sent.elapsed(), Duration::ZERO);
+        tasks.abort();
+    }
+
+    /// The peer always sends: when nothing arrives the person must know, and
+    /// know again when it is over.
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_reported_until_it_ends() {
+        let root = [11u8; 32];
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let (connection, tasks) =
+            IsochronousTunnel::spawn(client, root, TunnelRole::Initiator, TunnelConfig::default());
+        let (_sender, mut receiver) = connection.split();
+        let mut silence = receiver.silence();
+        let mut peer = PqDoubleRatchet::new_responder(root);
+        let mut next_cell = move || {
+            peer.encrypt(&RatchetCell::new(CELL_CHAT_MSG, 0, b"ok".to_vec()).expect("cell"))
+                .expect("encrypt")
+                .concat()
+        };
+
+        // Slow, but never silent for long enough.
+        for _ in 0..10 {
+            tokio::time::sleep(SILENCE_ALERT - Duration::from_millis(1)).await;
+            server.write_all(&next_cell()).await.expect("write");
+            receiver.recv().await.expect("cell");
+        }
+        assert!(!silence.has_changed().expect("running"));
+
+        let last = tokio::time::Instant::now();
+        silence.changed().await.expect("running");
+        assert!(*silence.borrow_and_update());
+        assert_eq!(last.elapsed().as_secs(), SILENCE_ALERT.as_secs());
+        // Half a cell is not a cell, and nothing of it is lost.
+        let wire = next_cell();
+        server.write_all(&wire[..100]).await.expect("write");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!silence.has_changed().expect("running"));
+        server.write_all(&wire[100..]).await.expect("write");
+        silence.changed().await.expect("running");
+        assert!(!*silence.borrow_and_update());
+        receiver.recv().await.expect("the same cell");
         tasks.abort();
     }
 

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -34,6 +35,7 @@ use tor_hsservice::config::restricted_discovery::HsClientNickname;
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
 
+use crate::multipath::{BoxedPath, PathAcceptor, PathDialer};
 use crate::NetError;
 
 /// Default timeout for a single rendezvous request.
@@ -281,6 +283,9 @@ pub fn onion_address_from_seed(seed: &[u8; 32]) -> String {
 pub struct OnionService {
     running: Arc<RunningOnionService>,
     requests: BoxStream<'static, StreamRequest>,
+    /// Stream being accepted, kept here so that `accept` can be cancelled
+    /// without losing it.
+    accepting: Option<BoxFuture<'static, Option<BoxedPath>>>,
 }
 
 impl OnionService {
@@ -313,14 +318,51 @@ impl OnionService {
         )
     }
 
-    /// Accepts the next onion stream request.
-    pub async fn accept(&mut self) -> Option<impl AsyncRead + AsyncWrite + Send + Unpin + 'static> {
-        while let Some(request) = self.requests.next().await {
-            if let Ok(stream) = request.accept(Connected::new_empty()).await {
-                return Some(stream.compat());
+    /// Accepts the next onion stream request. Cancel-safe.
+    pub async fn accept(&mut self) -> Option<BoxedPath> {
+        loop {
+            if let Some(accepting) = &mut self.accepting {
+                let stream = accepting.await;
+                self.accepting = None;
+                if stream.is_some() {
+                    return stream;
+                }
             }
+            let request = self.requests.next().await?;
+            self.accepting = Some(Box::pin(async move {
+                let stream = request.accept(Connected::new_empty()).await.ok()?;
+                Some(Box::new(stream.compat()) as BoxedPath)
+            }));
         }
-        None
+    }
+}
+
+#[async_trait]
+impl PathAcceptor for OnionService {
+    async fn accept_path(&mut self) -> Option<BoxedPath> {
+        self.accept().await
+    }
+}
+
+/// Opens additional paths to one onion service.
+///
+/// Every call uses a new isolation token: Arti then fetches the descriptor
+/// and builds the introduction and rendezvous circuits again, sharing none of
+/// them with the other paths.
+pub struct OnionDialer<'a> {
+    provider: &'a ArtiTorProvider,
+    endpoint: MailboxEndpoint,
+}
+
+#[async_trait]
+impl PathDialer for OnionDialer<'_> {
+    async fn dial_path(&self) -> Result<BoxedPath, NetError> {
+        let mut prefs = arti_client::StreamPrefs::new();
+        prefs.set_isolation(arti_client::IsolationToken::new());
+        self.provider
+            .connect_with(&self.endpoint, &prefs)
+            .await
+            .map(|stream| Box::new(stream) as BoxedPath)
     }
 }
 
@@ -335,6 +377,9 @@ pub struct ArtiTorProvider {
     /// separate circuits while still reusing a circuit for repeated requests to
     /// the same mailbox.
     isolation: Mutex<HashMap<MailboxEndpoint, arti_client::IsolationToken>>,
+    /// Relays of every circuit opened towards an onion service.
+    #[cfg(feature = "test-network")]
+    circuits: Mutex<Vec<Vec<String>>>,
     /// Per-instance `/dev/shm` directory, removed on drop.
     ///
     /// Keeping the guard here (instead of deleting a PID-derived path at every
@@ -356,13 +401,40 @@ impl ArtiTorProvider {
     /// Boots Arti with `/dev/shm` state/cache and an in-memory keystore.
     #[cfg(target_os = "linux")]
     pub async fn new() -> Result<Self, NetError> {
-        let (config, ram_dir) = Self::ram_config(crate::pluggable::installed_bridges())?;
+        let (builder, ram_dir) = Self::ram_config(crate::pluggable::installed_bridges())?;
+        Self::bootstrap(builder, ram_dir).await
+    }
+
+    /// Boots on a private Tor network instead of the public one.
+    ///
+    /// `description` is the `network.txt` written by
+    /// `scripts/tor-testnet.sh`. Only exists with the `test-network` cargo
+    /// feature, which no released binary enables: the end-to-end tests use it
+    /// to exercise real circuits and onion services offline.
+    #[cfg(all(feature = "test-network", target_os = "linux"))]
+    pub async fn new_on_test_network(description: &str) -> Result<Self, NetError> {
+        let (mut builder, ram_dir) = Self::ram_config(None)?;
+        crate::test_network::apply(&mut builder, description)
+            .ok_or(NetError::TransportInit("test network description"))?;
+        Self::bootstrap(builder, ram_dir).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn bootstrap(
+        builder: arti_client::config::TorClientConfigBuilder,
+        ram_dir: phantom_mem::RamDir,
+    ) -> Result<Self, NetError> {
+        let config = builder
+            .build()
+            .map_err(|_| NetError::TransportInit("arti configuration"))?;
         let client = arti_client::TorClient::create_bootstrapped(config)
             .await
             .map_err(|_| NetError::TransportInit("arti bootstrap"))?;
         Ok(Self {
             client,
             isolation: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-network")]
+            circuits: Mutex::new(Vec::new()),
             _ram_dir: ram_dir,
         })
     }
@@ -374,7 +446,10 @@ impl ArtiTorProvider {
     async fn new_unbootstrapped(
         bridges: Option<&crate::pluggable::BridgeSetup>,
     ) -> Result<Self, NetError> {
-        let (config, ram_dir) = Self::ram_config(bridges)?;
+        let (builder, ram_dir) = Self::ram_config(bridges)?;
+        let config = builder
+            .build()
+            .map_err(|_| NetError::TransportInit("arti configuration"))?;
         let client = arti_client::TorClient::builder()
             .config(config)
             .bootstrap_behavior(arti_client::BootstrapBehavior::OnDemand)
@@ -384,6 +459,8 @@ impl ArtiTorProvider {
         Ok(Self {
             client,
             isolation: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-network")]
+            circuits: Mutex::new(Vec::new()),
             _ram_dir: ram_dir,
         })
     }
@@ -393,7 +470,13 @@ impl ArtiTorProvider {
     #[cfg(target_os = "linux")]
     fn ram_config(
         bridges: Option<&crate::pluggable::BridgeSetup>,
-    ) -> Result<(arti_client::TorClientConfig, phantom_mem::RamDir), NetError> {
+    ) -> Result<
+        (
+            arti_client::config::TorClientConfigBuilder,
+            phantom_mem::RamDir,
+        ),
+        NetError,
+    > {
         install_rustls_provider();
         // A fresh, randomly named 0700 directory on tmpfs. `RamDir::create`
         // fails closed when the path already exists, when `chmod` fails, or
@@ -431,10 +514,7 @@ impl ArtiTorProvider {
                 .apply(&mut builder)
                 .map_err(|_| NetError::TransportInit("bridge configuration"))?;
         }
-        let config = builder
-            .build()
-            .map_err(|_| NetError::TransportInit("arti configuration"))?;
-        Ok((config, ram_dir))
+        Ok((builder, ram_dir))
     }
 
     /// Non-Linux hosts have no guaranteed RAM-backed filesystem, so the real
@@ -529,7 +609,11 @@ impl ArtiTorProvider {
                     (running, Box::pin(handle_rend_requests(requests)))
                 }
             };
-        Ok(OnionService { running, requests })
+        Ok(OnionService {
+            running,
+            requests,
+            accepting: None,
+        })
     }
 
     /// Removes every key the onion service `nickname` left in the in-RAM
@@ -589,15 +673,48 @@ impl ArtiTorProvider {
     ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
         let endpoint = MailboxEndpoint::new(onion, port);
         let prefs = self.stream_prefs(&endpoint);
-        tokio::time::timeout(
+        self.connect_with(&endpoint, &prefs).await
+    }
+
+    /// Opens further paths to the same service, each on its own circuits.
+    #[must_use]
+    pub fn dialer(&self, onion: &str, port: u16) -> OnionDialer<'_> {
+        OnionDialer {
+            provider: self,
+            endpoint: MailboxEndpoint::new(onion, port),
+        }
+    }
+
+    async fn connect_with(
+        &self,
+        endpoint: &MailboxEndpoint,
+        prefs: &arti_client::StreamPrefs,
+    ) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin + 'static, NetError> {
+        let stream = tokio::time::timeout(
             Duration::from_secs(RENDEZVOUS_TIMEOUT_SECS),
             self.client
-                .connect_with_prefs((endpoint.onion.as_str(), endpoint.port), &prefs),
+                .connect_with_prefs((endpoint.onion.as_str(), endpoint.port), prefs),
         )
         .await
         .map_err(|_| NetError::Timeout)?
-        .map(|stream| stream.compat())
-        .map_err(|_| NetError::Unreachable)
+        .map_err(|_| NetError::Unreachable)?;
+        #[cfg(all(feature = "test-network", target_os = "linux"))]
+        self.circuits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(crate::test_network::relays(&stream));
+        Ok(stream.compat())
+    }
+
+    /// Relays (guard first, rendezvous point last) of every circuit opened
+    /// towards an onion service, in order.
+    #[cfg(feature = "test-network")]
+    #[must_use]
+    pub fn circuits(&self) -> Vec<Vec<String>> {
+        self.circuits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Installs a deterministic `KS_tor_client_auth` key for an onion service.

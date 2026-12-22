@@ -7,6 +7,8 @@
 //!   in-memory provider for offline tests;
 //! * [`quorum_rv`] — parallel quorum rendezvous over three blind mailboxes;
 //! * [`isochronous`] — constant-rate pull-based 4096-byte tunnel;
+//! * [`multipath`] — the same tunnel over three circuits, two of which are
+//!   enough;
 //! * [`decoy_loop`] — plausible-deniability decoy peer.
 //!
 //! The implementation of the transport and tunnel lands in Steps 4 and 5.
@@ -16,9 +18,12 @@ pub mod cell;
 pub mod decoy_loop;
 pub mod file_transfer;
 pub mod isochronous;
+pub mod multipath;
 pub mod pluggable;
 pub mod quorum_rv;
 pub mod tcp_transport;
+#[cfg(all(feature = "test-network", target_os = "linux"))]
+mod test_network;
 pub mod tor_engine;
 
 pub use cell::{
@@ -33,7 +38,10 @@ pub use file_transfer::{
 pub use isochronous::{
     IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelReceiver, TunnelRole,
     TunnelSender, TunnelTasks, BALANCED_BYTES_PER_SEC, BURST_BYTES_PER_SEC, FILE_CHUNK_BYTES,
-    STEALTH_BYTES_PER_SEC,
+    SILENCE_ALERT, STEALTH_BYTES_PER_SEC,
+};
+pub use multipath::{
+    BoxedPath, MultipathStream, MultipathTunnel, PathAcceptor, PathDialer, PathStatus,
 };
 pub use quorum_rv::{validate_mailbox_endpoints, QuorumConfig, QuorumRendezvous, RendezvousResult};
 pub use tcp_transport::{RoutingTransportProvider, TcpTransportProvider};
@@ -90,6 +98,10 @@ pub enum NetError {
     TransferBusy,
     #[error("file transfer hash mismatch")]
     HashMismatch,
+    #[error("a path could not be authenticated")]
+    PathRejected,
+    #[error("fewer than two paths could be opened")]
+    TooFewPaths,
     #[error("decoy actor could not be started")]
     DecoyStartFailed,
     #[error("decoy endpoint closed")]

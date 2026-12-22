@@ -19,7 +19,17 @@ All notable changes to PHANTOMROOM are documented here.
 - Detection of terminal recorders, tracers, X11 and remote sessions.
 - `--ponti` / `--trasporto`: Tor bridges with pluggable transports, failing
   closed. `--rumore`: constant background traffic through Tor.
-- `docs/MULTIPATH.md`: plan (not implemented) for multi-path traffic.
+- `--percorsi`: conversations over three Tor circuits. Each encrypted cell is
+  shared 2-of-3 (Shamir over GF(256)) with a MAC per path and direction, so one
+  circuit alone carries nothing readable and any one of them may fail. Paths
+  are authenticated with the handshake's root key and opened before the tunnel
+  starts; fewer than two is an error, never a silent fallback. Design, review
+  of the original plan and measurements in `docs/MULTIPATH.md`. **Breaking:**
+  code-only sessions exchange one more message, so both people need this
+  version.
+- `scripts/tor-testnet.sh` and `crates/phantom-app/tests/tor_network.rs`: a
+  private Tor network on localhost and end-to-end sessions over it, relays
+  killed and frozen included (`test-network` feature, never in releases).
 - `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
   progress: no lemma is proven yet.
 
@@ -30,12 +40,28 @@ All notable changes to PHANTOMROOM are documented here.
   seeing the responder's. **Breaking:** both people need this version.
 - Room codes are stretched with Argon2id, expire after 15 minutes and serve
   one connection; the onion key is then removed from memory.
+- Tor's vanguards are enabled. `arti-client` leaves them out unless asked, and
+  without them onion-service circuits resist less to someone looking for the
+  entry guard.
 - Arti state directories are created with mode 0700; with 0755 Arti refused
   to start, so real Tor mode did not work.
 - `serde_json` 1.0.157 and `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620, -0649,
   -0650, -0659).
 
+### Fixed
+- The last piece of every cell stayed in Arti's buffer until the next one:
+  messages, and the emergency wipe, arrived one metronome tick late.
+- A code-only host ignored connections until Tor reported its service as
+  published, up to three minutes; it now accepts them from the start.
+- A connection that stopped without closing was never reported, and messages
+  looked sent. After 20 seconds without a cell the app now says so, and again
+  when the connection is back.
+
 ### Changed
+- Background noise now has the rhythm of a real session, one cell per path at
+  each tick, and fills what a session does not send.
+- Shamir sharing no longer draws a quadratic amount of randomness and its
+  multiplication has no data-dependent branches.
 - Kernel-cage and memory-tier startup checks moved to `phantom_app::hardening`
   and are shared by both binaries.
 

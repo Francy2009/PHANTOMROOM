@@ -325,3 +325,113 @@ async fn a_new_observer_raises_an_alarm_once() {
     assert_eq!(alarms(&app), 1);
     app.leave_room();
 }
+
+fn paths(open: [bool; 3], altered: [bool; 3]) -> SessionEvent {
+    SessionEvent::Paths(phantom_net::PathStatus { open, altered })
+}
+
+fn sas() -> SessionEvent {
+    SessionEvent::Sas(SasCode::new([0, 1, 2, 3, 4, 5], [0; 6]).expect("sas"))
+}
+
+fn said(app: &TuiApp, text: &str) -> usize {
+    app.state()
+        .chat()
+        .iter()
+        .filter(|line| line.text.contains(text))
+        .count()
+}
+
+#[tokio::test]
+async fn lost_and_altered_paths_are_reported() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(SessionEvent::Progress(ProgressStep::OpeningPaths {
+        open: 2,
+        of: 3,
+    }));
+    assert!(app.status().contains("2 di 3"), "{}", app.status());
+    app.on_session_event(paths([true; 3], [false; 3]));
+    app.on_session_event(sas());
+    assert_eq!(app.paths().map(|paths| paths.live()), Some(3));
+    assert_eq!(said(&app, "percorso"), 0);
+
+    app.on_session_event(paths([true, false, true], [false; 3]));
+    assert_eq!(said(&app, "Un percorso Tor è caduto"), 1);
+    assert!(app.status().contains("2 percorsi attivi su 3"));
+    app.leave_room();
+    assert!(app.paths().is_none());
+
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(paths([true; 3], [false; 3]));
+    app.on_session_event(sas());
+    app.on_session_event(paths([true, true, false], [false, false, true]));
+    assert_eq!(said(&app, "ALLARME DI SICUREZZA"), 1);
+    assert!(app.status().starts_with("Allarme"));
+}
+
+#[tokio::test]
+async fn a_connection_that_stops_is_reported() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(sas());
+    app.on_session_event(SessionEvent::Silence(true));
+    assert!(app.silent());
+    assert_eq!(said(&app, "Da 20 secondi non arriva più niente"), 1);
+    app.on_session_event(SessionEvent::Silence(false));
+    assert!(!app.silent());
+    assert_eq!(said(&app, "ripartita"), 1);
+    // The next conversation does not start with the old warning.
+    app.on_session_event(SessionEvent::Silence(true));
+    app.leave_room();
+    assert!(!app.silent());
+}
+
+#[tokio::test]
+async fn path_policy_follows_the_options() {
+    use phantom_crypto::multipath::PathPolicy;
+
+    let mut app = TuiApp::new(None, false).expect("app");
+    assert_eq!(app.path_policy(), PathPolicy::Allow);
+    app.cover = Some(CoverTraffic::detached(MetronomeGear::Stealth, 1));
+    assert_eq!(app.path_policy(), PathPolicy::Decline);
+    app.enable_multipath();
+    assert_eq!(app.path_policy(), PathPolicy::Request);
+
+    let mut demo = TuiApp::new(None, true).expect("app");
+    demo.enable_multipath();
+    assert_eq!(demo.path_policy(), PathPolicy::Allow);
+}
+
+/// Conversation and noise together always send three cells per tick.
+#[tokio::test]
+async fn the_noise_complements_the_session() {
+    use MetronomeGear::{Balanced, Stealth};
+
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.state.set_gear(Stealth);
+    app.cover = Some(CoverTraffic::detached(Stealth, 3));
+    let rhythm = |app: &TuiApp| app.cover().expect("cover").rhythm();
+
+    // Three paths: the session sends everything.
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(paths([true; 3], [false; 3]));
+    assert_eq!(rhythm(&app), Some((Stealth, 3)), "not before the tunnel");
+    app.on_session_event(sas());
+    assert_eq!(rhythm(&app), None);
+    // One is lost: the noise takes its place, also at another speed.
+    app.on_session_event(paths([true, true, false], [false; 3]));
+    assert_eq!(rhythm(&app), Some((Stealth, 1)));
+    app.set_gear("normale");
+    assert_eq!(rhythm(&app), Some((Balanced, 1)));
+    app.leave_room();
+    assert_eq!(rhythm(&app), Some((Balanced, 3)));
+
+    // The peer allows a single path.
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(SessionEvent::PathsDeclined);
+    app.on_session_event(sas());
+    assert_eq!(rhythm(&app), Some((Balanced, 2)));
+    app.leave_room();
+    assert_eq!(rhythm(&app), Some((Balanced, 3)));
+}

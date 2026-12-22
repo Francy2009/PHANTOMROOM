@@ -63,7 +63,15 @@ cargo build --release -p phantom-app
   traffic with itself through Tor, and stops only while a real conversation
   provides the same rate. This costs about 1.4 GB per day in each direction,
   plus Tor overhead. It reduces, but does not eliminate, what the timing of
-  your traffic reveals.
+  your traffic reveals. What you *receive* follows the other person's speed:
+  for it to match as well, they must use `--rumore` too.
+- **Several paths** (`--percorsi`). Every encrypted cell is split 2-of-3 over
+  three Tor circuits. A single circuit carries only random bytes, one of the
+  three may fail without losing anything, and a circuit that alters data is
+  identified and closed. Traffic triples. It does not hide the traffic pattern
+  any better, and all three circuits still enter Tor through the same guard.
+  Details, measurements and limits: [`docs/MULTIPATH.md`](docs/MULTIPATH.md)
+  (Italian).
 
 How the code-only rendezvous works: the host's onion-service identity key is
 derived from the room code (`RoomCode::stretch`: Argon2id with 64 MiB, then a
@@ -88,7 +96,7 @@ network), to try the interface. `phantom --help` lists the options.
 +---------------------------------------------+----------------------------------------------+
                                               |
 +---------------------------------------------v----------------------------------------------+
-| phantom-net: Arti (RAM) | Quorum Rendezvous 2-of-3 | Isochronous 4096B CBR | Decoy Loop   |
+| phantom-net: Arti (RAM) | Rendezvous 2-of-3 | Isochronous 4096B CBR | 3 paths | Decoy Loop |
 +------+------------------+----------------------+----------------------+-------------------+
        |                  |                      |                      |
  phantom-crypto     phantom-mailboxd      phantom-wasm-cdr       phantom-tripwire

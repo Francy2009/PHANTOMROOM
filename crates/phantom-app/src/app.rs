@@ -780,8 +780,20 @@ impl PhantomApp {
             | SessionEvent::PeerConnected
             | SessionEvent::ServiceRetired
             | SessionEvent::CodeExpired
+            | SessionEvent::Paths(_)
+            | SessionEvent::PathsDeclined
             | SessionEvent::Transcript(_)
             | SessionEvent::Checkpoint(_) => {}
+            SessionEvent::Silence(silent) => {
+                self.state.add_chat(
+                    ChatParty::System,
+                    if silent {
+                        "Nothing is arriving: the network or the peer stopped."
+                    } else {
+                        "The connection is back."
+                    },
+                );
+            }
             SessionEvent::PeerRejected(reason) => {
                 self.state.add_chat(
                     ChatParty::System,

@@ -1,0 +1,563 @@
+//! End-to-end sessions over *real* Tor circuits and onion services.
+//!
+//! They need the private Tor network of `scripts/tor-testnet.sh`:
+//!
+//! ```text
+//! scripts/tor-testnet.sh start /some/dir
+//! PHANTOM_TESTNET=/some/dir cargo test --release -p phantom-app \
+//!     --features test-network --test tor_network -- --test-threads=1 --nocapture
+//! ```
+//!
+//! Some of them stop, kill and restart relays of that network. Without the
+//! `test-network` feature this file is empty.
+#![cfg(all(feature = "test-network", target_os = "linux"))]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use phantom_app::cover::{CoverStatus, CoverTraffic};
+use phantom_app::session::{OnlineOptions, SessionEvent, SessionHandle};
+use phantom_crypto::multipath::PathPolicy;
+use phantom_crypto::RoomCode;
+use phantom_mem::SecretVec;
+use phantom_net::{ArtiTorProvider, MetronomeGear, PathStatus};
+use phantom_wasm_cdr::CdrKind;
+use tokio::sync::mpsc;
+
+/// First OR port of the network; relay `n` listens on `OR_BASE + n`.
+const OR_BASE: u16 = 27000;
+
+fn network() -> PathBuf {
+    PathBuf::from(std::env::var("PHANTOM_TESTNET").expect("PHANTOM_TESTNET=<network directory>"))
+}
+
+async fn provider() -> Arc<ArtiTorProvider> {
+    let description =
+        std::fs::read_to_string(network().join("network.txt")).expect("network description");
+    let provider = tokio::time::timeout(
+        Duration::from_secs(120),
+        ArtiTorProvider::new_on_test_network(&description),
+    )
+    .await
+    .expect("bootstrap timeout")
+    .expect("bootstrap");
+    Arc::new(provider)
+}
+
+// ---- relays ---------------------------------------------------------------------
+
+/// Number of a relay from the description Arti gives of a hop.
+fn relay_number(hop: &str) -> usize {
+    let port = hop
+        .split("127.0.0.1:")
+        .nth(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|port| port.parse::<u16>().ok())
+        .expect("relay address");
+    usize::from(port - OR_BASE)
+}
+
+/// A relay that is broken for as long as this value lives.
+struct Broken {
+    relay: usize,
+    frozen: bool,
+}
+
+fn relay_dir(relay: usize) -> PathBuf {
+    network().join(format!("node{relay:02}"))
+}
+
+fn signal(relay: usize, signal: &str) {
+    let pid = std::fs::read_to_string(relay_dir(relay).join("pid")).expect("pid");
+    let status = Command::new("kill").args([signal, pid.trim()]).status();
+    assert!(status.expect("kill").success());
+}
+
+impl Broken {
+    fn killed(relay: usize) -> Self {
+        signal(relay, "-KILL");
+        Self {
+            relay,
+            frozen: false,
+        }
+    }
+
+    fn frozen(relay: usize) -> Self {
+        signal(relay, "-STOP");
+        Self {
+            relay,
+            frozen: true,
+        }
+    }
+}
+
+impl Drop for Broken {
+    fn drop(&mut self) {
+        if self.frozen {
+            signal(self.relay, "-CONT");
+        } else {
+            let torrc = relay_dir(self.relay).join("torrc");
+            let _ = Command::new("tor")
+                .arg("-f")
+                .arg(torrc)
+                .arg("--quiet")
+                .status();
+        }
+    }
+}
+
+// ---- sessions -------------------------------------------------------------------
+
+struct Person {
+    name: &'static str,
+    tor: Arc<ArtiTorProvider>,
+    session: SessionHandle,
+    events: mpsc::Receiver<SessionEvent>,
+    paths: Option<PathStatus>,
+    /// Told that nothing is arriving.
+    silent: bool,
+    start: Instant,
+}
+
+fn describe(event: &SessionEvent) -> String {
+    match event {
+        SessionEvent::Progress(step) => format!("{step:?}"),
+        SessionEvent::Online => "online".into(),
+        SessionEvent::PeerConnected => "peer connected".into(),
+        SessionEvent::ServiceRetired => "service retired".into(),
+        SessionEvent::Paths(paths) => format!("{paths:?}"),
+        SessionEvent::PathsDeclined => "paths declined".into(),
+        SessionEvent::Silence(silent) => format!("silence: {silent}"),
+        SessionEvent::Sas(_) => "SAS".into(),
+        SessionEvent::PeerSasConfirmed => "peer confirmed the SAS".into(),
+        SessionEvent::PeerPanic => "peer panic".into(),
+        SessionEvent::File { name, .. } => format!("file {name:?}"),
+        SessionEvent::Closed(reason) => format!("closed: {reason}"),
+        _ => String::new(),
+    }
+}
+
+impl Person {
+    /// First value picked from the events, or the reason of the closure.
+    async fn next<T>(
+        &mut self,
+        limit: Duration,
+        mut pick: impl FnMut(SessionEvent) -> Option<T>,
+    ) -> Result<T, String> {
+        tokio::time::timeout(limit, async {
+            loop {
+                let Some(event) = self.events.recv().await else {
+                    return Err("session gone".to_owned());
+                };
+                let text = describe(&event);
+                if !text.is_empty() {
+                    let at = self.start.elapsed().as_secs_f64();
+                    println!("{at:7.2}s {:>6}: {text}", self.name);
+                }
+                match &event {
+                    SessionEvent::Closed(reason) => return Err(reason.clone()),
+                    SessionEvent::Paths(paths) => self.paths = Some(*paths),
+                    SessionEvent::Silence(silent) => self.silent = *silent,
+                    _ => {}
+                }
+                if let Some(value) = pick(event) {
+                    return Ok(value);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("event timeout".to_owned()))
+    }
+
+    async fn hears(&mut self, text: &str) -> Result<(), String> {
+        self.next(Duration::from_secs(60), |event| match event {
+            SessionEvent::Chat(line) if line == text => Some(()),
+            _ => None,
+        })
+        .await
+    }
+}
+
+const MINUTES: Duration = Duration::from_secs(300);
+
+/// Two people meet with a code and confirm the verification words.
+async fn meet(gear: MetronomeGear, paths: PathPolicy) -> (Person, Person) {
+    let start = Instant::now();
+    let (host_tor, joiner_tor) = tokio::join!(provider(), provider());
+    println!("{:7.2}s both bootstrapped", start.elapsed().as_secs_f64());
+    let code = RoomCode::generate();
+    let person = |name, tor: Arc<ArtiTorProvider>, paths, host: bool| {
+        let (event_tx, events) = mpsc::channel(256);
+        let options = OnlineOptions {
+            gear,
+            shared: Some(Arc::clone(&tor)),
+            paths,
+        };
+        let session = if host {
+            SessionHandle::go_online(code, options, event_tx)
+        } else {
+            SessionHandle::connect_with_code(code, options, event_tx)
+        };
+        Person {
+            name,
+            tor,
+            session,
+            events,
+            paths: None,
+            silent: false,
+            start,
+        }
+    };
+    let mut host = person("host", host_tor, PathPolicy::Allow, true);
+    // The joiner does not wait for the host to be announced.
+    let mut joiner = person("joiner", joiner_tor, paths, false);
+    let sas = |event| match event {
+        SessionEvent::Sas(sas) => Some(sas),
+        _ => None,
+    };
+    let (a, b) = tokio::join!(host.next(MINUTES, sas), joiner.next(MINUTES, sas));
+    assert!(a.expect("host SAS").ct_eq(&b.expect("joiner SAS")));
+    let confirmed = |event| matches!(event, SessionEvent::PeerSasConfirmed).then_some(());
+    host.session.confirm_sas().expect("confirm");
+    joiner.session.confirm_sas().expect("confirm");
+    let (a, b) = tokio::join!(
+        host.next(MINUTES, confirmed),
+        joiner.next(MINUTES, confirmed)
+    );
+    a.and(b).expect("confirmations");
+    (host, joiner)
+}
+
+/// `count` messages each way; returns the round-trip times.
+async fn talk(
+    host: &mut Person,
+    joiner: &mut Person,
+    topic: &str,
+    count: u32,
+) -> Result<Vec<Duration>, String> {
+    let mut times = Vec::new();
+    for turn in 0..count {
+        let text = format!("{topic} {turn}");
+        let sent = Instant::now();
+        host.session
+            .send_chat(text.as_str())
+            .map_err(|e| e.to_string())?;
+        joiner.hears(&text).await?;
+        joiner
+            .session
+            .send_chat(text.as_str())
+            .map_err(|e| e.to_string())?;
+        host.hears(&text).await?;
+        times.push(sent.elapsed());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(times)
+}
+
+fn report(what: &str, times: &mut [Duration]) {
+    times.sort_unstable();
+    println!(
+        "    {what}: round trip median {:.0} ms, worst {:.0} ms ({} samples)",
+        times[times.len() / 2].as_secs_f64() * 1e3,
+        times[times.len() - 1].as_secs_f64() * 1e3,
+        times.len()
+    );
+}
+
+/// Relays of each circuit the joiner opened towards the host.
+fn circuits(joiner: &Person) -> Vec<Vec<usize>> {
+    joiner
+        .tor
+        .circuits()
+        .iter()
+        .map(|circuit| circuit.iter().map(|hop| relay_number(hop)).collect())
+        .collect()
+}
+
+/// Bytes sent so far by this process to the relays.
+fn bytes_sent() -> u64 {
+    let output = Command::new("ss")
+        .args(["-tinpHO", "state", "established"])
+        .output();
+    let text = String::from_utf8(output.expect("ss").stdout).expect("text");
+    let own = format!("pid={},", std::process::id());
+    text.lines()
+        .filter(|line| line.contains(&own))
+        .filter_map(|line| line.split("bytes_sent:").nth(1))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(|number| number.parse::<u64>().expect("bytes"))
+        .sum()
+}
+
+/// Average bytes per second sent to the relays during `seconds`.
+async fn rate_over(seconds: u64) -> f64 {
+    let before = bytes_sent();
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    (bytes_sent() - before) as f64 / started.elapsed().as_secs_f64()
+}
+
+// ---- tests ----------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_only_session_over_a_single_circuit() {
+    let (mut host, mut joiner) = meet(MetronomeGear::Balanced, PathPolicy::Allow).await;
+    assert!(host.paths.is_none() && joiner.paths.is_none());
+    let mut times = talk(&mut host, &mut joiner, "ciao", 20)
+        .await
+        .expect("chat");
+    report("one path", &mut times);
+    // The onion service has been stopped long before: the conversation must
+    // survive for a while without it.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    talk(&mut host, &mut joiner, "ancora qui", 1)
+        .await
+        .expect("chat");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_over_three_circuits() {
+    let (mut host, mut joiner) = meet(MetronomeGear::Balanced, PathPolicy::Request).await;
+    for person in [&host, &joiner] {
+        assert_eq!(person.paths.map(|paths| paths.live()), Some(3));
+    }
+    let circuits = circuits(&joiner);
+    println!("    relays of the joiner's circuits: {circuits:?}");
+    assert!(circuits.len() >= 3);
+    let guards: BTreeSet<_> = circuits.iter().map(|circuit| circuit[0]).collect();
+    assert_eq!(guards.len(), 1, "one guard sees all the paths");
+    let distinct: BTreeSet<_> = circuits.iter().map(|circuit| &circuit[1..]).collect();
+    assert_eq!(distinct.len(), circuits.len(), "the circuits are different");
+    let mut times = talk(&mut host, &mut joiner, "ciao", 20)
+        .await
+        .expect("chat");
+    report("three paths", &mut times);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    talk(&mut host, &mut joiner, "ancora qui", 1)
+        .await
+        .expect("chat");
+    assert_eq!(host.paths.map(|paths| paths.live()), Some(3));
+
+    let text = "Una riga di testo che viaggia in tre pezzi.\n".repeat(6_000);
+    let payload = Arc::new(SecretVec::from_slice(text.as_bytes()).expect("memory"));
+    let started = Instant::now();
+    host.session
+        .send_file("nota.txt", CdrKind::Text, payload)
+        .expect("send");
+    let received = joiner
+        .next(MINUTES, |event| match event {
+            SessionEvent::File {
+                payload, persisted, ..
+            } => {
+                let _ = persisted.send(());
+                Some(payload)
+            }
+            _ => None,
+        })
+        .await
+        .expect("file");
+    assert!(received.as_slice() == text.as_bytes());
+    println!("    {} bytes in {:.1?}", text.len(), started.elapsed());
+
+    host.session.panic().expect("panic");
+    tokio::time::sleep(phantom_app::tui::PANIC_FLUSH_DELAY).await;
+    host.session.abort();
+    joiner
+        .next(Duration::from_secs(20), |event| {
+            matches!(event, SessionEvent::PeerPanic).then_some(())
+        })
+        .await
+        .expect("emergency wipe");
+}
+
+/// The slow gear, where the last piece of a cell used to wait for the next
+/// tick: the emergency wipe must leave before the process ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_emergency_wipe_leaves_at_once_at_the_slow_gear() {
+    let (mut host, mut joiner) = meet(MetronomeGear::Stealth, PathPolicy::Allow).await;
+    let mut times = talk(&mut host, &mut joiner, "piano", 10)
+        .await
+        .expect("chat");
+    report("one path, slow gear", &mut times);
+    let started = Instant::now();
+    host.session.panic().expect("panic");
+    joiner
+        .next(Duration::from_secs(20), |event| {
+            matches!(event, SessionEvent::PeerPanic).then_some(())
+        })
+        .await
+        .expect("emergency wipe");
+    println!("    wipe delivered in {:.0?}", started.elapsed());
+}
+
+/// Breaks a relay of one path only. Which relays the host's half of the
+/// other circuits uses is unknown, so a session may lose two paths: then it
+/// must end, or say that nothing arrives, and the test tries again.
+async fn break_one_path(how: fn(usize) -> Broken) {
+    for attempt in 1..=6 {
+        println!("--- attempt {attempt}");
+        let (mut host, mut joiner) = meet(MetronomeGear::Balanced, PathPolicy::Request).await;
+        let mut times = talk(&mut host, &mut joiner, "prima", 5)
+            .await
+            .expect("chat");
+        report("before", &mut times);
+        let circuits = circuits(&joiner);
+        let mut uses: BTreeMap<usize, u32> = BTreeMap::new();
+        for relay in circuits.iter().flatten() {
+            *uses.entry(*relay).or_default() += 1;
+        }
+        // The rendezvous point if possible: it is the last relay.
+        let Some(victim) = circuits
+            .iter()
+            .flat_map(|circuit| circuit.iter().rev())
+            .find(|relay| uses[relay] == 1)
+            .copied()
+        else {
+            continue;
+        };
+        println!("    circuits {circuits:?}: breaking relay {victim}");
+        let broken = how(victim);
+        let result = async {
+            // Talk without pausing while the path is being lost.
+            let started = Instant::now();
+            let mut times = Vec::new();
+            while joiner.paths.map(|p| p.live()) == Some(3)
+                || host.paths.map(|p| p.live()) == Some(3)
+            {
+                times.extend(talk(&mut host, &mut joiner, "durante", 5).await?);
+                if started.elapsed() > Duration::from_secs(150) {
+                    return Err("the loss was never noticed".to_owned());
+                }
+            }
+            println!("    loss reported after {:.1?}", started.elapsed());
+            report("while losing a path", &mut times);
+            let mut times = talk(&mut host, &mut joiner, "dopo", 20).await?;
+            report("on two paths", &mut times);
+            Ok::<_, String>(())
+        }
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|reason| reason == "event timeout")
+        {
+            for person in [&mut host, &mut joiner] {
+                if !person.silent {
+                    person
+                        .next(Duration::from_secs(60), |event| {
+                            matches!(event, SessionEvent::Silence(true)).then_some(())
+                        })
+                        .await
+                        .expect("a conversation that stops must be reported");
+                }
+            }
+            println!("    both people know that the connection stopped");
+        }
+        drop(broken);
+        match result {
+            Ok(()) => {
+                for person in [&host, &joiner] {
+                    let paths = person.paths.expect("paths");
+                    assert_eq!((paths.live(), paths.altered), (2, [false; 3]));
+                }
+                return;
+            }
+            Err(reason) => {
+                println!("    the relay served more than one path: {reason}");
+                assert_ne!(reason, "the loss was never noticed");
+            }
+        }
+    }
+    panic!("no attempt broke exactly one path");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_dies_and_the_conversation_goes_on() {
+    break_one_path(Broken::killed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_freezes_and_the_conversation_goes_on() {
+    break_one_path(Broken::frozen).await;
+}
+
+/// All the paths of the joiner enter Tor through one guard. When it stops
+/// without falling nobody can talk: both people are told, and the
+/// conversation goes on when it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guard_that_freezes_is_reported_and_the_conversation_restarts() {
+    for policy in [PathPolicy::Allow, PathPolicy::Request] {
+        let (mut host, mut joiner) = meet(MetronomeGear::Balanced, policy).await;
+        talk(&mut host, &mut joiner, "prima", 5)
+            .await
+            .expect("chat");
+        let guard = circuits(&joiner)[0][0];
+        let before = joiner.paths;
+        let frozen = Broken::frozen(guard);
+        let started = Instant::now();
+        for (broken, wanted) in [(Some(frozen), true), (None, false)] {
+            for person in [&mut host, &mut joiner] {
+                person
+                    .next(Duration::from_secs(60), |event| match event {
+                        SessionEvent::Silence(now) => (now == wanted).then_some(()),
+                        _ => None,
+                    })
+                    .await
+                    .expect("the person must be told");
+            }
+            println!("    silence {wanted} after {:.1?}", started.elapsed());
+            drop(broken);
+        }
+        let mut times = talk(&mut host, &mut joiner, "dopo", 10)
+            .await
+            .expect("chat");
+        report("after the stop", &mut times);
+        assert_eq!(joiner.paths, before, "no path was given up");
+    }
+}
+
+/// What the local network sees: session and background noise must weigh the
+/// same, with one path and with three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noise_and_session_have_the_same_volume() {
+    let gear = MetronomeGear::Balanced;
+    let mut rates = Vec::new();
+    for (policy, lanes) in [(PathPolicy::Allow, 1u8), (PathPolicy::Request, 3)] {
+        let (host, joiner) = meet(gear, policy).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Both people are in this process.
+        let session = rate_over(30).await / 2.0;
+        drop((host, joiner));
+        tokio::time::sleep(Duration::from_secs(8)).await;
+
+        let cover = CoverTraffic::start_with(provider().await, gear, lanes);
+        let started = Instant::now();
+        while cover.status() != CoverStatus::Established {
+            assert!(started.elapsed() < MINUTES, "no loop");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let noise = rate_over(30).await;
+        println!(
+            "    {lanes} path(s): session {:.1} KiB/s, noise {:.1} KiB/s, difference {:+.2}%",
+            session / 1024.0,
+            noise / 1024.0,
+            (noise / session - 1.0) * 100.0
+        );
+        rates.push((session, noise));
+        drop(cover);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    for (session, noise) in &rates {
+        assert!((noise / session - 1.0).abs() < 0.03, "{rates:?}");
+    }
+    let ratio = rates[1].0 / rates[0].0;
+    println!("    three paths cost {ratio:.2} times one");
+    assert!((ratio - 3.0).abs() < 0.1);
+}

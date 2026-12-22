@@ -55,9 +55,11 @@ arti-client = { version = "0.48", default-features = false, features = [
     "restricted-discovery",
     "bridge-client",
     "pt-client",
+    "vanguards",
     "tokio",
     "rustls",
 ] }
+tor-proto = "0.48"
 tor-rtcompat = { version = "0.48", features = ["tokio", "rustls"] }
 tor-hsservice = "0.48"
 tor-hscrypto = "0.48"

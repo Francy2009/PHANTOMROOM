@@ -5,6 +5,8 @@
 //! * high-entropy ten-word room codes ([`code`]);
 //! * adaptive BLAKE3 proof-of-work ([`pow`]);
 //! * authenticated Shamir 2-of-3 secret sharing ([`shamir`]);
+//! * per-cell 2-of-3 sharing and authentication of the multi-path tunnel
+//!   ([`multipath`]);
 //! * hybrid X25519 + ML-KEM-768 handshake and SAS derivation ([`handshake`]);
 //! * continuous post-quantum double ratchet for 4096-byte cells
 //!   ([`pq_ratchet`]).
@@ -19,6 +21,7 @@ mod pq;
 
 pub mod code;
 pub mod handshake;
+pub mod multipath;
 pub mod pow;
 pub mod pq_ratchet;
 pub mod shamir;

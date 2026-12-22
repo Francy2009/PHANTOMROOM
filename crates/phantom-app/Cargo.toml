@@ -11,6 +11,10 @@ description = "Terminal app (phantom) and CPU-only iced GUI (tiny-skia) for PHAN
 [lints]
 workspace = true
 
+[features]
+# Tests only, see phantom-net.
+test-network = ["phantom-net/test-network"]
+
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
@@ -43,3 +47,4 @@ path = "src/bin/phantom.rs"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+async-trait.workspace = true

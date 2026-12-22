@@ -44,18 +44,14 @@ const AAD_DESCRIPTOR: &[u8] = b"phantomroom-descriptor-v1";
 /// polynomial, which is irreducible.
 const GF_POLY: u8 = 0x1b;
 
-/// Multiplies two GF(256) elements (Russian peasant, constant 8 rounds).
+/// Multiplies two GF(256) elements (Russian peasant, constant 8 rounds, no
+/// branch that depends on the operands).
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut product = 0u8;
     for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let high = a & 0x80;
-        a <<= 1;
-        if high != 0 {
-            a ^= GF_POLY;
-        }
+        product ^= a & 0u8.wrapping_sub(b & 1);
+        let carry = 0u8.wrapping_sub(a >> 7);
+        a = (a << 1) ^ (GF_POLY & carry);
         b >>= 1;
     }
     product
@@ -80,17 +76,49 @@ fn gf_inv(value: u8) -> Option<u8> {
     Some(result)
 }
 
-/// Lagrange interpolation at `x = 0` from two points.
-fn interpolate_at_zero(x_a: u8, y_a: u8, x_b: u8, y_b: u8) -> Option<u8> {
-    if x_a == x_b {
+/// Lagrange weights at `x = 0` for the points `x_a` and `x_b`.
+fn weights_at_zero(x_a: u8, x_b: u8) -> Option<(u8, u8)> {
+    // l_a(0) = x_b / (x_b - x_a), l_b(0) = x_a / (x_a - x_b); in GF(2^n)
+    // subtraction is XOR. Equal points have no inverse.
+    let denominator = gf_inv(x_a ^ x_b)?;
+    Some((gf_mul(x_b, denominator), gf_mul(x_a, denominator)))
+}
+
+/// Shares `secret` among the points `1..=SHARE_COUNT`, any two of which
+/// recover it. The values do not include the x coordinate.
+///
+/// Every byte gets its own slope, uniform over the whole field *including
+/// zero* (RUSTSEC-2024-0398), so a single share is independent of `secret`.
+pub(crate) fn deal(secret: &[u8]) -> [Vec<u8>; SHARE_COUNT] {
+    let mut slopes = Zeroizing::new(vec![0u8; secret.len()]);
+    rand::rng().fill(&mut slopes[..]);
+    std::array::from_fn(|index| {
+        let x = share_point(index);
+        secret
+            .iter()
+            .zip(slopes.iter())
+            .map(|(byte, slope)| byte ^ gf_mul(*slope, x))
+            .collect()
+    })
+}
+
+/// Recovers what [`deal`] shared from the values at two distinct points.
+pub(crate) fn interpolate(x_a: u8, a: &[u8], x_b: u8, b: &[u8]) -> Option<Vec<u8>> {
+    if a.len() != b.len() {
         return None;
     }
-    // l_a(0) = x_b / (x_b - x_a), l_b(0) = x_a / (x_a - x_b); in GF(2^n)
-    // subtraction is XOR.
-    let denominator = gf_inv(x_a ^ x_b)?;
-    let weight_a = gf_mul(x_b, denominator);
-    let weight_b = gf_mul(x_a, denominator);
-    Some(gf_mul(y_a, weight_a) ^ gf_mul(y_b, weight_b))
+    let (weight_a, weight_b) = weights_at_zero(x_a, x_b)?;
+    Some(
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| gf_mul(*a, weight_a) ^ gf_mul(*b, weight_b))
+            .collect(),
+    )
+}
+
+/// x coordinate of share `index`. Never 0, which would be the secret itself.
+pub(crate) const fn share_point(index: usize) -> u8 {
+    index as u8 + 1
 }
 
 /// Splits an encrypted descriptor into three authenticated Shamir shares.
@@ -105,29 +133,17 @@ pub fn split(descriptor: &[u8], pake_secret: &[u8; 32]) -> Result<Vec<Vec<u8>>, 
         return Err(ShamirError::ShareTooLarge);
     }
 
-    // Degree-(THRESHOLD-1) polynomial per byte: the secret is the constant term
-    // and every other coefficient is uniform over the whole field, including
-    // zero (RUSTSEC-2024-0398).
-    let mut coefficients = vec![0u8; payload.len()];
-    let mut shares = vec![vec![0u8; payload.len() + 1]; SHARE_COUNT];
-    let mut rng = rand::rng();
-    for (index, share) in shares.iter_mut().enumerate() {
-        // x coordinates start at 1: x = 0 would reveal the secret itself.
-        share[0] = u8::try_from(index + 1).map_err(|_| ShamirError::MalformedShare)?;
-    }
-
-    for (offset, secret_byte) in payload.iter().copied().enumerate() {
-        rng.fill(&mut coefficients[..]);
-        // Leading coefficient may legitimately be zero; that is the fix.
-        let slope = coefficients[0];
-        for share in &mut shares {
-            let x = share[0];
-            share[offset + 1] = secret_byte ^ gf_mul(slope, x);
-        }
-    }
-
+    let shares = deal(&payload)
+        .into_iter()
+        .enumerate()
+        .map(|(index, values)| {
+            let mut share = Vec::with_capacity(values.len() + 1);
+            share.push(share_point(index));
+            share.extend_from_slice(&values);
+            share
+        })
+        .collect();
     payload.zeroize();
-    coefficients.zeroize();
     Ok(shares)
 }
 
@@ -179,14 +195,7 @@ pub fn recover(
 fn combine(share_a: &[u8], share_b: &[u8]) -> Option<Vec<u8>> {
     let (x_a, values_a) = share_a.split_first()?;
     let (x_b, values_b) = share_b.split_first()?;
-    if x_a == x_b || values_a.len() != values_b.len() {
-        return None;
-    }
-    let mut payload = Vec::with_capacity(values_a.len());
-    for (byte_a, byte_b) in values_a.iter().zip(values_b) {
-        payload.push(interpolate_at_zero(*x_a, *byte_a, *x_b, *byte_b)?);
-    }
-    Some(payload)
+    interpolate(*x_a, values_a, *x_b, values_b)
 }
 
 /// Reconstructs a UTF-8 `.onion` descriptor from any two valid shares.
@@ -329,7 +338,8 @@ mod tests {
         let s = 0x5Au8;
         let y_a = s ^ gf_mul(3, 1);
         let y_b = s ^ gf_mul(3, 2);
-        assert_eq!(interpolate_at_zero(1, y_a, 2, y_b), Some(s));
-        assert_eq!(interpolate_at_zero(1, y_a, 1, y_b), None);
+        assert_eq!(interpolate(1, &[y_a], 2, &[y_b]), Some(vec![s]));
+        assert_eq!(interpolate(1, &[y_a], 1, &[y_b]), None);
+        assert_eq!(interpolate(1, &[y_a], 2, &[y_b, 0]), None);
     }
 }

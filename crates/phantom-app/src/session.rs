@@ -18,6 +18,7 @@ use phantom_crypto::handshake::{
     handshake_responder_finish, handshake_responder_respond, HandshakeError, HandshakeInit,
     HandshakeResp, HandshakeReveal, HandshakeSecrets, SasCode,
 };
+use phantom_crypto::multipath::{LinkKeys, PathPolicy, Side, PATHS, PATH_THRESHOLD};
 use phantom_crypto::pq_ratchet::{
     RatchetCell, CELL_CHAT_MSG, CELL_FILE_OFFER, CELL_PANIC_WIPE, CELL_SAS_CONFIRM,
 };
@@ -26,11 +27,13 @@ use phantom_crypto::RatchetCheckpoint;
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
 use phantom_net::file_transfer::peer_stream;
+use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
     is_valid_mailbox_host, onion_address_from_seed, validate_mailbox_endpoints, ArtiTorProvider,
-    DecoyPeerActor, FileTransfer, IsochronousTunnel, MailboxEndpoint, MetronomeGear, NetError,
-    QuorumConfig, QuorumRendezvous, RoutingTransportProvider, TransportProvider, TunnelConfig,
-    TunnelReceiver, TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
+    BoxedPath, DecoyPeerActor, FileTransfer, IsochronousTunnel, MailboxEndpoint, MetronomeGear,
+    MultipathTunnel, NetError, PathAcceptor, PathDialer, PathStatus, QuorumConfig,
+    QuorumRendezvous, RoutingTransportProvider, TransportProvider, TunnelConfig, TunnelReceiver,
+    TunnelRole, TunnelSender, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -118,6 +121,15 @@ pub enum SessionEvent {
     ServiceRetired,
     /// Nobody authenticated within [`CODE_TTL`]: the code is no longer valid.
     CodeExpired,
+    /// The session runs over several paths: sent before [`SessionEvent::Sas`]
+    /// and again whenever a path is lost.
+    Paths(PathStatus),
+    /// This side asked for several paths and the peer does not allow it: the
+    /// session goes on over a single one.
+    PathsDeclined,
+    /// `true`: nothing has arrived for [`phantom_net::SILENCE_ALERT`], so what is written
+    /// may not be arriving either. `false`: the connection is back.
+    Silence(bool),
     /// Remote peer requested an emergency wipe.
     PeerPanic,
     /// Non-fatal session notice.
@@ -144,6 +156,25 @@ pub enum ProgressStep {
         /// Maximum number of attempts.
         of: u32,
     },
+    /// The peer is authenticated; the additional paths are being opened.
+    OpeningPaths {
+        /// Paths open so far, the first one included.
+        open: usize,
+        /// Paths wanted.
+        of: usize,
+    },
+}
+
+/// Options of a code-only Tor session.
+#[derive(Clone)]
+pub struct OnlineOptions {
+    /// Metronome gear.
+    pub gear: MetronomeGear,
+    /// Reuses an already bootstrapped Tor client (same guard as the cover
+    /// traffic); `None` boots a fresh one.
+    pub shared: Option<Arc<ArtiTorProvider>>,
+    /// Whether to run over several paths (see [`phantom_net::multipath`]).
+    pub paths: PathPolicy,
 }
 
 /// Maximum time the host waits for its descriptor before announcing anyway.
@@ -157,6 +188,10 @@ pub const JOIN_ATTEMPTS: u32 = 8;
 
 /// Pause between two lookup attempts of a code-only joiner.
 pub const JOIN_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// Delay before a lost path is reported: when a conversation ends all the
+/// paths close within moments, and that is not worth a warning.
+const PATH_REPORT_DELAY: Duration = Duration::from_secs(1);
 
 /// Prefix of the Tor join string.
 pub const TOR_JOIN_PREFIX: &str = "PHANTOM1";
@@ -486,22 +521,17 @@ impl SessionHandle {
     ///
     /// The code expires after [`CODE_TTL`] without an authenticated peer, and
     /// the service is one-shot: it is stopped and its identity removed from
-    /// the RAM keystore as soon as one peer completes the handshake.
-    ///
-    /// `shared` reuses an already bootstrapped Tor client (same guard as the
-    /// cover traffic); `None` boots a fresh one.
+    /// the RAM keystore as soon as one peer completes the handshake and, if
+    /// both sides want several paths, those are open.
     #[must_use]
     pub fn go_online(
         code: RoomCode,
-        gear: MetronomeGear,
-        shared: Option<Arc<ArtiTorProvider>>,
+        options: OnlineOptions,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
         let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) =
-                online_host_task(code, gear, shared, event_tx.clone(), channels).await
-            {
+            if let Err(error) = online_host_task(code, options, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
@@ -516,20 +546,15 @@ impl SessionHandle {
     }
 
     /// Connects on Tor to the person who went online with `code`.
-    ///
-    /// `shared` reuses an already bootstrapped Tor client; `None` boots one.
     #[must_use]
     pub fn connect_with_code(
         code: RoomCode,
-        gear: MetronomeGear,
-        shared: Option<Arc<ArtiTorProvider>>,
+        options: OnlineOptions,
         event_tx: mpsc::Sender<SessionEvent>,
     ) -> Self {
         let (command_tx, control_tx, panic_tx, channels) = session_channels();
         let handle = tokio::spawn(async move {
-            if let Err(error) =
-                online_join_task(code, gear, shared, event_tx.clone(), channels).await
-            {
+            if let Err(error) = online_join_task(code, options, event_tx.clone(), channels).await {
                 let _ = event_tx.send(SessionEvent::Closed(error.to_string())).await;
             }
         });
@@ -737,16 +762,15 @@ impl Drop for RetiredService {
 
 async fn online_host_task(
     code: RoomCode,
-    gear: MetronomeGear,
-    shared: Option<Arc<ArtiTorProvider>>,
+    options: OnlineOptions,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut channels: SessionChannels,
+    channels: SessionChannels,
 ) -> Result<(), SessionError> {
     // The code is valid for `CODE_TTL` from the moment it was created,
     // Tor bootstrap and publication included.
     let deadline = tokio::time::Instant::now() + CODE_TTL;
     let stretched = stretch_code(code).await?;
-    let provider = tor_provider(shared, &event_tx).await?;
+    let provider = tor_provider(options.shared, &event_tx).await?;
     let _ = event_tx
         .send(SessionEvent::Progress(ProgressStep::Publishing))
         .await;
@@ -763,76 +787,238 @@ async fn online_host_task(
         nickname,
     };
     service.wait_for_address().await?;
-
-    let published_by = tokio::time::Instant::now() + ONLINE_PUBLISH_TIMEOUT;
-    while !service.is_reachable() {
-        if tokio::time::Instant::now() >= published_by {
-            let _ = event_tx
-                .send(SessionEvent::Progress(ProgressStep::PublishingSlow))
-                .await;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    let _ = event_tx.send(SessionEvent::Online).await;
-
-    // Accept until one peer completes the authenticated handshake, the code
-    // expires, or too many unauthenticated attempts were rejected.
-    let mut rejected = 0u32;
-    let (stream, secrets) = loop {
-        let accepted = tokio::time::timeout_at(deadline, service.accept()).await;
-        let Ok(next) = accepted else {
-            let _ = event_tx.send(SessionEvent::CodeExpired).await;
-            return Ok(());
-        };
-        let Some(mut stream) = next else {
-            return Err(SessionError::Closed);
-        };
-        let _ = event_tx.send(SessionEvent::PeerConnected).await;
-        match authenticate(&mut stream, &k_pake, TunnelRole::Initiator).await {
-            Ok(secrets) => break (stream, secrets),
-            Err(
-                error @ (SessionError::Handshake(_)
-                | SessionError::HandshakeTimeout
-                | SessionError::Codec
-                | SessionError::Io(_)),
-            ) => {
-                rejected = rejected.saturating_add(1);
-                let _ = event_tx
-                    .send(SessionEvent::PeerRejected(error.to_string()))
-                    .await;
-                if rejected >= MAX_REJECTED_CONNECTIONS {
-                    return Err(SessionError::Closed);
-                }
-            }
-            Err(error) => return Err(error),
-        }
+    let host = OnlineHost {
+        k_pake,
+        gear: options.gear,
+        paths: options.paths,
+        deadline,
     };
-    // One-shot: once a peer is authenticated nobody else may even find the
-    // service. Stop it and wipe its identity before the conversation starts.
-    drop(service);
-    drop(retired);
-    let _ = event_tx.send(SessionEvent::ServiceRetired).await;
-    run_authenticated(
-        stream,
-        secrets,
-        gear,
-        TunnelRole::Initiator,
-        &event_tx,
-        &mut channels,
+    host.run(
+        service,
+        phantom_net::tor_engine::OnionService::is_reachable,
+        move || drop(retired),
+        event_tx,
+        channels,
     )
     .await
 }
 
+/// A code-only host whose service exists: everything after Tor.
+struct OnlineHost {
+    k_pake: Zeroizing<[u8; 32]>,
+    gear: MetronomeGear,
+    paths: PathPolicy,
+    /// When the code expires.
+    deadline: tokio::time::Instant,
+}
+
+impl OnlineHost {
+    /// Waits for the peer, opens the paths, retires the service and runs the
+    /// session. `retire` removes the service's identity.
+    async fn run<S: PathAcceptor>(
+        self,
+        mut service: S,
+        reachable: impl Fn(&S) -> bool,
+        retire: impl FnOnce(),
+        event_tx: mpsc::Sender<SessionEvent>,
+        mut channels: SessionChannels,
+    ) -> Result<(), SessionError> {
+        let Some((stream, secrets)) = self.welcome(&mut service, reachable, &event_tx).await?
+        else {
+            let _ = event_tx.send(SessionEvent::CodeExpired).await;
+            return Ok(());
+        };
+        let link = open_link(
+            stream,
+            &secrets,
+            self.paths,
+            PathSource::Accept(&mut service),
+            &event_tx,
+        )
+        .await;
+        // One-shot: once a peer is authenticated nobody else may even find the
+        // service. Stop it and wipe its identity before the conversation
+        // starts (or if it cannot start).
+        drop(service);
+        retire();
+        let _ = event_tx.send(SessionEvent::ServiceRetired).await;
+        run_authenticated(
+            link?,
+            secrets,
+            self.gear,
+            TunnelRole::Initiator,
+            &event_tx,
+            &mut channels,
+        )
+        .await
+    }
+
+    /// Accepts until one peer completes the authenticated handshake, the code
+    /// expires (`None`) or too many unauthenticated attempts were rejected.
+    ///
+    /// Whoever already has the code may arrive before Tor reports the
+    /// service as published: connections are accepted from the first moment.
+    async fn welcome<S: PathAcceptor>(
+        &self,
+        service: &mut S,
+        reachable: impl Fn(&S) -> bool,
+        event_tx: &mpsc::Sender<SessionEvent>,
+    ) -> Result<Option<(BoxedPath, HandshakeSecrets)>, SessionError> {
+        let published_by = tokio::time::Instant::now() + ONLINE_PUBLISH_TIMEOUT;
+        let mut poll = tokio::time::interval(Duration::from_millis(500));
+        let mut announced = false;
+        let mut rejected = 0u32;
+        loop {
+            let next = tokio::select! {
+                () = tokio::time::sleep_until(self.deadline) => return Ok(None),
+                now = poll.tick(), if !announced => {
+                    let late = now >= published_by;
+                    if late {
+                        let _ = event_tx
+                            .send(SessionEvent::Progress(ProgressStep::PublishingSlow))
+                            .await;
+                    }
+                    if late || reachable(service) {
+                        announced = true;
+                        let _ = event_tx.send(SessionEvent::Online).await;
+                    }
+                    continue;
+                }
+                next = service.accept_path() => next,
+            };
+            let Some(mut stream) = next else {
+                return Err(SessionError::Closed);
+            };
+            let _ = event_tx.send(SessionEvent::PeerConnected).await;
+            match authenticate(&mut stream, &self.k_pake, TunnelRole::Initiator).await {
+                Ok(secrets) => return Ok(Some((stream, secrets))),
+                Err(
+                    error @ (SessionError::Handshake(_)
+                    | SessionError::HandshakeTimeout
+                    | SessionError::Codec
+                    | SessionError::Io(_)),
+                ) => {
+                    rejected = rejected.saturating_add(1);
+                    let _ = event_tx
+                        .send(SessionEvent::PeerRejected(error.to_string()))
+                        .await;
+                    if rejected >= MAX_REJECTED_CONNECTIONS {
+                        return Err(SessionError::Closed);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Where the additional paths of a session come from.
+enum PathSource<'a> {
+    /// The host's onion service.
+    Accept(&'a mut dyn PathAcceptor),
+    /// The joiner's connections to it.
+    Dial(&'a dyn PathDialer),
+}
+
+/// What the encrypted tunnel runs on.
+struct Link {
+    stream: BoxedPath,
+    /// Present when the session runs over several paths.
+    paths: Option<watch::Receiver<PathStatus>>,
+}
+
+impl Link {
+    fn single(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        Self {
+            stream: Box::new(stream),
+            paths: None,
+        }
+    }
+}
+
+/// Agrees with the authenticated peer on the number of paths and opens them.
+///
+/// Runs before the tunnel starts, so not a single cell of the conversation
+/// ever travels whole over one path. The paths are bound to `secrets`: the
+/// verification words, compared later, vouch for them too.
+async fn open_link(
+    mut first: BoxedPath,
+    secrets: &HandshakeSecrets,
+    policy: PathPolicy,
+    source: PathSource<'_>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) -> Result<Link, SessionError> {
+    let side = match source {
+        PathSource::Accept(_) => Side::Initiator,
+        PathSource::Dial(_) => Side::Responder,
+    };
+    let keys = LinkKeys::new(&secrets.root_key, side);
+    let agreement = negotiate(&mut first, &keys, policy).await?;
+    if !agreement.multipath {
+        if policy == PathPolicy::Request {
+            let _ = event_tx.send(SessionEvent::PathsDeclined).await;
+        }
+        return Ok(Link::single(first));
+    }
+    let progress = |open| {
+        // Best effort: the interface may be busy, the opening must not wait.
+        let _ = event_tx.try_send(SessionEvent::Progress(ProgressStep::OpeningPaths {
+            open,
+            of: PATHS,
+        }));
+    };
+    let paths = match source {
+        PathSource::Accept(acceptor) => {
+            open_as_host(first, &keys, &agreement, acceptor, OPEN_TIMEOUT, progress).await?
+        }
+        PathSource::Dial(dialer) => {
+            open_as_joiner(first, &keys, &agreement, dialer, OPEN_TIMEOUT, progress).await?
+        }
+    };
+    let (stream, status) = MultipathTunnel::spawn(paths);
+    Ok(Link {
+        stream: Box::new(stream),
+        paths: Some(status),
+    })
+}
+
+/// Reports lost paths until the session stops.
+async fn report_paths(
+    mut paths: watch::Receiver<PathStatus>,
+    mut shown: PathStatus,
+    mut stop: watch::Receiver<()>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) {
+    loop {
+        tokio::select! {
+            changed = paths.changed() => if changed.is_err() { return },
+            _ = stop.changed() => return,
+        }
+        // Altered data is reported at once, a loss only if the conversation
+        // outlives it.
+        if paths.borrow().altered == shown.altered {
+            tokio::select! {
+                () = tokio::time::sleep(PATH_REPORT_DELAY) => {}
+                _ = stop.changed() => return,
+            }
+        }
+        let now = *paths.borrow_and_update();
+        let survives = now.live() >= PATH_THRESHOLD || now.altered != shown.altered;
+        if now != shown && survives {
+            shown = now;
+            let _ = event_tx.send(SessionEvent::Paths(now)).await;
+        }
+    }
+}
+
 async fn online_join_task(
     code: RoomCode,
-    gear: MetronomeGear,
-    shared: Option<Arc<ArtiTorProvider>>,
+    options: OnlineOptions,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut channels: SessionChannels,
+    channels: SessionChannels,
 ) -> Result<(), SessionError> {
     let stretched = stretch_code(code).await?;
-    let provider = tor_provider(shared, &event_tx).await?;
+    let provider = tor_provider(options.shared, &event_tx).await?;
     let k_pake = stretched.pake_secret();
     let onion = onion_address_from_seed(stretched.onion_seed());
     drop(stretched);
@@ -859,9 +1045,34 @@ async fn online_join_task(
         }
     };
     let _ = event_tx.send(SessionEvent::PeerConnected).await;
-    run_session(
-        stream,
+    let dialer = provider.dialer(onion.as_str(), 80);
+    join_over(
+        Box::new(stream),
+        &dialer,
         k_pake,
+        options.gear,
+        options.paths,
+        event_tx,
+        channels,
+    )
+    .await
+}
+
+/// A code-only joiner that reached the host: everything after Tor.
+async fn join_over(
+    mut stream: BoxedPath,
+    dialer: &dyn PathDialer,
+    k_pake: Zeroizing<[u8; 32]>,
+    gear: MetronomeGear,
+    paths: PathPolicy,
+    event_tx: mpsc::Sender<SessionEvent>,
+    mut channels: SessionChannels,
+) -> Result<(), SessionError> {
+    let secrets = authenticate(&mut stream, &k_pake, TunnelRole::Responder).await?;
+    let link = open_link(stream, &secrets, paths, PathSource::Dial(dialer), &event_tx).await?;
+    run_authenticated(
+        link,
+        secrets,
         gear,
         TunnelRole::Responder,
         &event_tx,
@@ -1017,7 +1228,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let secrets = authenticate(&mut stream, &k_pake, role).await?;
-    run_authenticated(stream, secrets, gear, role, event_tx, channels).await
+    let link = Link::single(stream);
+    run_authenticated(link, secrets, gear, role, event_tx, channels).await
 }
 
 /// Runs the bounded hybrid handshake on `stream`.
@@ -1043,21 +1255,18 @@ where
 }
 
 /// Runs the SAS gate, tunnel and dispatcher after a successful handshake.
-async fn run_authenticated<S>(
-    stream: S,
+async fn run_authenticated(
+    link: Link,
     secrets: HandshakeSecrets,
     gear: MetronomeGear,
     role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
     channels: &mut SessionChannels,
-) -> Result<(), SessionError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) -> Result<(), SessionError> {
     let sas = secrets.sas;
     let root_key = *secrets.root_key;
     let (connection, tunnel_tasks) = IsochronousTunnel::spawn(
-        stream,
+        link.stream,
         root_key,
         role,
         TunnelConfig {
@@ -1067,6 +1276,14 @@ where
     );
     let (sender, receiver) = connection.split();
     let mut checkpoints = receiver.checkpoints();
+    let mut silence = receiver.silence();
+    let paths = link.paths.map(|paths| {
+        let now = *paths.borrow();
+        (paths, now)
+    });
+    if let Some((_, now)) = &paths {
+        let _ = event_tx.send(SessionEvent::Paths(*now)).await;
+    }
     let _ = event_tx.send(SessionEvent::Sas(sas)).await;
     let gate = SasGate::with_ledger(&root_key, role);
     let control_gate = gate.clone();
@@ -1075,6 +1292,8 @@ where
     let (stop_tx, stop_rx) = watch::channel(());
     let mut panic_stop = stop_rx.clone();
     let mut checkpoint_stop = stop_rx.clone();
+    let paths_stop = stop_rx.clone();
+    let mut silence_stop = stop_rx.clone();
     let mut control_stop = stop_rx;
     let result = tokio::join!(
         async {
@@ -1135,6 +1354,25 @@ where
                         let _ = event_tx.send(SessionEvent::Checkpoint(checkpoint)).await;
                     }
                     _ = checkpoint_stop.changed() => break,
+                }
+            }
+        },
+        async {
+            if let Some((paths, now)) = paths {
+                report_paths(paths, now, paths_stop, event_tx).await;
+            }
+        },
+        async {
+            loop {
+                tokio::select! {
+                    changed = silence.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let now = *silence.borrow_and_update();
+                        let _ = event_tx.send(SessionEvent::Silence(now)).await;
+                    }
+                    _ = silence_stop.changed() => break,
                 }
             }
         }
@@ -1829,3 +2067,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "session_paths_tests.rs"]
+mod paths_tests;

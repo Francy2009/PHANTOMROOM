@@ -25,10 +25,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use phantom_crypto::code::{word_index, words_with_prefix};
 use phantom_crypto::handshake::SasCode;
+use phantom_crypto::multipath::{PathPolicy, PATHS, PATH_THRESHOLD};
 use phantom_crypto::transcript::{digest_words, TranscriptFingerprint};
 use phantom_crypto::{RatchetCheckpoint, RoomCode};
 use phantom_mem::CageReport;
-use phantom_net::MetronomeGear;
+use phantom_net::{MetronomeGear, PathStatus, SILENCE_ALERT};
 use phantom_tripwire::{
     NusbDeviceSource, PanicTrigger, UsbDeviceSource, UsbGuard, USB_POLL_INTERVAL,
 };
@@ -41,7 +42,7 @@ use crate::app::{load_file, LoadedFile};
 use crate::app_state::{AppEvent, AppState, ChatParty, Screen};
 use crate::cover::CoverTraffic;
 use crate::observers::{Finding, Severity};
-use crate::session::{ProgressStep, SessionEvent, SessionHandle, CODE_TTL};
+use crate::session::{OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL};
 
 /// Words shown for a rotating-verification checkpoint.
 pub const CHECKPOINT_WORDS: usize = 3;
@@ -166,6 +167,14 @@ pub struct TuiApp {
     observer_watch: bool,
     /// Constant background noise (discreet mode).
     cover: Option<CoverTraffic>,
+    /// Ask for several paths (`--percorsi`).
+    multipath: bool,
+    /// Paths of the current session, when it uses several.
+    paths: Option<PathStatus>,
+    /// Asked for several paths, but the peer only allows one.
+    paths_declined: bool,
+    /// Nothing is arriving from the peer.
+    silent: bool,
 }
 
 impl TuiApp {
@@ -199,6 +208,10 @@ impl TuiApp {
             observers: Vec::new(),
             observer_watch: false,
             cover: None,
+            multipath: false,
+            paths: None,
+            paths_declined: false,
+            silent: false,
         })
     }
 
@@ -276,6 +289,51 @@ impl TuiApp {
         self.sent_files.contains(&id)
     }
 
+    /// Asks for conversations over several paths (`--percorsi`).
+    ///
+    /// Call it before [`TuiApp::enable_cover`], which imitates the volume.
+    pub fn enable_multipath(&mut self) {
+        self.multipath = !self.demo;
+    }
+
+    /// Conversations over several paths were requested.
+    #[must_use]
+    pub const fn multipath(&self) -> bool {
+        self.multipath
+    }
+
+    /// Paths of the current session, when it uses several.
+    #[must_use]
+    pub const fn paths(&self) -> Option<PathStatus> {
+        self.paths
+    }
+
+    /// Nothing is arriving from the peer.
+    #[must_use]
+    pub const fn silent(&self) -> bool {
+        self.silent
+    }
+
+    /// The peer does not allow several paths.
+    #[must_use]
+    pub const fn paths_declined(&self) -> bool {
+        self.paths_declined
+    }
+
+    /// What to answer to a peer that wants several paths.
+    #[must_use]
+    pub const fn path_policy(&self) -> PathPolicy {
+        if self.multipath {
+            PathPolicy::Request
+        } else if self.cover.is_some() {
+            // The noise imitates sessions over one path: three would stand
+            // out against it.
+            PathPolicy::Decline
+        } else {
+            PathPolicy::Allow
+        }
+    }
+
     /// Turns on constant background noise (`--rumore`).
     ///
     /// The slow gear becomes the default for both the noise and the
@@ -285,8 +343,22 @@ impl TuiApp {
         if self.demo || self.cover.is_some() {
             return;
         }
+        let lanes = if self.multipath { PATHS as u8 } else { 1 };
         self.state.set_gear(MetronomeGear::Stealth);
-        self.cover = Some(CoverTraffic::start(MetronomeGear::Stealth));
+        self.cover = Some(CoverTraffic::start(MetronomeGear::Stealth, lanes));
+    }
+
+    /// Tells the noise what the current session is sending.
+    fn balance_cover(&self) {
+        let Some(cover) = &self.cover else { return };
+        let gear = self.state.gear();
+        // The tunnel exists once the verification words do.
+        if self.state.sas().is_some() {
+            let live = self.paths.map_or(1, |paths| paths.live());
+            cover.accompany(gear, u8::try_from(live).unwrap_or(u8::MAX));
+        } else {
+            cover.idle(gear);
+        }
     }
 
     /// Background noise, when enabled.
@@ -793,6 +865,7 @@ impl TuiApp {
         if let Some(session) = &self.session {
             let _ = session.set_gear(gear);
         }
+        self.balance_cover();
         self.system(format!("Velocità impostata: {}", gear_label(gear)));
     }
 
@@ -919,18 +992,26 @@ impl TuiApp {
         // Reuse the Tor client of the background noise once it is ready.
         let shared = self.cover.as_ref().and_then(CoverTraffic::provider);
         self.invalidate_file_loads();
+        let options = OnlineOptions {
+            gear,
+            shared,
+            paths: self.path_policy(),
+        };
         let session = if self.demo {
             SessionHandle::decoy(code, gear, event_tx)
         } else if joining {
-            SessionHandle::connect_with_code(code, gear, shared, event_tx)
+            SessionHandle::connect_with_code(code, options, event_tx)
         } else {
-            SessionHandle::go_online(code, gear, shared, event_tx)
+            SessionHandle::go_online(code, options, event_tx)
         };
         self.code_deadline = (!joining && !self.demo).then(|| Instant::now() + CODE_TTL);
         self.service_retired = false;
         self.peer_duress = false;
         self.checkpoints.clear();
         self.fingerprint = None;
+        self.paths = None;
+        self.paths_declined = false;
+        self.silent = false;
         self.session = Some(session);
         self.session_rx = Some(event_rx);
         self.state.set_session_active(true);
@@ -988,12 +1069,13 @@ impl TuiApp {
         if let Some(session) = self.session.take() {
             session.abort();
         }
-        if let Some(cover) = &self.cover {
-            cover.resume(self.state.gear());
-        }
         self.session_rx = None;
         self.disarm_tripwire();
         self.state.reset_room();
+        self.paths = None;
+        self.paths_declined = false;
+        self.silent = false;
+        self.balance_cover();
         self.sent_files.clear();
         self.online = false;
         self.peer_connected = false;
@@ -1014,7 +1096,13 @@ impl TuiApp {
     /// Handles one session event.
     pub fn on_session_event(&mut self, event: SessionEvent) -> Flow {
         match event {
-            SessionEvent::Progress(step) => self.status = progress_label(step),
+            SessionEvent::Progress(step) => {
+                if matches!(step, ProgressStep::OpeningPaths { .. }) {
+                    // The peer is authenticated: the code cannot expire now.
+                    self.code_deadline = None;
+                }
+                self.status = progress_label(step);
+            }
             SessionEvent::Online => {
                 self.online = true;
                 self.status = "Sei online. Comunica il codice all'altra persona.".to_owned();
@@ -1050,6 +1138,29 @@ impl TuiApp {
                      e non scrivere nulla di compromettente.",
                 );
             }
+            SessionEvent::Paths(paths) => self.on_paths(paths),
+            SessionEvent::Silence(silent) => {
+                self.silent = silent;
+                if silent {
+                    self.system(format!(
+                        "⚠ Da {} secondi non arriva più niente: la rete è ferma o l'altra \
+                         persona non è più collegata. Quello che scrivi ora arriverà solo se la \
+                         connessione riparte.",
+                        SILENCE_ALERT.as_secs()
+                    ));
+                    self.status = "Attenzione: la connessione è ferma.".to_owned();
+                } else {
+                    self.system("La connessione è ripartita.");
+                    self.status = "La connessione è ripartita.".to_owned();
+                }
+            }
+            SessionEvent::PathsDeclined => {
+                self.paths_declined = true;
+                self.system(
+                    "L'altra persona non permette più percorsi (forse usa --rumore senza \
+                     --percorsi): questa conversazione ne usa uno solo.",
+                );
+            }
             SessionEvent::Transcript(fingerprint) => self.fingerprint = Some(fingerprint),
             SessionEvent::Checkpoint(checkpoint) => {
                 if self.checkpoints.back() != Some(&checkpoint) {
@@ -1060,12 +1171,10 @@ impl TuiApp {
                 }
             }
             SessionEvent::Sas(sas) => {
+                self.state.set_sas(sas);
                 // The real tunnel now sends at its own constant rate. Not
                 // earlier: while waiting for a peer the noise must go on.
-                if let Some(cover) = &self.cover {
-                    cover.pause();
-                }
-                self.state.set_sas(sas);
+                self.balance_cover();
                 self.status = "Confrontate le parole di verifica.".to_owned();
             }
             SessionEvent::PeerSasConfirmed => {
@@ -1117,6 +1226,34 @@ impl TuiApp {
             }
         }
         Flow::Continue
+    }
+
+    /// The session's paths are open, or one was lost.
+    fn on_paths(&mut self, paths: PathStatus) {
+        let before = self.paths.replace(paths);
+        self.balance_cover();
+        let Some(before) = before else {
+            return;
+        };
+        let live = paths.live();
+        let left = if live >= PATH_THRESHOLD {
+            format!(
+                "La conversazione continua sugli altri {live}, ma se ne cade un altro si \
+                 interrompe: per tornare a {PATHS} chiudi e ricomincia con un nuovo codice."
+            )
+        } else {
+            "Non ne restano abbastanza: la conversazione si interrompe.".to_owned()
+        };
+        if paths.altered != before.altered {
+            self.system(format!(
+                "ALLARME DI SICUREZZA: uno dei percorsi ha consegnato dati alterati ed è stato \
+                 chiuso. Nessun messaggio è stato modificato o letto. {left}"
+            ));
+            self.status = "Allarme: un percorso ha alterato i dati ed è stato chiuso.".to_owned();
+        } else if live < before.live() {
+            self.system(format!("⚠ Un percorso Tor è caduto. {left}"));
+            self.status = format!("Attenzione: {live} percorsi attivi su {PATHS}.");
+        }
     }
 
     /// The session channel closed without a `Closed` event.
@@ -1360,6 +1497,10 @@ fn progress_label(step: ProgressStep) -> String {
         ProgressStep::LookingForPeer { attempt, of } => {
             format!("Cerco la persona su Tor… (tentativo {attempt} di {of})")
         }
+        ProgressStep::OpeningPaths { open, of } => format!(
+            "Codice corretto. Apro percorsi separati attraverso Tor: {open} di {of}… può \
+             richiedere un paio di minuti."
+        ),
     }
 }
 

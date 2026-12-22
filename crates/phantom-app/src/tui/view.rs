@@ -22,6 +22,7 @@ use super::{
 use crate::app_state::{ChatParty, Screen};
 use crate::cover::CoverStatus;
 use crate::observers::Severity;
+use phantom_crypto::multipath::PATHS;
 use phantom_wasm_cdr::CdrKind;
 
 const ACCENT: Color = Color::Cyan;
@@ -161,14 +162,49 @@ fn badge(label: &str, good: bool) -> Span<'static> {
 }
 
 fn tor_badge(app: &TuiApp) -> Span<'static> {
-    let (label, color) = if app.state().screen() == Screen::Chat || app.is_online() {
-        ("● Tor connesso", OK)
+    let (label, color) = if app.silent() {
+        ("○ Connessione ferma".to_owned(), DANGER)
+    } else if let Some(paths) = app.paths() {
+        let live = paths.live();
+        if live == PATHS {
+            (format!("● Tor: {PATHS} percorsi"), OK)
+        } else {
+            (format!("◐ Tor: {live} percorsi su {PATHS}"), WARN)
+        }
+    } else if app.state().screen() == Screen::Chat || app.is_online() || app.peer_connected() {
+        ("● Tor connesso".to_owned(), OK)
     } else if app.state().session_active() {
-        ("◐ Tor in avvio", WARN)
+        ("◐ Tor in avvio".to_owned(), WARN)
     } else {
-        ("○ Tor spento", DIM)
+        ("○ Tor spento".to_owned(), DIM)
     };
     Span::styled(format!(" {label} "), Style::new().fg(color))
+}
+
+/// How the conversation travels, for the verification screen.
+fn paths_line(app: &TuiApp) -> Option<Line<'static>> {
+    let (text, color) = if let Some(paths) = app.paths() {
+        let live = paths.live();
+        if live == PATHS {
+            (
+                format!("Messaggi divisi su {PATHS} percorsi Tor: uno da solo non dice nulla."),
+                OK,
+            )
+        } else {
+            (
+                format!("Aperti solo {live} percorsi su {PATHS}: se ne cade uno si interrompe."),
+                WARN,
+            )
+        }
+    } else if app.paths_declined() {
+        (
+            "L'altra persona non permette più percorsi: ne usate uno solo.".to_owned(),
+            WARN,
+        )
+    } else {
+        return None;
+    };
+    Some(Line::from(Span::styled(text, Style::new().fg(color))).centered())
 }
 
 /// State of the constant background noise, when enabled.
@@ -313,7 +349,9 @@ fn panel(title: &str) -> Block<'static> {
 fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let warnings = observer_lines(app);
     // Each finding wraps to at most three lines in the 62-column panel.
-    let extra = u16::try_from(warnings.len().saturating_mul(3)).unwrap_or(u16::MAX);
+    let extra = u16::try_from(warnings.len().saturating_mul(3))
+        .unwrap_or(u16::MAX)
+        .saturating_add(if app.multipath() { 3 } else { 0 });
     let rect = centered(area, 64, 18u16.saturating_add(extra));
     let mut lines = vec![
         Line::from("Comunicazione effimera e cifrata, solo attraverso Tor.").centered(),
@@ -354,6 +392,13 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.push(Line::from(Span::styled(
             "Il tuo provider vede che usi Tor (non cosa dici). Per nasconderlo: phantom --ponti FILE",
             Style::new().fg(DIM),
+        )));
+        lines.push(Line::default());
+    }
+    if app.multipath() {
+        lines.push(Line::from(Span::styled(
+            format!("Ogni conversazione sarà divisa su {PATHS} percorsi Tor separati."),
+            Style::new().fg(OK),
         )));
         lines.push(Line::default());
     }
@@ -596,6 +641,7 @@ fn draw_verify(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(digits, Style::new().fg(ACCENT).bold())).centered());
+    lines.extend(paths_line(app));
     if app.observed() {
         lines.push(
             Line::from(Span::styled(
@@ -1056,12 +1102,58 @@ mod render_tests {
             ..Probe::default()
         };
         app.watch_observers(assess(&probe));
+        app.enable_multipath();
         let screen = render(&app);
+        assert!(screen.contains("divisa su 3 percorsi"), "{screen}");
         assert!(screen.contains("schermo osservato"), "{screen}");
         assert!(screen.contains("«script»"), "{screen}");
         assert!(screen.contains("X11"), "{screen}");
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }
+    }
+
+    #[tokio::test]
+    async fn verification_screen_and_header_show_the_paths() {
+        use phantom_crypto::handshake::SasCode;
+        use phantom_net::PathStatus;
+
+        use crate::session::SessionEvent;
+
+        let room = || {
+            let mut app = TuiApp::new(None, false).expect("app");
+            app.state.set_session_active(true);
+            app.state.set_screen(Screen::Room);
+            app
+        };
+        let sas = || SessionEvent::Sas(SasCode::new([0, 1, 2, 3, 4, 5], [0; 6]).expect("sas"));
+        let paths = |open| {
+            SessionEvent::Paths(PathStatus {
+                open,
+                ..PathStatus::default()
+            })
+        };
+        let mut app = room();
+        app.on_session_event(paths([true; 3]));
+        app.on_session_event(sas());
+        let screen = render(&app);
+        assert!(screen.contains("● Tor: 3 percorsi"), "{screen}");
+        assert!(screen.contains("divisi su 3 percorsi"), "{screen}");
+        assert!(screen.contains("coincidono"), "{screen}");
+        app.on_session_event(paths([true, false, true]));
+        let screen = render(&app);
+        assert!(screen.contains("◐ Tor: 2 percorsi su 3"), "{screen}");
+        assert!(screen.contains("solo 2 percorsi su 3"), "{screen}");
+        app.on_session_event(SessionEvent::Silence(true));
+        assert!(render(&app).contains("○ Connessione ferma"));
+        app.on_session_event(SessionEvent::Silence(false));
+        assert!(render(&app).contains("◐ Tor: 2 percorsi su 3"));
+
+        let mut app = room();
+        app.on_session_event(SessionEvent::PathsDeclined);
+        app.on_session_event(sas());
+        let screen = render(&app);
+        assert!(screen.contains("ne usate uno solo"), "{screen}");
+        assert!(screen.contains("● Tor connesso") || !screen.contains("percorsi su"));
     }
 }
