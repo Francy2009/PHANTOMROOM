@@ -43,7 +43,7 @@ use rows::RowIndex;
 
 use crate::app_state::{AppEvent, AppState, ChatParty, Delivery, Screen};
 use crate::cover::CoverTraffic;
-use crate::observers::{Finding, Severity};
+use crate::observers::{Finding, Severity, DISK_KEY};
 use crate::outgoing_file::{load_file, LoadedFile};
 use crate::session::{
     FileFailure, OnlineOptions, ProgressStep, SessionEvent, SessionHandle, Turn, CODE_TTL,
@@ -389,6 +389,12 @@ impl TuiApp {
         self.observers
             .iter()
             .any(|finding| finding.severity == Severity::Danger)
+    }
+
+    /// What is in RAM may end up on the disk.
+    #[must_use]
+    pub fn may_reach_disk(&self) -> bool {
+        self.observers.iter().any(|finding| finding.key == DISK_KEY)
     }
 
     /// Starts watching for observers with the result of a first scan (taken

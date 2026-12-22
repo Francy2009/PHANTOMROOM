@@ -246,7 +246,9 @@ fn badge(label: &str, good: bool) -> Span<'static> {
 }
 
 fn tor_badge(app: &TuiApp) -> Span<'static> {
-    let (label, color) = if app.silent() {
+    let (label, color) = if app.is_demo() {
+        ("○ Tor non usato".to_owned(), DIM)
+    } else if app.silent() {
         ("○ Connessione ferma".to_owned(), DANGER)
     } else if let Some(paths) = app.paths() {
         let live = paths.live();
@@ -324,21 +326,22 @@ fn observer_badge(app: &TuiApp) -> Span<'static> {
     } else if app.observers().is_empty() {
         badge("schermo", true)
     } else {
-        Span::styled(
-            format!(" ⚠ {} avvisi ", app.observers().len()),
-            Style::new().fg(WARN),
-        )
+        let label = match app.observers().len() {
+            1 => " ⚠ 1 avviso ".to_owned(),
+            count => format!(" ⚠ {count} avvisi "),
+        };
+        Span::styled(label, Style::new().fg(WARN))
     }
 }
 
-/// Lines describing what may watch this terminal (Home screen).
+/// Lines describing what may give the conversation away (Home screen).
 fn observer_lines(app: &TuiApp) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if app.observers().is_empty() {
         return lines;
     }
     lines.push(Line::from(Span::styled(
-        "Chi potrebbe vedere questo schermo:",
+        "Attenzione, su questo computer:",
         Style::new().bold(),
     )));
     for finding in app.observers() {
@@ -356,14 +359,10 @@ fn observer_lines(app: &TuiApp) -> Vec<Line<'static>> {
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let cage = app.cage().is_some_and(|cage| cage.fully_enforced());
-    let ram = app
-        .state()
-        .memory_tier()
-        .at_least(phantom_mem::MemorySecurityTier::MlockedGuarded);
     let mut badges = vec![
         tor_badge(app),
         bridge_badge(),
-        badge("RAM protetta", ram),
+        badge("solo in RAM", !app.may_reach_disk()),
         badge("kernel", cage),
         badge("USB", app.state().tripwire_armed()),
     ];
@@ -436,20 +435,16 @@ fn panel(title: &str) -> Block<'static> {
         .title_alignment(Alignment::Center)
 }
 
+/// What this program is and is not, before anybody relies on it.
+const DISCLAIMER: &str = "Progetto scientifico, così com'è e senza garanzie. Nessun \
+                          professionista ne ha controllato la sicurezza. Siamo contrari a ogni \
+                          uso illegale.";
+
 fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let warnings = observer_lines(app);
-    // Each finding wraps to at most three lines in the 62-column panel.
-    let extra = u16::try_from(warnings.len().saturating_mul(3))
-        .unwrap_or(u16::MAX)
-        .saturating_add(if app.multipath() { 3 } else { 0 });
-    let rect = centered(area, 64, 18u16.saturating_add(extra));
+    let dim = Style::new().fg(DIM);
     let mut lines = vec![
         Line::from("Comunicazione effimera e cifrata, solo attraverso Tor.").centered(),
-        Line::from(Span::styled(
-            "Niente su disco: chiudendo, tutto viene cancellato.",
-            Style::new().fg(DIM),
-        ))
-        .centered(),
+        Line::styled("Niente su disco: chiudendo, tutto viene cancellato.", dim).centered(),
         Line::default(),
     ];
     for (index, item) in MENU.iter().enumerate() {
@@ -461,43 +456,45 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             MenuItem::Connect => ("2  Connettiti", "scrivi il codice che ti hanno dato"),
             MenuItem::Quit => ("q  Esci", "cancella tutto e chiudi"),
         };
-        let selected = index == app.menu_index();
-        let style = if selected {
-            Style::new().fg(Color::Black).bg(ACCENT).bold()
+        let (pointer, style) = if index == app.menu_index() {
+            ("▶ ", Style::new().fg(Color::Black).bg(ACCENT).bold())
         } else {
-            Style::new().bold()
+            ("  ", Style::new().bold())
         };
-        let pointer = if selected { "▶ " } else { "  " };
         lines.push(Line::from(vec![
             Span::styled(pointer, Style::new().fg(ACCENT)),
-            Span::styled(format!(" {label:<16}"), style),
+            Span::styled(format!(" {label:<15}"), style),
+            Span::styled(format!("  {help}"), dim),
         ]));
-        lines.push(Line::from(Span::styled(
-            format!("      {help}"),
-            Style::new().fg(DIM),
-        )));
-        lines.push(Line::default());
     }
-    if phantom_net::pluggable::installed_bridges().is_none() && !app.is_demo() {
-        lines.push(Line::from(Span::styled(
-            "Il tuo provider vede che usi Tor (non cosa dici). Per nasconderlo: phantom --ponti FILE",
-            Style::new().fg(DIM),
-        )));
+    lines.extend([Line::default(), Line::from(DISCLAIMER)]);
+    // A small terminal leaves out what comes last.
+    let warnings = observer_lines(app);
+    if !warnings.is_empty() {
         lines.push(Line::default());
+        lines.extend(warnings);
     }
     if app.multipath() {
-        lines.push(Line::from(Span::styled(
-            format!("Ogni conversazione sarà divisa su {PATHS} percorsi Tor separati."),
-            Style::new().fg(OK),
-        )));
-        lines.push(Line::default());
+        let text = format!("Ogni conversazione sarà divisa su {PATHS} percorsi Tor separati.");
+        lines.extend([Line::default(), Line::styled(text, Style::new().fg(OK))]);
     }
-    lines.extend(warnings);
+    if phantom_net::pluggable::installed_bridges().is_none() && !app.is_demo() {
+        let text = "Il tuo provider vede che usi Tor (non cosa dici). Per nasconderlo: phantom \
+                    --ponti FILE";
+        lines.extend([Line::default(), Line::styled(text, dim)]);
+    }
+    let width = area.width.min(78);
+    let room = usize::from(width.saturating_sub(2));
+    let rows: usize = lines
+        .iter()
+        .map(|line| Rows::new(&line.to_string(), room).count())
+        .sum();
+    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX);
     frame.render_widget(
         Paragraph::new(lines)
             .block(panel("PHANTOMROOM"))
             .wrap(Wrap { trim: false }),
-        rect,
+        centered(area, width, height),
     );
 }
 
@@ -1287,6 +1284,31 @@ mod render_tests {
         assert!(screen.contains("schermo osservato"), "{screen}");
         assert!(screen.contains("«script»"), "{screen}");
         assert!(screen.contains("X11"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_small_home_page_shows_every_warning() {
+        use crate::observers::{assess, Probe};
+
+        let mut app = TuiApp::new(None, false).expect("app");
+        assert!(render_on(&mut app, 80, 24).contains("● solo in RAM"));
+        app.watch_observers(assess(&Probe {
+            may_reach_disk: true,
+            ..Probe::default()
+        }));
+        let screen = render_on(&mut app, 80, 24);
+        for shown in [
+            "○ solo in RAM",
+            "senza garanzie",
+            "contrari a ogni uso illegale.",
+            "sudo swapoff -a",
+            "--ponti FILE",
+        ] {
+            assert!(screen.contains(shown), "{shown}:\n{screen}");
+        }
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }

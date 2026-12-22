@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::RoomCode;
-use phantom_mem::{
-    active_memory_tier, MemorySecurityTier, RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES,
-};
+use phantom_mem::{RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES};
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
 use zeroize::{Zeroize, Zeroizing};
@@ -255,7 +253,6 @@ impl Drop for PreviewBuffer {
 /// UI state machine.
 pub struct AppState {
     screen: Screen,
-    memory_tier: MemorySecurityTier,
     room_code: Option<RoomCode>,
     join_input: Typed,
     /// The current room is a join (true) or a host (false).
@@ -282,7 +279,6 @@ impl AppState {
     pub fn new() -> Result<Self, phantom_mem::VaultError> {
         Ok(Self {
             screen: Screen::Home,
-            memory_tier: active_memory_tier(),
             room_code: None,
             join_input: Typed::new(MAX_CODE_INPUT_BYTES),
             joining: false,
@@ -324,12 +320,6 @@ impl AppState {
     /// Switches screen.
     pub fn set_screen(&mut self, screen: Screen) {
         self.screen = screen;
-    }
-
-    /// Active memory tier.
-    #[must_use]
-    pub const fn memory_tier(&self) -> MemorySecurityTier {
-        self.memory_tier
     }
 
     /// Generated room code.

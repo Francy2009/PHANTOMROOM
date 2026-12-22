@@ -16,7 +16,7 @@
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::atomic::{compiler_fence, AtomicU8, Ordering};
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use rand::rngs::SysRng;
 use rand::TryRng;
@@ -68,14 +68,6 @@ impl MemorySecurityTier {
             Self::GuardedHeap => 2,
         }
     }
-
-    const fn from_u8(value: u8) -> Self {
-        match value {
-            0 => Self::SecretMemfd,
-            1 => Self::MlockedGuarded,
-            _ => Self::GuardedHeap,
-        }
-    }
 }
 
 /// Fallback page size used when the OS page size cannot be queried.
@@ -87,60 +79,10 @@ pub const DEFAULT_MAX_SECRET_BYTES: usize = 256 * 1024 * 1024;
 /// Number of `PROT_NONE` guard pages placed before and after a secret mapping.
 pub const GUARD_PAGES_PER_SIDE: usize = 1;
 
-/// Tier of the most recent successful allocation.
-static ACTIVE_TIER: AtomicU8 = AtomicU8::new(MemorySecurityTier::GuardedHeap.as_u8());
-
 /// Test-only switch used to exercise the Tier 3 fallback on kernels where
 /// `memfd_secret` is available (and would otherwise bypass `mlock`).
 #[cfg(all(test, target_os = "linux"))]
 static DISABLE_TIER1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Returns the tier used by the most recent successful [`SecretVec`]
-/// allocation. The boot screen displays this value verbatim.
-#[must_use]
-pub fn active_memory_tier() -> MemorySecurityTier {
-    MemorySecurityTier::from_u8(ACTIVE_TIER.load(Ordering::Relaxed))
-}
-
-/// Raises the soft `RLIMIT_MEMLOCK` to the hard limit, best effort.
-///
-/// Containers and some distributions ship with an 8 MiB soft limit, which is
-/// smaller than the vault quota and would silently downgrade every secret to
-/// the unlocked tier. Raising the soft limit never exceeds the hard limit, so
-/// this cannot weaken the system policy.
-pub fn raise_memlock_limit() {
-    #[cfg(unix)]
-    {
-        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        // SAFETY: `getrlimit` only writes into the provided struct.
-        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, limit.as_mut_ptr()) } != 0 {
-            return;
-        }
-        // SAFETY: `getrlimit` succeeded, so the struct is initialised.
-        let mut limit = unsafe { limit.assume_init() };
-        if limit.rlim_cur == limit.rlim_max {
-            return;
-        }
-        limit.rlim_cur = limit.rlim_max;
-        // SAFETY: `setrlimit` reads the struct and clamps the soft limit to the
-        // hard limit; failure is harmless and leaves the current limit in place.
-        let _ = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
-    }
-}
-
-/// Probes the tier a secret of `bytes` would actually get.
-///
-/// `active_memory_tier` only reports the most recent allocation, so a check at
-/// startup must allocate something representative: a tier that looks fine for
-/// a 4 KiB probe can still degrade for the 64 MiB vault when
-/// `RLIMIT_MEMLOCK` is small.
-#[must_use]
-pub fn probe_memory_tier(bytes: usize) -> MemorySecurityTier {
-    match SecretVec::new(bytes) {
-        Ok(secret) => secret.tier(),
-        Err(_) => MemorySecurityTier::GuardedHeap,
-    }
-}
 
 /// Secret allocation failures. All variants are fail-closed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -194,7 +136,6 @@ impl SecretVec {
             });
         }
         let storage = allocate_storage(len, exclude_from_wer)?;
-        ACTIVE_TIER.store(storage.tier().as_u8(), Ordering::Relaxed);
         Ok(Self { storage, len })
     }
 
@@ -681,12 +622,6 @@ mod tests {
             eprintln!("SecretVec({len}) allocated with tier: {}", tier.as_str());
             assert!(matches!(
                 tier,
-                MemorySecurityTier::SecretMemfd
-                    | MemorySecurityTier::MlockedGuarded
-                    | MemorySecurityTier::GuardedHeap
-            ));
-            assert!(matches!(
-                active_memory_tier(),
                 MemorySecurityTier::SecretMemfd
                     | MemorySecurityTier::MlockedGuarded
                     | MemorySecurityTier::GuardedHeap

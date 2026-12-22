@@ -14,7 +14,9 @@
 //! * a remote login (SSH): the screen travels over the network;
 //! * an X11 session, where any graphical program can read every key press
 //!   and capture any window;
-//! * screen recorders and remote-desktop servers running on the machine.
+//! * screen recorders and remote-desktop servers running on the machine;
+//! * a swap area on the disk, where the system may copy what is in RAM
+//!   ([`phantom_mem::may_reach_disk`]).
 //!
 //! It cannot see an attacker with root privileges, a hardware keylogger, a
 //! camera or a compromised kernel: an empty report is "nothing detected",
@@ -22,6 +24,18 @@
 //! is written.
 
 use std::collections::BTreeSet;
+
+/// What it means that the system has a swap area on the disk.
+pub const MAY_REACH_DISK: &str = if cfg!(target_os = "linux") {
+    "Il sistema può copiare la RAM sul disco (swap o ibernazione): messaggi e chiavi potrebbero \
+     restarci. Per evitarlo: sudo swapoff -a"
+} else {
+    "Il sistema può copiare la RAM sul disco (swap o ibernazione): messaggi e chiavi potrebbero \
+     restarci."
+};
+
+/// Key of the finding that says so.
+pub const DISK_KEY: &str = "disk:swap";
 
 /// How serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +68,8 @@ pub struct Probe {
     pub processes: Vec<String>,
     /// `(pid, comm)` of the process tracing this one, if any.
     pub tracer: Option<(u32, String)>,
+    /// What is in RAM may end up on the disk.
+    pub may_reach_disk: bool,
 }
 
 /// Environment variables read by [`Probe::current`].
@@ -152,6 +168,7 @@ impl Probe {
             ancestors: proc_fs::ancestors(),
             processes: proc_fs::all_comms(),
             tracer: proc_fs::tracer(),
+            may_reach_disk: phantom_mem::may_reach_disk(),
         }
     }
 }
@@ -304,6 +321,14 @@ pub fn assess(probe: &Probe) -> Vec<Finding> {
         }
     }
 
+    if probe.may_reach_disk {
+        push(
+            DISK_KEY.to_owned(),
+            Severity::Warning,
+            MAY_REACH_DISK.to_owned(),
+        );
+    }
+
     findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
     findings
 }
@@ -414,6 +439,7 @@ mod tests {
             ancestors: ancestors.iter().map(|name| (*name).to_owned()).collect(),
             processes: processes.iter().map(|name| (*name).to_owned()).collect(),
             tracer: None,
+            may_reach_disk: false,
         }
     }
 
@@ -515,6 +541,17 @@ mod tests {
         assert!(comm_matches("obs", "obs"));
         assert!(!comm_matches("obsidian", "obs"));
         assert!(!comm_matches("scripts", "script"));
+    }
+
+    #[test]
+    fn memory_that_may_reach_the_disk_is_reported() {
+        let findings = assess(&Probe {
+            may_reach_disk: true,
+            ..probe(&[], &[], &[])
+        });
+        assert_eq!(keys(&findings), [DISK_KEY]);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].message, MAY_REACH_DISK);
     }
 
     #[test]

@@ -48,9 +48,10 @@ Only what the code cannot enforce itself:
    does; the words of the verification page would then differ.
 2. **The SAS is compared on an independent channel.** If both people read the
    emoji through the chat they are about to open, the gate proves nothing.
-3. **`/dev/shm` is tmpfs and `mlock` is permitted.** Both are verified at
-   runtime: a non-tmpfs `/dev/shm` aborts Tor state creation, and an unlocked
-   secret tier prints a warning (use `--require-locked-secrets` to refuse).
+3. **What is in RAM stays in RAM.** Verified at runtime: the program refuses to
+   put the state of Tor in a `/dev/shm` that is not tmpfs, and the home page says
+   when the system has a swap area on the disk, where it could copy messages and
+   keys (use `--require-locked-secrets` to refuse to start).
 
 ## Dependency advisories
 

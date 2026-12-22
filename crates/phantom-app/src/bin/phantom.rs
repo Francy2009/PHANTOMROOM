@@ -9,7 +9,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use phantom_app::hardening::{check_memory_tier, engage_kernel_cage, tell};
+use phantom_app::hardening::{engage_kernel_cage, keep_in_ram, tell};
 use phantom_app::tui::{end_quietly_on_internal_errors, run, TuiApp};
 use phantom_mem::apply_early_hardening;
 use phantom_net::pluggable::{BridgeRuntime, BridgeSetup};
@@ -57,7 +57,7 @@ fn protect(options: &Options) -> Result<Option<String>, String> {
     let bridges = options.bridges.as_deref().map(read_bridges).transpose()?;
     apply_early_hardening()
         .map_err(|error| format!("non riesco a proteggere la memoria del programma: {error}"))?;
-    check_memory_tier(options.require_locked_secrets)?;
+    keep_in_ram(options.require_locked_secrets)?;
     Ok(bridges)
 }
 
@@ -226,7 +226,8 @@ fn usage() -> String {
          Opzioni:\n\
            --demo                     stanza di prova con un interlocutore finto,\n\
                                       senza rete (per provare l'interfaccia)\n\
-           --require-locked-secrets   rifiuta di partire se la RAM non è bloccabile\n\
+           --require-locked-secrets   rifiuta di partire se il sistema può copiare la\n\
+                                      RAM sul disco (swap, ibernazione)\n\
            --ponti FILE               nasconde l'uso di Tor: usa i ponti (bridge) del\n\
                                       file, una riga per ponte (da bridges.torproject.org)\n\
            --rumore                   traffico Tor costante anche quando non parli\n\

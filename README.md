@@ -245,8 +245,17 @@ everything on your own machine.
 ### What it does **not** protect against
 
 - A compromised firmware, bootloader, kernel, hypervisor or rootkit.
-- OS hibernation/swap files, crash dumps outside the process, or physical RAM
-  freezing / DMA attacks.
+- Crash dumps made outside the process, or physical RAM freezing / DMA attacks.
+- A swap area on the disk. When the system runs short of memory, or hibernates,
+  it may copy there what is in RAM, messages and keys included, and it stays
+  there after the program has closed. The home page says when this can happen,
+  and `--require-locked-secrets` then refuses to start. One of these prevents it:
+  - `sudo swapoff -a` before starting the program (until the next reboot);
+  - `sudo setcap cap_ipc_lock=ep phantom`, once: the program then locks
+    everything it uses in RAM. Hibernation needs Linux 6.5 or newer, which
+    refuses it while the program is running;
+  - `systemd-run --user --scope -p MemorySwapMax=0 ./phantom`, with the same
+    condition on hibernation.
 - Whoever takes over the program all the same reads the conversation in progress
   and the files that you could send, sees which programs are running, and draws
   what they like on the screen. Without `--ponti` they can connect to any address,

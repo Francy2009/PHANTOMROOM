@@ -132,40 +132,21 @@ pub fn tell(message: impl std::fmt::Display) {
     let _ = writeln!(std::io::stderr(), "phantom: {message}");
 }
 
-/// Reports, or refuses if `required`, a downgraded secret-memory tier.
+/// Keeps the program in RAM as far as the system allows.
 ///
-/// `phantom-mem` degrades from `memfd_secret` to a guarded `mlock`ed mapping and
-/// finally to an unlocked heap. The last tier is excluded from core dumps but
-/// can still be paged to swap or written to hibernation, so chat, keys and
-/// decrypted files may reach disk. That must never happen silently:
-///
-/// * the tier is printed on stderr and shown on the home page;
-/// * `--require-locked-secrets` turns the downgrade into a hard failure for
-///   high-threat users who would rather not run than run swapped.
-///
-/// The probe allocates one vault quota, not a token amount: with a small
-/// `RLIMIT_MEMLOCK` a tiny probe succeeds while the real vault silently
-/// downgrades. `raise_memlock_limit` first lifts the soft limit to the hard one.
+/// If this is not enough the home page says so ([`crate::observers`]): whoever
+/// would rather not run at all asks for it with `--require-locked-secrets`.
 ///
 /// # Errors
-/// When the secrets cannot be locked and `required` is set.
-pub fn check_memory_tier(required: bool) -> Result<(), String> {
-    use phantom_mem::{MemorySecurityTier, DEFAULT_VAULT_QUOTA_BYTES};
-
-    phantom_mem::raise_memlock_limit();
-    let tier = phantom_mem::probe_memory_tier(DEFAULT_VAULT_QUOTA_BYTES);
-    if tier.at_least(MemorySecurityTier::MlockedGuarded) {
-        return Ok(());
+/// When `required` and what is in RAM may still end up on the disk.
+pub fn keep_in_ram(required: bool) -> Result<(), String> {
+    phantom_mem::lock_memory();
+    if required && phantom_mem::may_reach_disk() {
+        return Err(format!(
+            "{} (--require-locked-secrets)",
+            crate::observers::MAY_REACH_DISK
+        ));
     }
-    let problem = format!(
-        "la RAM non si può bloccare: messaggi, chiavi e file potrebbero finire sul disco (swap o \
-         ibernazione). Il limite `ulimit -l` deve essere almeno {}",
-        DEFAULT_VAULT_QUOTA_BYTES / 1024
-    );
-    if required {
-        return Err(format!("{problem} (--require-locked-secrets)"));
-    }
-    tell(format_args!("attenzione: {problem}"));
     Ok(())
 }
 
