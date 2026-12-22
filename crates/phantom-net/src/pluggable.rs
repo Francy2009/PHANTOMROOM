@@ -315,7 +315,7 @@ pub struct PtProcess {
     binary: PathBuf,
     child: Child,
     /// Held open: closing it tells the transport to exit.
-    _stdin: ChildStdin,
+    _stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     methods: BTreeMap<String, SocketAddr>,
     _state: phantom_mem::RamDir,
@@ -333,9 +333,10 @@ impl std::fmt::Debug for PtProcess {
 impl PtProcess {
     /// Starts `binary` as a managed client transport for `transports`.
     ///
-    /// Must run before the kernel cage (it forks and executes). The
-    /// handshake is read on a helper thread that is always joined before
-    /// this returns, so no thread outlives the call unconfined.
+    /// Must run before the kernel cage, because it forks and executes. The
+    /// answer of the program is read on a thread of its own, which has ended
+    /// when this succeeds, so that nothing runs outside the cage. After an error
+    /// it may still be there, and the application must not start.
     pub fn launch(binary: &Path, transports: &[String]) -> Result<Self, BridgeError> {
         Self::launch_with(binary, &[], transports, PT_LAUNCH_TIMEOUT)
     }
@@ -367,49 +368,38 @@ impl PtProcess {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| fail(format!("avvio non riuscito: {error}")))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(fail("pipe non disponibili".to_owned()));
-        };
-
-        let wanted = transports.to_vec();
-        let (done_tx, done_rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let result = read_pt_handshake(&mut reader, &wanted);
-            let _ = done_tx.send(());
-            (reader, result)
-        });
-        if done_rx.recv_timeout(timeout).is_err() {
-            // Killing the child closes its stdout, which ends the reader.
-            let _ = child.kill();
-        }
-        let joined = reader.join();
-        let (reader, result) = match joined {
-            Ok(pair) => pair,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(fail("errore interno durante l'avvio".to_owned()));
-            }
-        };
-        let methods = match result {
-            Ok(methods) => methods,
-            Err(reason) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(fail(reason));
-            }
-        };
-        Ok(Self {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        // From here on, leaving this function stops the program.
+        let mut process = Self {
             binary: binary.to_owned(),
             child,
             _stdin: stdin,
-            stdout: Some(reader),
-            methods,
+            stdout: None,
+            methods: BTreeMap::new(),
             _state: state,
-        })
+        };
+        let stdout = stdout.ok_or_else(|| fail("pipe non disponibile".to_owned()))?;
+
+        let wanted = transports.to_vec();
+        let (answer, answered) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let methods = read_pt_handshake(&mut reader, &wanted);
+            let _ = answer.send((reader, methods));
+        });
+        // Without an answer the thread is left where it is: if the program has
+        // started others, they too hold its output open, and stopping the
+        // program would not end the reading.
+        let (reader, methods) = answered.recv_timeout(timeout).map_err(|_| {
+            let seconds = timeout.as_secs();
+            fail(format!("nessuna risposta in {seconds} secondi"))
+        })?;
+        process.methods = methods.map_err(fail)?;
+        process.stdout = Some(reader);
+        // It has nothing left to do.
+        let _ = thread.join();
+        Ok(process)
     }
 
     /// Transport name → local SOCKS5 address.
@@ -814,13 +804,14 @@ mod tests {
         );
         let exits = sh("exit 0", Duration::from_secs(10));
         assert!(matches!(exits, Err(BridgeError::Launch { .. })));
-        let started = std::time::Instant::now();
-        let silent = sh("while read -r line; do :; done", Duration::from_millis(300));
-        assert!(matches!(silent, Err(BridgeError::Launch { .. })));
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "timeout honoured"
-        );
+        // The second one has started another program, which keeps its output
+        // open and is not stopped with it.
+        for script in ["while read -r line; do :; done", "sleep 20 & wait"] {
+            let started = std::time::Instant::now();
+            let silent = sh(script, Duration::from_millis(300));
+            assert!(matches!(silent, Err(BridgeError::Launch { .. })));
+            assert!(started.elapsed() < Duration::from_secs(5), "{script}");
+        }
         assert!(matches!(
             PtProcess::launch(Path::new("relative/lyrebird"), &["obfs4".to_owned()]),
             Err(BridgeError::Launch { .. })
