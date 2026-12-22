@@ -11,19 +11,16 @@ use std::process::ExitCode;
 
 use phantom_app::hardening::{engage_kernel_cage, keep_in_ram, tell};
 use phantom_app::tui::{end_quietly_on_internal_errors, run, TuiApp};
+use phantom_app::DISCLAIMER;
 use phantom_mem::apply_early_hardening;
 use phantom_net::pluggable::{BridgeRuntime, BridgeSetup};
 
 fn main() -> ExitCode {
     end_quietly_on_internal_errors();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if let Some(text) = args.iter().find_map(|arg| to_read(arg.to_str()?)) {
         // Whoever reads may stop halfway (`phantom --help | head`).
-        let _ = writeln!(std::io::stdout(), "{}", usage());
-        return ExitCode::SUCCESS;
-    }
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        let _ = writeln!(std::io::stdout(), "phantom {}", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(std::io::stdout(), "{text}");
         return ExitCode::SUCCESS;
     }
     let options = match Options::parse(&args) {
@@ -46,6 +43,17 @@ fn main() -> ExitCode {
             tell(message);
             ExitCode::FAILURE
         }
+    }
+}
+
+/// What the options that only print something print.
+fn to_read(option: &str) -> Option<String> {
+    match option {
+        "--help" | "-h" => Some(usage()),
+        "--version" | "-V" => Some(format!("phantom {}", env!("CARGO_PKG_VERSION"))),
+        // Written by scripts/notices.py.
+        "--licenze" | "--licenses" => Some(include_str!("../../NOTICES.txt").to_owned()),
+        _ => None,
     }
 }
 
@@ -213,32 +221,41 @@ fn start_bridges(text: &str, transport: Option<&Path>) -> Result<BridgeRuntime, 
 
 fn usage() -> String {
     format!(
-        "phantom {} — comunicazione effimera via Tor\n\
-         \n\
-         Uso:\n\
-           phantom            apre l'app nel terminale\n\
-         \n\
-         Dentro l'app:\n\
-           1  Vai online      ricevi un codice di parole da dare all'altra persona\n\
-           2  Connettiti      scrivi il codice che ti hanno dato\n\
-           F12                PANICO: cancella tutto e chiude\n\
-         \n\
-         Opzioni:\n\
-           --demo                     stanza di prova con un interlocutore finto,\n\
-                                      senza rete (per provare l'interfaccia)\n\
-           --require-locked-secrets   rifiuta di partire se il sistema può copiare la\n\
-                                      RAM sul disco (swap, ibernazione)\n\
-           --ponti FILE               nasconde l'uso di Tor: usa i ponti (bridge) del\n\
-                                      file, una riga per ponte (da bridges.torproject.org)\n\
-           --rumore                   traffico Tor costante anche quando non parli\n\
-                                      (circa 1,4 GB al giorno per direzione; 4,2 con\n\
-                                      --percorsi)\n\
-           --percorsi                 divide ogni messaggio su 3 percorsi Tor: ne bastano\n\
-                                      2, uno solo non dice nulla (traffico triplo)\n\
-           --trasporto PROGRAMMA      percorso di lyrebird / obfs4proxy / snowflake-client\n\
-                                      (di solito trovato da solo)\n\
-           -h, --help                 questo aiuto",
-        env!("CARGO_PKG_VERSION")
+        "\
+phantom {} — comunicazione effimera via Tor
+
+Uso:
+  phantom                   apre l'app nel terminale
+
+Dentro l'app:
+  1  Vai online             ricevi un codice di parole da dare all'altra persona
+  2  Connettiti             scrivi il codice che ti hanno dato
+  F12                       PANICO: cancella tutto e chiude
+
+Opzioni:
+  --demo                    stanza di prova con un interlocutore finto,
+                            senza rete (per provare l'interfaccia)
+  --require-locked-secrets  rifiuta di partire se il sistema può copiare la
+                            RAM sul disco (swap, ibernazione)
+  --ponti FILE              nasconde l'uso di Tor: usa i ponti (bridge) del
+                            file, una riga per ponte (da bridges.torproject.org)
+  --trasporto PROGRAMMA     percorso di lyrebird / obfs4proxy / snowflake-client
+                            (di solito trovato da solo)
+  --rumore                  traffico Tor costante anche quando non parli
+                            (circa 1,4 GB al giorno per direzione; 4,2 con
+                            --percorsi)
+  --percorsi                divide ogni messaggio su 3 percorsi Tor: ne bastano
+                            2, uno solo non dice nulla (traffico triplo)
+  --licenze                 licenza del programma e delle librerie che contiene
+  -V, --version             versione
+  -h, --help                questo aiuto
+
+{}
+Software libero, licenza GNU AGPL versione 3 o successiva. Codice sorgente:
+{}",
+        env!("CARGO_PKG_VERSION"),
+        DISCLAIMER.join("\n"),
+        env!("CARGO_PKG_REPOSITORY"),
     )
 }
 

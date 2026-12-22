@@ -23,6 +23,14 @@ pub use session::{
     FileFailure, ProgressStep, SessionCommand, SessionError, SessionEvent, SessionHandle,
 };
 
+/// What this program is and is not, before anybody relies on it: one sentence
+/// for each line. It declares, it does not limit what the licence allows.
+pub const DISCLAIMER: [&str; 3] = [
+    "Progetto scientifico, così com'è e senza garanzie.",
+    "Nessun professionista ne ha controllato la sicurezza.",
+    "Siamo contrari a ogni uso illegale.",
+];
+
 /// Keys, messages and file contents go through many buffers, also in the
 /// libraries: none is given back as it was.
 #[global_allocator]

@@ -50,11 +50,39 @@ fn what_is_refused_does_not_command_the_terminal() {
 /// `phantom --help | head -1`.
 #[test]
 fn the_help_may_be_read_halfway() {
-    for option in ["--help", "--version"] {
+    for option in ["--help", "--version", "--licenze"] {
         let (reader, writer) = std::io::pipe().expect("pipe");
         drop(reader);
         let output = phantom().arg(option).stdout(writer).output().expect("run");
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(told(&output), "");
+    }
+}
+
+#[test]
+fn it_says_what_it_is_and_under_which_licence() {
+    let read = |option: &str| {
+        let output = phantom().arg(option).output().expect("run");
+        assert_eq!(output.status.code(), Some(0));
+        String::from_utf8(output.stdout).expect("text")
+    };
+    let help = read("--help");
+    for told in phantom_app::DISCLAIMER {
+        assert!(help.contains(told), "{told}");
+    }
+    for told in ["AGPL", env!("CARGO_PKG_REPOSITORY"), "\n  --licenze "] {
+        assert!(help.contains(told), "{told}");
+    }
+    let widest = help.lines().map(|line| line.chars().count()).max();
+    assert!(widest <= Some(80), "{widest:?} columns");
+    let licences = read("--licenze");
+    for told in [
+        env!("CARGO_PKG_REPOSITORY"),
+        "GNU AFFERO GENERAL PUBLIC LICENSE",
+        "Electronic Frontier Foundation",
+        "The Tor Project, Inc.",
+        "SQLite",
+    ] {
+        assert!(licences.contains(told), "{told}");
     }
 }
