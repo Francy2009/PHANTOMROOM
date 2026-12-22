@@ -6,11 +6,11 @@
 //! Plaintext exists exclusively in a short-lived checkout view returned to the
 //! UI for the duration of a render or a CDR sanitisation pass.
 //!
-//! [`RamVault::rotate_master_key`] re-wraps every DEK under a fresh master key
-//! and zeroizes the previous one. The UI calls it every 30 seconds.
+//! The keys are in the same memory: this protects what is copied of it by
+//! mistake (a part of the blobs without the master key), not from whoever reads
+//! all of it.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -21,9 +21,6 @@ use crate::secret_alloc::{SecretAllocError, SecretVec};
 
 /// Default quota for plaintext-equivalent vault payloads (64 MiB).
 pub const DEFAULT_VAULT_QUOTA_BYTES: usize = 64 * 1024 * 1024;
-
-/// Master-key rotation period mandated by the UI timer (30 seconds).
-pub const MASTER_KEY_ROTATION_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Master key length.
 pub const MASTER_KEY_LEN: usize = 32;
@@ -82,7 +79,6 @@ pub struct RamVault {
     quota: usize,
     used: usize,
     sealed: bool,
-    generation: u64,
 }
 
 impl RamVault {
@@ -95,7 +91,6 @@ impl RamVault {
             quota,
             used: 0,
             sealed: false,
-            generation: 0,
         })
     }
 
@@ -145,35 +140,6 @@ impl RamVault {
         Ok(())
     }
 
-    /// Re-wraps every DEK under a fresh master key and zeroizes the old one.
-    ///
-    /// The operation is transactional: if any entry fails to unwrap or wrap,
-    /// the old master key and all existing entries remain untouched.
-    pub fn rotate_master_key(&mut self) -> VaultResult<()> {
-        if self.sealed {
-            return Err(VaultError::Sealed);
-        }
-
-        let new_master = SecretVec::random(MASTER_KEY_LEN)?;
-        let mut rewrapped = Vec::with_capacity(self.entries.len());
-        for (&id, entry) in &self.entries {
-            let aad_dek = aad_for(id, AAD_DEK);
-            let dek = open(&self.master_key, &entry.wrapped_dek, &aad_dek)?;
-            let wrapped = seal(&new_master, &dek, &aad_dek)?;
-            rewrapped.push((id, wrapped));
-        }
-
-        // Commit point: the old master key is dropped (and zeroized) here.
-        self.master_key = new_master;
-        for (id, wrapped) in rewrapped {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.wrapped_dek = wrapped;
-            }
-        }
-        self.generation = self.generation.wrapping_add(1);
-        Ok(())
-    }
-
     /// Decrypts a blob just-in-time into a fresh secret buffer.
     pub fn checkout_ephemeral_view(&self, id: u64) -> VaultResult<SecretVec> {
         if self.sealed {
@@ -220,7 +186,6 @@ impl RamVault {
         self.master_key.zeroize();
         self.master_key = new_master;
         self.used = 0;
-        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -271,12 +236,6 @@ impl RamVault {
     #[must_use]
     pub const fn is_sealed(&self) -> bool {
         self.sealed
-    }
-
-    /// Number of completed master-key rotations.
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
     }
 }
 
@@ -352,14 +311,7 @@ mod tests {
             Err(VaultError::AlreadyExists(42))
         ));
 
-        for expected_generation in 1..=3 {
-            vault.rotate_master_key().expect("rotation");
-            assert_eq!(vault.generation(), expected_generation);
-        }
-
-        let view = vault
-            .checkout_ephemeral_view(id)
-            .expect("checkout after rotation");
+        let view = vault.checkout_ephemeral_view(id).expect("checkout");
         assert_eq!(view.as_slice(), payload);
         drop(view);
 
@@ -373,12 +325,12 @@ mod tests {
         assert!(matches!(vault.delete(id), Err(VaultError::NotFound(42))));
 
         vault.insert(id, payload).expect("insert after delete");
-        assert_eq!(vault.generation(), 3);
+        let master = SecretVec::from_slice(&vault.master_key).expect("secret");
         vault.clear().expect("clear reusable vault");
+        assert_ne!(vault.master_key.as_slice(), master.as_slice());
         assert!(vault.is_empty());
         assert!(!vault.is_sealed());
         assert_eq!(vault.used_bytes(), 0);
-        assert_eq!(vault.generation(), 4);
         assert!(matches!(
             vault.checkout_ephemeral_view(id),
             Err(VaultError::NotFound(_))
@@ -388,12 +340,12 @@ mod tests {
         vault.wipe();
         assert!(vault.is_sealed());
         assert!(vault.is_empty());
+        assert_eq!(vault.master_key.as_slice(), [0; MASTER_KEY_LEN]);
         assert!(matches!(
             vault.checkout_ephemeral_view(id),
             Err(VaultError::Sealed)
         ));
         assert!(matches!(vault.insert(7, b"x"), Err(VaultError::Sealed)));
-        assert!(matches!(vault.rotate_master_key(), Err(VaultError::Sealed)));
         assert!(matches!(vault.clear(), Err(VaultError::Sealed)));
     }
 

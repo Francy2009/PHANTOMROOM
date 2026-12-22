@@ -57,16 +57,15 @@ fn linux_snapshot_reads_every_sysfs_device_strictly() {
     if !Path::new("/sys/bus/usb/devices").is_dir() {
         return;
     }
-    NusbDeviceSource
+    UsbBus
         .snapshot()
         .expect("Linux sysfs enumeration must not silently omit entries");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sysfs_fixture_excludes_only_root_hubs_and_interfaces() {
+fn sysfs_fixture_excludes_only_interfaces() {
     let fixture = SysfsFixture::new();
-    std::fs::create_dir(fixture.root.join("usb1")).expect("create root hub fixture");
     std::fs::create_dir(fixture.root.join("1-2:1.0")).expect("create interface fixture");
     fixture.device("1-2", Some("token"));
     fixture.device("1-2.3", None);
@@ -81,6 +80,24 @@ fn sysfs_fixture_excludes_only_root_hubs_and_interfaces() {
             .count(),
         1
     );
+}
+
+/// A computer with nothing plugged in can be guarded too.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_device_plugged_in_is_noticed() {
+    let fixture = SysfsFixture::new();
+    fixture.device("usb1", Some("0000:00:14.0"));
+    let trigger = Arc::new(PanicTrigger::new());
+    let devices = linux_sysfs_snapshot_at(&fixture.root).expect("only the hub");
+    let guard = UsbGuard::arm(devices, Arc::clone(&trigger)).expect("a baseline");
+    let snapshot = || linux_sysfs_snapshot_at(&fixture.root).expect("enumerate fixture");
+    assert!(guard.check(&snapshot()).is_empty());
+    assert!(!trigger.is_fired());
+
+    fixture.device("1-2", None);
+    assert_eq!(guard.check(&snapshot()).inserted.len(), 1);
+    assert!(trigger.is_fired());
 }
 
 #[cfg(target_os = "linux")]
@@ -123,10 +140,11 @@ fn sysfs_fixture_preserves_serial_whitespace() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sysfs_device_names_exclude_root_hubs_and_interfaces() {
+fn sysfs_device_names_exclude_interfaces() {
     assert!(is_device_entry("1-2"));
     assert!(is_device_entry("1-2.3.4"));
-    assert!(!is_device_entry("usb1"));
+    assert!(is_device_entry("usb1"));
+    assert!(!is_device_entry("usb"));
     assert!(!is_device_entry("1-2:1.0"));
     assert!(!is_device_entry(""));
     assert!(!is_device_entry("1-2/3"));
@@ -173,20 +191,6 @@ impl UsbDeviceSource for ScriptedSource {
 }
 
 #[test]
-fn nusb_enumeration_is_graceful() {
-    use nusb::MaybeFuture;
-
-    match nusb::list_devices().wait() {
-        Ok(devices) => {
-            let _ = devices.count();
-        }
-        Err(_) => {
-            // Container without /dev/bus/usb: graceful skip.
-        }
-    }
-}
-
-#[test]
 fn insertion_fires_trigger() {
     let baseline = baseline();
     let trigger = Arc::new(PanicTrigger::new());
@@ -221,10 +225,13 @@ fn removal_fires_trigger() {
 }
 
 #[test]
-fn baseline_digest_is_order_independent() {
+fn the_order_of_the_devices_does_not_matter() {
+    let trigger = Arc::new(PanicTrigger::new());
+    let guard = UsbGuard::arm(baseline(), Arc::clone(&trigger)).expect("non-empty baseline");
     let mut reversed = baseline();
     reversed.reverse();
-    assert_eq!(baseline_digest(&baseline()), baseline_digest(&reversed));
+    assert!(guard.check(&reversed).is_empty());
+    assert!(!trigger.is_fired());
 }
 
 #[test]

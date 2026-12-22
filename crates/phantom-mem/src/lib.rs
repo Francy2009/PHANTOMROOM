@@ -28,9 +28,7 @@ pub mod wiping_alloc;
 pub use hardening::{apply_early_hardening, KernelError, KernelResult};
 pub use kernel_cage::{engage_kernel_cage, CageReport, CageRules};
 pub use ram_dir::{claim_scratch, scratch, wipe_scratch, RamDir, RamDirError};
-pub use ram_vault::{
-    RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
-};
+pub use ram_vault::{RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES};
 pub use secret_alloc::{
     active_memory_tier, probe_memory_tier, raise_memlock_limit, MemorySecurityTier,
     SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES, PAGE_SIZE_FALLBACK,

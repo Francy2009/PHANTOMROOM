@@ -593,23 +593,23 @@ async fn the_noise_complements_the_session() {
     assert_eq!(rhythm(&app), Some((Balanced, 3)));
 }
 
-struct UsbBus(Vec<UsbDeviceKey>);
+struct FakeBus(Vec<UsbDeviceKey>);
 
-impl UsbDeviceSource for UsbBus {
+impl UsbDeviceSource for FakeBus {
     fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, phantom_tripwire::UsbGuardError> {
         Ok(self.0.clone())
     }
 }
 
-fn usb_token() -> Arc<UsbBus> {
+fn usb_token() -> Arc<FakeBus> {
     let token = UsbDeviceKey::new("1", 1, 0x1234, 0x5678, Some("chiave".to_owned()));
-    Arc::new(UsbBus(vec![token]))
+    Arc::new(FakeBus(vec![token]))
 }
 
 #[tokio::test]
 async fn without_a_usb_baseline_no_session_starts() {
     let mut app = TuiApp::new(None, false).expect("app");
-    assert!(!app.arm_tripwire(Arc::new(UsbBus(Vec::new()))));
+    assert!(!app.arm_tripwire(Arc::new(FakeBus(Vec::new()))));
     assert!(!app.state().tripwire_armed());
     assert!(app.tripwire().is_none());
     assert!(app.status().contains("USB"), "{}", app.status());

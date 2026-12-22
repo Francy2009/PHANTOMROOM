@@ -31,9 +31,7 @@ use phantom_crypto::transcript::TranscriptFingerprint;
 use phantom_crypto::RoomCode;
 use phantom_mem::CageReport;
 use phantom_net::{MetronomeGear, PathStatus, SILENCE_ALERT};
-use phantom_tripwire::{
-    NusbDeviceSource, PanicTrigger, UsbDeviceSource, UsbGuard, USB_POLL_INTERVAL,
-};
+use phantom_tripwire::{PanicTrigger, UsbBus, UsbDeviceSource, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::CdrKind;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -1329,7 +1327,7 @@ impl TuiApp {
         match &self.tripwire_trigger {
             Some(trigger) if !trigger.is_fired() => true,
             Some(_) => false,
-            None => self.arm_tripwire(Arc::new(NusbDeviceSource)),
+            None => self.arm_tripwire(Arc::new(UsbBus)),
         }
     }
 

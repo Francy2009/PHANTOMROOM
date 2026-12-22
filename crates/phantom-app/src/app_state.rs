@@ -800,10 +800,9 @@ mod tests {
     }
 
     #[test]
-    fn leaving_a_room_clears_and_rekeys_the_vault() {
+    fn leaving_a_room_empties_the_vault() {
         let mut state = AppState::new().expect("state");
         let payload = SecretVec::from_slice(b"room file").expect("secret");
-        let generation = state.vault().generation();
         let id = state
             .store_file(
                 "room.txt".to_owned(),
@@ -819,7 +818,6 @@ mod tests {
 
         assert!(state.vault().is_empty());
         assert!(!state.vault().is_sealed());
-        assert!(state.vault().generation() > generation);
         assert!(state.files().is_empty());
         assert!(matches!(
             state.vault().checkout_ephemeral_view(id),
