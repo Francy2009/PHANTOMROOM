@@ -26,24 +26,6 @@ pub enum KernelError {
 /// Result alias used by the kernel hardening API.
 pub type KernelResult<T> = Result<T, KernelError>;
 
-/// Applies the Windows capture-exclusion flag to a raw window handle.
-///
-/// Returns `false` on non-Windows targets or when the OS rejects the call.
-#[cfg(windows)]
-pub fn set_window_display_affinity(hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    };
-    // SAFETY: `hwnd` is a live window handle supplied by the GUI runtime.
-    unsafe { SetWindowDisplayAffinity(hwnd as *mut _, WDA_EXCLUDEFROMCAPTURE) != 0 }
-}
-
-/// Applies the Windows capture-exclusion flag to a raw window handle.
-#[cfg(not(windows))]
-pub fn set_window_display_affinity(_hwnd: isize) -> bool {
-    false
-}
-
 /// Applies the platform's early hardening before any secret is allocated.
 pub fn apply_early_hardening() -> KernelResult<()> {
     platform::apply_early_hardening()

@@ -1,13 +1,12 @@
-//! Text that comes from somebody else: chat lines, room codes and join
-//! strings pasted by the person, bridge lines, the output of a pluggable
-//! transport, `/proc` files of other programs. The first byte picks which.
+//! Text that comes from somebody else: chat lines, room codes typed or pasted
+//! by the person, bridge lines, the output of a pluggable transport, `/proc`
+//! files of other programs. The first byte picks which.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use phantom_app::observers::{parse_stat_ppid, parse_tracer_pid};
 use phantom_app::session::{sanitize_chat_text, MAX_CHAT_CHARS};
 use phantom_app::tui::{code_hint, complete_last_word};
-use phantom_app::TorJoinInfo;
 use phantom_crypto::RoomCode;
 use phantom_net::pluggable::{parse_bridge_lines, read_pt_handshake, MAX_BRIDGES};
 
@@ -41,15 +40,6 @@ fn code(text: &str) {
     let _ = complete_last_word(text);
 }
 
-fn join(text: &str) {
-    if let Ok(join) = text.parse::<TorJoinInfo>() {
-        assert_eq!(
-            join.to_string().parse::<TorJoinInfo>().expect("again"),
-            join
-        );
-    }
-}
-
 fn transport(text: &str) {
     if let Ok(bridges) = parse_bridge_lines(text) {
         assert!((1..=MAX_BRIDGES).contains(&bridges.len()));
@@ -69,8 +59,8 @@ fuzz_target!(|data: &[u8]| {
     match which % 5 {
         0 => chat(data),
         1 => code(&text),
-        2 => join(&text),
         3 => transport(&text),
+        // 2 as well: the numbers of the saved inputs do not change.
         _ => {
             let _ = parse_stat_ppid(&text);
             assert_ne!(parse_tracer_pid(&text), Some(0));

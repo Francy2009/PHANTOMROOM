@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Terminal app (phantom) and CPU-only iced GUI (tiny-skia) for PHANTOMROOM"
+description = "Terminal app (phantom) of PHANTOMROOM: conversations over Tor with nothing but a code"
 
 [lints]
 workspace = true
@@ -21,7 +21,6 @@ phantom-crypto.workspace = true
 phantom-wasm-cdr.workspace = true
 phantom-net.workspace = true
 phantom-tripwire.workspace = true
-iced.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
@@ -30,16 +29,6 @@ postcard.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 futures.workspace = true
-
-# iced's CPU-only renderer still needs a windowing backend on Linux. These
-# features select winit's X11/Wayland surfaces and the matching softbuffer
-# backends; they never enable wgpu or a webview.
-[target.'cfg(target_os = "linux")'.dependencies]
-iced = { workspace = true, features = ["x11", "wayland"] }
-
-[[bin]]
-name = "phantomroom"
-path = "src/main.rs"
 
 [[bin]]
 name = "phantom"

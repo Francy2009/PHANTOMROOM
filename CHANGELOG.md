@@ -11,7 +11,7 @@ All notable changes to PHANTOMROOM are documented here.
   `F12` panic wipe, `--demo` practice room without network.
 - Code-only Tor rendezvous: the host's onion identity is derived from the room
   code (`RoomCode::stretch`), so peers meet on Tor with nothing but
-  the words — no IP addresses, mailboxes or `PHANTOM1|...` join strings
+  the words — no IP addresses, mailboxes or join strings
   (`SessionHandle::go_online` / `SessionHandle::connect_with_code`).
 - `RoomCode::parse_lenient` and `words_with_prefix` for typing codes by hand.
 - Covert confirmation under duress, rotating verification words and a
@@ -36,6 +36,14 @@ All notable changes to PHANTOMROOM are documented here.
   Valgrind on the `unsafe` code, the private Tor network, a coverage report.
 - `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
   progress: no lemma is proven yet.
+
+### Removed
+- The graphical program (`phantomroom`) with its toolkit, 153 libraries in all,
+  and every way to connect without Tor: sessions over local TCP
+  (`--listen` / `--connect`), mailbox sessions (`--tor-host` / `--tor-join`) and
+  `PHANTOM1|...` strings. The only program is now `phantom`, and tagged releases
+  publish it. **Breaking.** The mailbox client and `phantom-mailboxd` remain as
+  libraries that the app does not use.
 
 ### Security fixes
 - The verification words had no commitment: a man in the middle who knew the

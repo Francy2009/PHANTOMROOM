@@ -7,7 +7,6 @@
 "\xe2\x81\xa6"
 "\xe2\x80\x8b"
 "\xef\xbb\xbf"
-"PHANTOM1|"
 "127.0.0.1:"
 ".onion:"
 "-abacus"

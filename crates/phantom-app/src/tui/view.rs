@@ -54,7 +54,12 @@ pub async fn run(app: &mut TuiApp) -> std::io::Result<()> {
 enum Wake {
     Terminal(Option<std::io::Result<crossterm::event::Event>>),
     Session(Option<crate::session::SessionEvent>),
-    FileLoaded(Option<(u64, Result<std::sync::Arc<crate::app::LoadedFile>, String>)>),
+    FileLoaded(
+        Option<(
+            u64,
+            Result<std::sync::Arc<crate::outgoing_file::LoadedFile>, String>,
+        )>,
+    ),
     Tripwire,
     Tick,
 }
@@ -139,7 +144,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
     .areas(frame.area());
     draw_header(frame, header, app);
     match app.screen() {
-        Screen::Boot | Screen::Home => draw_home(frame, body, app),
+        Screen::Home => draw_home(frame, body, app),
         Screen::Room if app.is_joining() && !app.state().session_active() => {
             draw_join(frame, body, app);
         }
@@ -301,7 +306,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let keys = match app.screen() {
-        Screen::Boot | Screen::Home => "↑↓ scegli · Invio conferma · ? aiuto · q esci · F12 PANICO",
+        Screen::Home => "↑↓ scegli · Invio conferma · ? aiuto · q esci · F12 PANICO",
         Screen::Room if app.is_joining() && !app.state().session_active() => {
             "scrivi il codice · Tab completa la parola · Invio connetti · Esc indietro"
         }

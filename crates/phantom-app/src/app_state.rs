@@ -1,16 +1,14 @@
 //! Testable UI state machine.
 //!
-//! The state machine is deliberately independent from `iced` widgets so that
-//! focus-loss wiping, keypad scrambling and panic wipes can be verified in
-//! unit tests.
+//! The state machine is deliberately independent from the terminal, so that
+//! focus-loss wiping and panic wipes can be verified in unit tests.
 
 use std::sync::Arc;
 
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::RoomCode;
 use phantom_mem::{
-    active_memory_tier, CageReport, MemorySecurityTier, RamVault, SecretVec,
-    DEFAULT_VAULT_QUOTA_BYTES,
+    active_memory_tier, MemorySecurityTier, RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES,
 };
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
@@ -19,12 +17,10 @@ use zeroize::{Zeroize, Zeroizing};
 /// Maximum number of retained chat lines.
 pub const MAX_CHAT_LINES: usize = 512;
 
-/// Screens of the linear flow: boot → home → room → verify → chat.
+/// Screens of the linear flow: home → room → verify → chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
-    /// Boot / transport initialisation.
-    Boot,
-    /// Choose "create" or "join".
+    /// Choose "go online" or "connect".
     Home,
     /// Host waiting with its room code, or joiner typing it.
     Room,
@@ -39,8 +35,6 @@ pub enum Screen {
 pub enum AppEvent {
     /// The main window lost focus.
     WindowUnfocused,
-    /// The main window was minimised.
-    WindowMinimised,
     /// The local user confirmed the SAS.
     SasConfirmed,
     /// The remote peer confirmed the SAS.
@@ -49,17 +43,6 @@ pub enum AppEvent {
     PanicRequested,
     /// Metronome heartbeat.
     Tick,
-}
-
-/// Boot progress reported by the async bootstrap task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BootReport {
-    /// Arti bootstrapped successfully.
-    pub tor_ready: bool,
-    /// Full kernel-cage report, absent until the cage probe completes.
-    pub cage: Option<CageReport>,
-    /// Windows capture exclusion applied.
-    pub anti_screenshot: bool,
 }
 
 /// Chat author.
@@ -71,18 +54,6 @@ pub enum ChatParty {
     Peer,
     /// System notice.
     System,
-}
-
-impl ChatParty {
-    /// Display label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Local => "you",
-            Self::Peer => "peer",
-            Self::System => "system",
-        }
-    }
 }
 
 /// Ephemeral chat line.
@@ -194,15 +165,8 @@ impl Drop for PreviewBuffer {
 pub struct AppState {
     screen: Screen,
     memory_tier: MemorySecurityTier,
-    boot_report: BootReport,
     room_code: Option<RoomCode>,
-    decoy_code: Option<RoomCode>,
     join_input: String,
-    pairing_error: Option<String>,
-    /// Use Tor instead of the local TCP demo.
-    use_tor: bool,
-    /// Show the advanced (Tor mailboxes, addresses, decoy) options.
-    advanced: bool,
     /// The current room is a join (true) or a host (false).
     joining: bool,
     sas: Option<SasCode>,
@@ -219,27 +183,17 @@ pub struct AppState {
     heartbeat: u64,
     tripwire_armed: bool,
     panic_triggered: bool,
-    listen_addr: String,
-    connect_addr: String,
-    session_status: String,
     session_active: bool,
-    mailboxes_input: String,
-    tor_join_string: String,
 }
 
 impl AppState {
     /// Creates the UI state and its in-RAM vault.
     pub fn new() -> Result<Self, phantom_mem::VaultError> {
         Ok(Self {
-            screen: Screen::Boot,
+            screen: Screen::Home,
             memory_tier: active_memory_tier(),
-            boot_report: BootReport::default(),
             room_code: None,
-            decoy_code: None,
             join_input: String::new(),
-            pairing_error: None,
-            use_tor: false,
-            advanced: false,
             joining: false,
             sas: None,
             local_sas_confirmed: false,
@@ -255,19 +209,14 @@ impl AppState {
             heartbeat: 0,
             tripwire_armed: false,
             panic_triggered: false,
-            listen_addr: "127.0.0.1:9000".to_owned(),
-            connect_addr: "127.0.0.1:9000".to_owned(),
-            session_status: "no session".to_owned(),
             session_active: false,
-            mailboxes_input: "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003".to_owned(),
-            tor_join_string: String::new(),
         })
     }
 
     /// Applies an event.
     pub fn update(&mut self, event: AppEvent) {
         match event {
-            AppEvent::WindowUnfocused | AppEvent::WindowMinimised => self.close_preview(),
+            AppEvent::WindowUnfocused => self.close_preview(),
             AppEvent::SasConfirmed => self.confirm_sas(),
             AppEvent::PeerSasConfirmed => self.peer_confirm_sas(),
             AppEvent::PanicRequested => self.panic(),
@@ -292,95 +241,26 @@ impl AppState {
         self.memory_tier
     }
 
-    /// Boot report.
-    #[must_use]
-    pub const fn boot_report(&self) -> BootReport {
-        self.boot_report
-    }
-
-    /// Updates the boot report.
-    pub fn set_boot_report(&mut self, report: BootReport) {
-        self.boot_report = report;
-    }
-
     /// Generated room code.
     #[must_use]
     pub fn room_code(&self) -> Option<&RoomCode> {
         self.room_code.as_ref()
     }
 
-    /// Optional decoy code.
-    #[must_use]
-    pub fn decoy_code(&self) -> Option<&RoomCode> {
-        self.decoy_code.as_ref()
-    }
-
     /// Generates a fresh room code.
     pub fn generate_code(&mut self) {
         self.room_code = Some(RoomCode::generate());
-        self.pairing_error = None;
     }
 
-    /// Generates a fresh decoy code.
-    pub fn generate_decoy_code(&mut self) {
-        self.decoy_code = Some(RoomCode::generate());
-    }
-
-    /// Text typed in the single "join" field: a room code or a PHANTOM1 bundle.
+    /// Code being typed on the "connect" page.
     #[must_use]
     pub fn join_input(&self) -> &str {
         &self.join_input
     }
 
-    /// Updates the join field.
+    /// Updates the code being typed.
     pub fn set_join_input(&mut self, value: String) {
         self.join_input = value;
-    }
-
-    /// Parses the join field.
-    ///
-    /// Returns `None` when the input is invalid (the error is stored for the
-    /// UI), `Some(None)` for a plain room code and `Some(Some(mailboxes))` when
-    /// a `PHANTOM1|...` bundle was pasted, so the caller can pick the transport
-    /// from the same single field.
-    pub fn submit_join(&mut self) -> Option<Option<[phantom_net::MailboxEndpoint; 3]>> {
-        let input = self.join_input.trim().to_owned();
-        if input.starts_with(crate::session::TOR_JOIN_PREFIX) {
-            match input.parse::<crate::session::TorJoinInfo>() {
-                Ok(join) => {
-                    self.room_code = Some(join.code);
-                    self.pairing_error = None;
-                    Some(Some(join.mailboxes))
-                }
-                Err(error) => {
-                    self.pairing_error = Some(error.to_string());
-                    None
-                }
-            }
-        } else {
-            match RoomCode::parse(&input) {
-                Ok(code) => {
-                    self.room_code = Some(code);
-                    self.pairing_error = None;
-                    Some(None)
-                }
-                Err(error) => {
-                    self.pairing_error = Some(error.to_string());
-                    None
-                }
-            }
-        }
-    }
-
-    /// Whether the next room uses Tor.
-    #[must_use]
-    pub const fn use_tor(&self) -> bool {
-        self.use_tor
-    }
-
-    /// Enables or disables Tor for the next room.
-    pub fn set_use_tor(&mut self, use_tor: bool) {
-        self.use_tor = use_tor;
     }
 
     /// Whether the current room is a join rather than a host.
@@ -394,29 +274,12 @@ impl AppState {
         self.joining = joining;
     }
 
-    /// Whether the advanced options are visible.
-    #[must_use]
-    pub const fn advanced(&self) -> bool {
-        self.advanced
-    }
-
-    /// Shows or hides the advanced options.
-    pub fn set_advanced(&mut self, advanced: bool) {
-        self.advanced = advanced;
-    }
-
     /// Installs the SAS produced by the real handshake and opens the gate.
     pub fn set_sas(&mut self, sas: SasCode) {
         self.sas = Some(sas);
         self.local_sas_confirmed = false;
         self.peer_sas_confirmed = false;
         self.screen = Screen::Verify;
-    }
-
-    /// Pairing error, if any.
-    #[must_use]
-    pub fn pairing_error(&self) -> Option<&str> {
-        self.pairing_error.as_deref()
     }
 
     /// SAS code.
@@ -589,39 +452,6 @@ impl AppState {
         self.tripwire_armed = armed;
     }
 
-    /// Local listen address.
-    #[must_use]
-    pub fn listen_addr(&self) -> &str {
-        &self.listen_addr
-    }
-
-    /// Updates the local listen address.
-    pub fn set_listen_addr(&mut self, value: String) {
-        self.listen_addr = value;
-    }
-
-    /// Local connect address.
-    #[must_use]
-    pub fn connect_addr(&self) -> &str {
-        &self.connect_addr
-    }
-
-    /// Updates the local connect address.
-    pub fn set_connect_addr(&mut self, value: String) {
-        self.connect_addr = value;
-    }
-
-    /// Human-readable session status.
-    #[must_use]
-    pub fn session_status(&self) -> &str {
-        &self.session_status
-    }
-
-    /// Updates the session status.
-    pub fn set_session_status(&mut self, value: impl Into<String>) {
-        self.session_status = value.into();
-    }
-
     /// Whether a real peer session is active.
     #[must_use]
     pub const fn session_active(&self) -> bool {
@@ -633,33 +463,10 @@ impl AppState {
         self.session_active = active;
     }
 
-    /// Comma-separated mailbox endpoints for the Tor host.
-    #[must_use]
-    pub fn mailboxes_input(&self) -> &str {
-        &self.mailboxes_input
-    }
-
-    /// Updates the mailbox endpoints input.
-    pub fn set_mailboxes_input(&mut self, value: String) {
-        self.mailboxes_input = value;
-    }
-
-    /// Join string produced by a Tor host.
-    #[must_use]
-    pub fn tor_join_string(&self) -> &str {
-        &self.tor_join_string
-    }
-
-    /// Updates the host join string.
-    pub fn set_tor_join_string(&mut self, value: String) {
-        self.tor_join_string = value;
-    }
-
-    /// Installs a room code received from a Tor host.
+    /// Installs the code that was typed.
     pub fn set_room_code(&mut self, code: RoomCode) {
         self.room_code = Some(code);
         self.join_input = code.as_string();
-        self.pairing_error = None;
     }
 
     /// Returns `true` after a panic wipe.
@@ -688,23 +495,14 @@ impl AppState {
         self.screen = Screen::Home;
         self.session_active = false;
         self.joining = false;
-        self.set_session_status("no session");
     }
 
     /// Zeroizes every secret-bearing field except the vault (handled by the
     /// caller) so both panic and normal process exit leave no plaintext behind.
     fn wipe_sensitive(&mut self) {
         self.room_code = None;
-        self.decoy_code = None;
         self.join_input.zeroize();
-        if let Some(error) = self.pairing_error.as_mut() {
-            error.zeroize();
-        }
-        self.pairing_error = None;
         self.chat_input.zeroize();
-        self.session_status.zeroize();
-        self.mailboxes_input.zeroize();
-        self.tor_join_string.zeroize();
         self.chat.clear();
         for file in &mut self.files {
             file.name.zeroize();
@@ -717,7 +515,7 @@ impl AppState {
         self.peer_sas_confirmed = false;
     }
 
-    /// Vault accessor (used by the workspace view and tests).
+    /// Vault accessor (used by the tests).
     #[must_use]
     pub const fn vault(&self) -> &RamVault {
         &self.vault
@@ -747,26 +545,6 @@ mod tests {
 
         assert!(state.preview().is_none());
         assert!(state.preview_wiped());
-    }
-
-    #[test]
-    fn join_accepts_a_plain_code_and_rejects_garbage() {
-        let mut state = AppState::new().expect("state");
-        let code = RoomCode::generate();
-
-        state.set_join_input("not a code".to_owned());
-        assert!(state.submit_join().is_none());
-        assert!(state.pairing_error().is_some());
-        assert!(state.room_code().is_none());
-
-        state.set_join_input(code.as_string());
-        let transport = state.submit_join().expect("valid code");
-        assert!(transport.is_none(), "a plain code is a local room");
-        assert_eq!(
-            state.room_code().map(RoomCode::as_string),
-            Some(code.as_string())
-        );
-        assert!(state.pairing_error().is_none());
     }
 
     #[test]

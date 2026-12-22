@@ -38,10 +38,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use zeroize::Zeroize;
 
-use crate::app::{load_file, LoadedFile};
 use crate::app_state::{AppEvent, AppState, ChatParty, Screen};
 use crate::cover::CoverTraffic;
 use crate::observers::{Finding, Severity};
+use crate::outgoing_file::{load_file, LoadedFile};
 use crate::session::{OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL};
 
 /// Words shown for a rotating-verification checkpoint.
@@ -181,8 +181,7 @@ impl TuiApp {
     /// Builds the app. `cage` is the kernel-cage report from boot; `demo`
     /// replaces Tor with a local decoy peer (testing only).
     pub fn new(cage: Option<CageReport>, demo: bool) -> Result<Self, phantom_mem::VaultError> {
-        let mut state = AppState::new()?;
-        state.set_screen(Screen::Home);
+        let state = AppState::new()?;
         Ok(Self {
             state,
             cage,
@@ -553,7 +552,7 @@ impl TuiApp {
             return self.on_overlay_key(&overlay, key);
         }
         match self.state.screen() {
-            Screen::Boot | Screen::Home => self.on_home_key(key),
+            Screen::Home => self.on_home_key(key),
             Screen::Room => self.on_room_key(key),
             Screen::Verify => self.on_verify_key(key),
             Screen::Chat => self.on_chat_key(key),
@@ -1107,11 +1106,10 @@ impl TuiApp {
                 self.online = true;
                 self.status = "Sei online. Comunica il codice all'altra persona.".to_owned();
             }
-            SessionEvent::PeerConnected | SessionEvent::Connected(_) => {
+            SessionEvent::PeerConnected => {
                 self.peer_connected = true;
                 self.status = "Richiesta di connessione in arrivo: verifica in corso…".to_owned();
             }
-            SessionEvent::Listening(_) | SessionEvent::TorHostReady { .. } => {}
             SessionEvent::PeerRejected(_) => {
                 self.peer_connected = false;
                 self.status = "Un tentativo di connessione non conosceva il codice ed è stato \

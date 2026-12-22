@@ -7,14 +7,14 @@ communication. It is designed for a hostile endpoint: no history on disk, no
 GPU/WebView pixel leakage, no JIT, strict CDR for received files, and a kernel
 cage that removes file-write and process-creation primitives after boot.
 
-> **Status:** Steps 0–7 plus real peer sessions (Phase A: local TCP, Phase B:
-> Tor onion service + quorum rendezvous). Tests and Clippy are green.
-> This is a security research artifact, not a replacement for a hardened OS.
+> **Status:** one program, `phantom`, which runs in the terminal and talks only
+> through Tor. This is a security research artifact, not a replacement for a
+> hardened OS.
 
 ## Quick start — `phantom` (terminal app)
 
-The simplest way to use PHANTOMROOM is the full-screen terminal app. It is
-Tor-only and needs no IP addresses, mailboxes or join strings:
+PHANTOMROOM is a full-screen terminal app. It works only through Tor and needs
+no IP addresses, servers or accounts:
 
 ```bash
 cargo build --release -p phantom-app
@@ -90,13 +90,13 @@ network), to try the interface. `phantom --help` lists the options.
 ## Architecture
 
 ```text
-+---------------------------- phantom-app (iced / tiny-skia CPU) ----------------------------+
-|  Boot -> Home (create/join) -> Room -> Verify (blocking SAS) -> Chat                      |
-|  one primary action per screen | focus-locked preview | mandatory USB guard | panic wipe       |
++---------------------------- phantom-app (ratatui, in the terminal) ------------------------+
+|  Home (go online / connect) -> Code -> Verify (blocking SAS) -> Chat                       |
+|  one action per screen | focus-locked preview | mandatory USB guard | panic wipe           |
 +---------------------------------------------+----------------------------------------------+
                                               |
 +---------------------------------------------v----------------------------------------------+
-| phantom-net: Arti (RAM) | Rendezvous 2-of-3 | Isochronous 4096B CBR | 3 paths | Decoy Loop |
+| phantom-net: Arti (RAM) | code-derived onion | Isochronous 4096B CBR | 3 paths | Decoy Loop|
 +------+------------------+----------------------+----------------------+-------------------+
        |                  |                      |                      |
  phantom-crypto     phantom-mailboxd      phantom-wasm-cdr       phantom-tripwire
@@ -131,7 +131,8 @@ Cell types: `0x00 CHAFF`, `0x01 SAS_CONFIRM`, `0x02 CHAT_MSG`,
 - `phantom-mem` is the only crate allowed to issue OS syscalls and is the only
   crate containing `unsafe`.
 - No `wgpu`, `wry`, `tauri`, `webkit2gtk`, `cranelift` or `wasmtime`.
-- GUI uses `iced` with the `tiny-skia` software renderer (CPU only).
+- No graphical toolkit: the program writes text to the terminal and nothing
+  else.
 - Received files are parsed only inside a fresh `wasmi` interpreter instance
   (no JIT, no executable Wasm pages, 500M fuel). The guest is linked with a fixed
   initial and maximum 64 MiB linear memory; a separate 128 MiB per-run logical-byte CDR buffer
@@ -141,8 +142,8 @@ Cell types: `0x00 CHAFF`, `0x01 SAS_CONFIRM`, `0x02 CHAT_MSG`,
 - No application writes to disk: no temp files, logs, SQLite or Tor cache on
   disk. Arti state/cache is placed in `/dev/shm` (RAM-backed) with an
   ephemeral keystore.
-- Every secret is zeroized; previews are focus-locked and wiped on
-  `Unfocused`/minimise.
+- Every secret is zeroized; previews are focus-locked and wiped when the
+  terminal loses the focus.
 
 ---
 
@@ -166,9 +167,9 @@ cargo build --locked \
   --manifest-path wasm-guests/cdr-guest/Cargo.toml \
   --target wasm32-unknown-unknown --release
 
-# GUI binary
+# The program
 cargo build --release -p phantom-app
-# target/release/phantomroom
+# target/release/phantom
 ```
 
 The CDR host build script (`crates/phantom-wasm-cdr/build.rs`) compiles and
@@ -211,20 +212,13 @@ everything on your own machine.
 - **Traffic analysis of message timing/size:** isochronous 4096-byte CBR cells
   with CHAFF during silence, three metronome gears, skipped (never burst)
   missed ticks, and a decoy room whose peer is local.
-- **Single/dual mailbox failure:** quorum rendezvous over three blind
-  mailboxes; Shamir 2-of-3 tolerates one dead or Byzantine share.
 - **USB exfiltration / dead-man token removal:** every session captures a
   non-empty USB baseline before it starts. The bus is polled every 15 ms, and
   insertion, removal or enumeration failure raises the atomic panic trigger.
   On Linux every sysfs device entry is read strictly, so a device that cannot
   be probed is an enumeration failure rather than an unchanged bus.
   A direct event subscription wakes the panic path without waiting for the
-  250 ms UI heartbeat. Sessions are blocked if a baseline cannot be captured.
-- **Screenshots on Windows:** `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
-  is applied to the window handle through `phantom-mem`. WER heap collection is
-  disabled and plaintext secret mappings are excluded from WER reports; vault
-  ciphertext is not registered per allocation, avoiding WER's registry limit.
-  Independently configured OS crash dumps are not covered.
+  next redraw. Sessions are blocked if a baseline cannot be captured.
 
 ### What it does **not** protect against
 
@@ -235,24 +229,21 @@ everything on your own machine.
 - On non-Linux platforms the USB guard uses `nusb`'s native enumeration and
   cannot prove per-device completeness; strict fail-closed sysfs validation is
   currently Linux-only.
-- Clipboard history exclusion and native clipboard ownership are not
-  implemented. The scrubber only requests a clear after 20 seconds and avoids
-  letting an older scrub timer clear a newer copy made through the same handle;
-  an OS clipboard manager may retain sensitive text, and another application's
-  later clipboard content may be cleared by a backend without ownership
-  detection.
+- The app never touches the clipboard. What you select and copy with the
+  terminal is handled by the terminal and by the clipboard manager of the
+  system, which may keep it.
 - A compromised build toolchain, dependency supply chain, or signed release
   key.
 - Tor-level attacks (global adversary, traffic confirmation, malicious relays).
 - A compromised peer endpoint or a user who confirms a wrong SAS.
-- Image previews are intentionally not uploaded to a GPU; the UI shows text
-  and image dimensions while keeping the RGBA buffer in CPU RAM. The renderer
-  does not receive the full pixel buffer.
+- The terminal emulator draws what you read: it is another program, it may use
+  the GPU and keep a history of its own. Pictures are never drawn: the app shows
+  only their size.
 - The CDR guest uses the Rust `std` shim for pure-Rust decoders, but has **zero
   Wasm imports** and no WASI access. The `wasmi` engine/module is immutable and
   shared; the sandbox state (`Store` + `Instance` + memory) is fresh per file.
 - The public Tor network is not exercised by CI, which uses a private Tor
-  network once a week and in-memory or local transports on every push. The
+  network once a week and in-memory transports on every push. The
   ignored `tor_onion_service_roundtrip` test validates the onion service on the
   public network, manually, on Linux.
 - `/dev/shm` is RAM-backed but is still a filesystem namespace; on systems
@@ -267,90 +258,35 @@ repository as a substitute for OS-level hardening.
 ## Prebuilt binary
 
 Every `v*` tag publishes a Cosign-signed x86_64 Linux binary on the
-[releases page](https://github.com/Francy2009/PHANTOMROOM/releases):
+[releases page](https://github.com/Francy2009/PHANTOMROOM/releases). **The
+releases up to v3.0.4 contain the old graphical program**, which no longer
+exists: until a newer one is published, build from source as above.
 
 ```bash
-asset=PhantomRoom-3.0.5-x86_64-linux
-curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.5/$asset"
-curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v3.0.5/$asset.sha256"
+version=X.Y.Z
+asset=phantom-$version-x86_64-linux
+curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v$version/$asset"
+curl -LO "https://github.com/Francy2009/PHANTOMROOM/releases/download/v$version/$asset.sha256"
 sha256sum -c "$asset.sha256"
 
 chmod +x "$asset"
-./"$asset" --help
-./"$asset"                    # GUI
-./"$asset" --mailboxd         # blind mailbox relay only
+./"$asset"
 ```
 
-The binary is a plain dynamically linked executable (glibc, X11/Wayland and
-font libraries must be installed) — no AppImage wrapper, no sandbox escape
-hatch. It still requires a Linux kernel with `/dev/shm` for real Tor mode.
-Verify the signature with `cosign verify-blob --bundle "$asset.sigstore.json"
---certificate-identity-regexp '^https://github.com/Francy2009/PHANTOMROOM/'
---certificate-oidc-issuer https://token.actions.githubusercontent.com "$asset"`.
+The binary is a plain dynamically linked executable: it needs glibc 2.35 or
+newer and nothing else. The checksum only finds a damaged download; the
+signature, below, says who built it.
 
-## Running a real session
+**Platform note:** Tor needs `/dev/shm` for its RAM-backed state. Without it (on
+Windows and macOS) the app refuses to go online instead of writing Tor state to
+disk; only the practice room works.
 
-### Phase A — local TCP (no Tor)
+## Parts not used by the app
 
-Open two terminals / two app instances:
-
-```bash
-# Host: generates a room code and listens
-cargo run --release -p phantom-app -- --listen 127.0.0.1:9000
-
-# Joiner: paste the code shown by the host
-cargo run --release -p phantom-app -- --connect 127.0.0.1:9000 --code "1234-word-word-word-word-word"
-```
-
-You can also start the host/joiner from the **Local TCP session** section of the
-pairing screen. Both peers perform the real X25519 + ML-KEM-768 handshake, show
-the same six-emoji/six-digit SAS, and enter the workspace only after both
-confirm. Chat, file transfer (CDR + BLAKE3 + `RamVault`), gear changes and
-`PANIC_WIPE` travel over the isochronous 4096-byte tunnel. The USB tripwire is
-local: a detected bus change triggers the local panic path, which sends
-`PANIC_WIPE` to the peer.
-
-### Phase B — real Tor tunnel
-
-The tunnel is a real Arti onion service; the quorum rendezvous can use three
-local `phantom-mailboxd` instances (or `.onion` mailboxes, routed through Arti).
-
-```bash
-# Three RAM-only blind mailboxes
-PHANTOM_MAILBOX_LISTEN=127.0.0.1:7001 target/release/phantom-mailboxd &
-PHANTOM_MAILBOX_LISTEN=127.0.0.1:7002 target/release/phantom-mailboxd &
-PHANTOM_MAILBOX_LISTEN=127.0.0.1:7003 target/release/phantom-mailboxd &
-
-# Host: launches the tunnel onion service, publishes it via the quorum,
-# and displays a join string in the pairing screen.
-target/release/phantomroom --tor-host \
-  --mailbox 127.0.0.1:7001 \
-  --mailbox 127.0.0.1:7002 \
-  --mailbox 127.0.0.1:7003
-
-# Joiner: paste the host join string (PHANTOM1|...)
-target/release/phantomroom --tor-join --join 'PHANTOM1|...'
-```
-
-The join string contains the room code and the three distinct mailbox endpoints.
-The host must stay online while the joiner reconstructs the descriptor from at
-least two mailbox shares and connects to the onion service. The handshake,
-SAS, chat, files and panic cells are identical to Phase A.
-
-The mailbox uses wire protocol v2. Writes require proof-of-work bound to the
-operation, slot tag, advertised endpoint and complete payload. Slots cannot be
-overwritten or remotely deleted, and active slots are never evicted to make
-room. A non-loopback listener must set `PHANTOM_MAILBOX_POW_ENDPOINT` to the
-exact `HOST:PORT` (or `[IPv6]:PORT`) clients use; loopback listeners derive it
-from the bound socket automatically. Requests are limited globally and per
-connection, and oversized responses are rejected by clients before allocation.
-
-**Platform note:** the real Arti provider needs Linux `/dev/shm` for its
-RAM-backed state/cache. On Windows and macOS it fails closed instead of
-writing Tor state to disk; the GUI still runs in local Phase A mode. The public
-Tor network is not exercised by CI: `cargo test -p phantom-net --test step9 --
---ignored` runs the onion-service round-trip manually on a Linux host with
-network access.
+`relay/phantom-mailboxd` and the mailbox client in `phantom-net` (three blind
+mailboxes, Shamir 2-of-3, writes paid with proof of work) were the rendezvous
+of the first versions. The code-only rendezvous replaced them. They are still
+compiled and tested, but no program of this repository connects to a mailbox.
 
 ## Reproducible releases
 
@@ -365,10 +301,10 @@ Verify a release artifact:
 
 ```bash
 cosign verify-blob \
-  --bundle phantomroom.sigstore.json \
-  --certificate-identity-regexp 'https://github.com/.*/PHANTOMROOM/.*' \
+  --bundle "$asset.sigstore.json" \
+  --certificate-identity-regexp '^https://github.com/Francy2009/PHANTOMROOM/' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  target/release/phantomroom
+  "$asset"
 ```
 
 ---

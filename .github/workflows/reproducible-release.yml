@@ -35,11 +35,6 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy,rustfmt
 
-      - name: Install windowing build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev pkg-config
-
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.23.0 --locked
 
@@ -88,8 +83,8 @@ jobs:
       - name: Build release binary
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          cargo build --locked --release -p phantom-app
-          sha256sum target/release/phantomroom > target/release/phantomroom.sha256
+          cargo build --locked --release -p phantom-app --bin phantom
+          sha256sum target/release/phantom > target/release/phantom.sha256
 
       # actions/upload-artifact@v4
       - name: Upload unsigned release binary
@@ -100,8 +95,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: |
-            target/release/phantomroom
-            target/release/phantomroom.sha256
+            target/release/phantom
+            target/release/phantom.sha256
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -122,7 +117,7 @@ jobs:
           path: target/release
 
       - name: Verify release checksum
-        run: sha256sum --check target/release/phantomroom.sha256
+        run: sha256sum --check target/release/phantom.sha256
 
       # sigstore/cosign-installer v3
       - name: Install Cosign
@@ -131,8 +126,8 @@ jobs:
       - name: Sign release binary
         run: |
           cosign sign-blob --yes \
-            --bundle target/release/phantomroom.sigstore.json \
-            target/release/phantomroom
+            --bundle target/release/phantom.sigstore.json \
+            target/release/phantom
 
       # Release assets do not consume the Actions artifact quota, so the
       # release is the primary delivery channel: pushing a `v*` tag publishes
@@ -141,9 +136,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          asset="PhantomRoom-${GITHUB_REF_NAME#v}-x86_64-linux"
-          cp target/release/phantomroom "$asset"
-          cp target/release/phantomroom.sigstore.json "$asset.sigstore.json"
+          asset="phantom-${GITHUB_REF_NAME#v}-x86_64-linux"
+          cp target/release/phantom "$asset"
+          cp target/release/phantom.sigstore.json "$asset.sigstore.json"
           # Keep the checksum file consistent with the renamed asset.
           sha256sum "$asset" > "$asset.sha256"
 

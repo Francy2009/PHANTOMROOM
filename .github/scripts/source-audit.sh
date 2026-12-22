@@ -57,7 +57,6 @@ version_in() { awk -v name="\"$2\"" '$1 == "name" { found = $3 == name } $1 == "
 for crate in fdeflate image-webp png zune-core zune-jpeg; do
   released=$(version_in wasm-guests/cdr-guest/Cargo.lock "$crate")
   fuzzed=$(version_in fuzz/Cargo.lock "$crate")
-  # Some of them are also used by the graphical part, in another version.
   if [ -z "$released" ] || ! grep -qxF -- "$released" <<< "$fuzzed"; then
     echo "$crate: released $released, fuzzed $fuzzed"
   fi

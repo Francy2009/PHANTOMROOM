@@ -1,12 +1,11 @@
 //! Kernel cage: irreversible zero-disk / no-exec confinement.
 //!
-//! The cage must be engaged **early**, before the async runtime and the GUI
-//! spawn their worker threads, so that every subsequently created thread
-//! inherits the Landlock domain and the Seccomp filter. It enforces:
+//! The cage must be engaged **early**, before the async runtime spawns its
+//! worker threads, so that every subsequently created thread inherits the
+//! Landlock domain and the Seccomp filter. It enforces:
 //!
 //! * Landlock denies file creation/write/truncate/symlink/mkdir everywhere
-//!   except an explicit RAM-backed allowlist (e.g. `/dev/shm` for Arti and
-//!   Wayland shared memory);
+//!   except an explicit RAM-backed allowlist (e.g. `/dev/shm` for Arti);
 //! * a Seccomp-BPF denylist kills tracing, kernel loading, cross-process memory
 //!   access, namespace/mount manipulation, io_uring and non-thread `clone`.
 //!
@@ -14,9 +13,8 @@
 //! Seccomp filter that could not be installed on every thread is an error, not
 //! a warning.
 //!
-//! The filter is a denylist rather than a full allowlist because the Arti/iced
-//! runtime uses a large, version-dependent syscall surface. The denylist still
-//! keeps already-open Wayland/X11 descriptors working.
+//! The filter is a denylist rather than a full allowlist because Arti and the
+//! async runtime use a large, version-dependent syscall surface.
 
 use std::path::Path;
 
@@ -84,9 +82,8 @@ pub fn engage_zero_disk_cage() -> KernelResult<CageReport> {
 /// Engages the irreversible zero-disk kernel cage.
 ///
 /// `allow_write` lists RAM-backed directories that must remain writable (for
-/// example `/dev/shm`, used by Arti state and Wayland shared memory). Every
-/// other write is denied. Both layers are fail-closed: partial enforcement is
-/// reported as an error.
+/// example `/dev/shm`, used by Arti state). Every other write is denied. Both
+/// layers are fail-closed: partial enforcement is reported as an error.
 pub fn engage_zero_disk_cage_with_allowlist(allow_write: &[&Path]) -> KernelResult<CageReport> {
     #[cfg(target_os = "linux")]
     {

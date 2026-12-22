@@ -102,13 +102,13 @@ impl PathDialer for Circuits {
     }
 }
 
-struct Room {
-    host: SessionHandle,
-    host_rx: mpsc::Receiver<SessionEvent>,
-    joiner: SessionHandle,
-    joiner_rx: mpsc::Receiver<SessionEvent>,
+pub(super) struct Room {
+    pub(super) host: SessionHandle,
+    pub(super) host_rx: mpsc::Receiver<SessionEvent>,
+    pub(super) joiner: SessionHandle,
+    pub(super) joiner_rx: mpsc::Receiver<SessionEvent>,
     circuits: Arc<Circuits>,
-    stopped: Arc<AtomicBool>,
+    pub(super) stopped: Arc<AtomicBool>,
     retired: Arc<AtomicBool>,
 }
 
@@ -124,7 +124,25 @@ fn handle(run: impl FnOnce(SessionChannels) -> JoinHandle<()>) -> SessionHandle 
     }
 }
 
-fn room(host_policy: PathPolicy, joiner_policy: PathPolicy, circuits_work: bool) -> Room {
+pub(super) fn room(
+    host_policy: PathPolicy,
+    joiner_policy: PathPolicy,
+    circuits_work: bool,
+) -> Room {
+    build(host_policy, joiner_policy, circuits_work, [K_PAKE; 2])
+}
+
+/// Two people whose codes may differ, over one path.
+pub(super) fn room_with_keys(host: [u8; 32], joiner: [u8; 32]) -> Room {
+    build(PathPolicy::Allow, PathPolicy::Allow, true, [host, joiner])
+}
+
+fn build(
+    host_policy: PathPolicy,
+    joiner_policy: PathPolicy,
+    circuits_work: bool,
+    [host_key, joiner_key]: [[u8; 32]; 2],
+) -> Room {
     let (service_tx, incoming) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
     let retired = Arc::new(AtomicBool::new(false));
@@ -144,7 +162,7 @@ fn room(host_policy: PathPolicy, joiner_policy: PathPolicy, circuits_work: bool)
     let host = handle(|channels| {
         tokio::spawn(async move {
             let host = OnlineHost {
-                k_pake: Zeroizing::new(K_PAKE),
+                k_pake: Zeroizing::new(host_key),
                 gear: MetronomeGear::Burst,
                 paths: host_policy,
                 deadline: Instant::now() + CODE_TTL,
@@ -170,7 +188,7 @@ fn room(host_policy: PathPolicy, joiner_policy: PathPolicy, circuits_work: bool)
             let result = join_over(
                 Box::new(first),
                 &*dialer,
-                Zeroizing::new(K_PAKE),
+                Zeroizing::new(joiner_key),
                 MetronomeGear::Burst,
                 joiner_policy,
                 joiner_tx.clone(),
@@ -196,7 +214,7 @@ fn room(host_policy: PathPolicy, joiner_policy: PathPolicy, circuits_work: bool)
 }
 
 /// Collects events until one satisfies `last`, that one included.
-async fn until(
+pub(super) async fn until(
     events: &mut mpsc::Receiver<SessionEvent>,
     last: impl Fn(&SessionEvent) -> bool,
 ) -> Vec<SessionEvent> {

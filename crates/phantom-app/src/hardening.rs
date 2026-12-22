@@ -1,12 +1,11 @@
-//! Process hardening shared by the GUI (`phantomroom`) and the terminal app
-//! (`phantom`).
+//! Process hardening of the terminal app, before anything secret exists.
 
-/// Engages the kernel cage before the GUI/async runtimes spawn worker threads.
+/// Engages the kernel cage before the async runtime spawns worker threads.
 ///
 /// Landlock and Seccomp are per-thread at install time; applying them on the
 /// main thread first means every thread created afterwards inherits the
-/// confinement. `/dev/shm` stays writable because it is RAM-backed and is used
-/// by Arti state and Wayland shared memory.
+/// confinement. `/dev/shm` stays writable because it is RAM-backed and holds the
+/// state of Arti.
 ///
 /// Fail-closed on Linux: if the cage cannot be fully enforced the process
 /// refuses to start rather than running unconfined. On other platforms the
@@ -44,7 +43,7 @@ pub fn engage_kernel_cage() -> Option<phantom_mem::CageReport> {
 /// can still be paged to swap or written to hibernation, so chat, keys and
 /// decrypted files may reach disk. That must never happen silently:
 ///
-/// * the tier is printed on stderr and shown on the boot screen;
+/// * the tier is printed on stderr and shown on the home page;
 /// * `--require-locked-secrets` turns the downgrade into a hard failure for
 ///   high-threat users who would rather not run than run swapped.
 ///
@@ -61,7 +60,7 @@ pub fn report_memory_tier() {
     }
 
     eprintln!(
-        "phantomroom: WARNING — secrets cannot be locked in RAM (tier: {}); \
+        "phantom: WARNING — secrets cannot be locked in RAM (tier: {}); \
          chat, keys and decrypted files may be paged to swap or hibernation",
         tier.as_str()
     );

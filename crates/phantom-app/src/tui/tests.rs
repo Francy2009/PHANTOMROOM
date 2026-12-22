@@ -1,6 +1,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::RoomCode;
+use phantom_tripwire::UsbDeviceKey;
 
 use super::*;
 
@@ -446,4 +447,41 @@ async fn the_noise_complements_the_session() {
     assert_eq!(rhythm(&app), Some((Balanced, 2)));
     app.leave_room();
     assert_eq!(rhythm(&app), Some((Balanced, 3)));
+}
+
+struct UsbBus(Vec<UsbDeviceKey>);
+
+impl UsbDeviceSource for UsbBus {
+    fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, phantom_tripwire::UsbGuardError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn usb_token() -> Arc<UsbBus> {
+    let token = UsbDeviceKey::new("1", 1, 0x1234, 0x5678, Some("chiave".to_owned()));
+    Arc::new(UsbBus(vec![token]))
+}
+
+#[tokio::test]
+async fn without_a_usb_baseline_no_session_starts() {
+    let mut app = TuiApp::new(None, false).expect("app");
+    assert!(!app.arm_tripwire(Arc::new(UsbBus(Vec::new()))));
+    assert!(!app.state().tripwire_armed());
+    assert!(app.tripwire().is_none());
+    assert!(app.status().contains("USB"), "{}", app.status());
+
+    assert!(app.arm_tripwire(usb_token()));
+    assert!(app.state().tripwire_armed());
+    app.leave_room();
+    assert!(!app.state().tripwire_armed());
+}
+
+#[tokio::test]
+async fn a_tripwire_that_fired_is_not_replaced() {
+    let mut app = TuiApp::new(None, false).expect("app");
+    assert!(app.arm_tripwire(usb_token()));
+    let fired = app.tripwire().expect("armed");
+    fired.fire();
+    assert!(!app.ensure_tripwire_armed());
+    assert!(Arc::ptr_eq(&app.tripwire().expect("still there"), &fired));
 }

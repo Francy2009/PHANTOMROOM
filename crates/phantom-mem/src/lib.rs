@@ -23,9 +23,7 @@ pub mod ram_dir;
 pub mod ram_vault;
 pub mod secret_alloc;
 
-pub use hardening::{
-    apply_early_hardening, set_window_display_affinity, KernelError, KernelResult,
-};
+pub use hardening::{apply_early_hardening, KernelError, KernelResult};
 pub use kernel_cage::{engage_zero_disk_cage, engage_zero_disk_cage_with_allowlist, CageReport};
 pub use ram_dir::{RamDir, RamDirError};
 pub use ram_vault::{

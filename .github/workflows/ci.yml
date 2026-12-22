@@ -40,7 +40,6 @@ env:
   # builds. Both fixed: a new version must not turn a build red by surprise.
   STABLE: "1.99.1"
   NIGHTLY: nightly-2026-12-15
-  SYSTEM_PACKAGES: libxkbcommon-dev libwayland-dev libx11-dev pkg-config
   WEEKLY: ${{ github.event_name == 'schedule' || inputs.complete || contains(github.event.head_commit.message, '[complete]') }}
 
 jobs:
@@ -77,9 +76,6 @@ jobs:
           cargo fmt --manifest-path wasm-guests/cdr-guest/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
-      - name: Libraries of the graphical part
-        run: sudo apt-get update && sudo apt-get install -y $SYSTEM_PACKAGES
-
       - name: Lints
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -104,10 +100,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust and libraries
-        run: |
-          rustup toolchain install "$STABLE" --profile minimal -t wasm32-unknown-unknown && rustup default "$STABLE"
-          sudo apt-get update && sudo apt-get install -y $SYSTEM_PACKAGES
+      - name: Install Rust
+        run: rustup toolchain install "$STABLE" --profile minimal -t wasm32-unknown-unknown && rustup default "$STABLE"
       - name: Tests
         run: cargo test --locked --workspace --all-targets --no-fail-fast
       # The interpreter works in another way when it is optimised.
@@ -122,10 +116,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust and libraries
-        run: |
-          rustup toolchain install "$NIGHTLY" --profile minimal -c rust-src -t wasm32-unknown-unknown && rustup default "$NIGHTLY"
-          sudo apt-get update && sudo apt-get install -y $SYSTEM_PACKAGES
+      - name: Install Rust
+        run: rustup toolchain install "$NIGHTLY" --profile minimal -c rust-src -t wasm32-unknown-unknown && rustup default "$NIGHTLY"
       # Compiled dependencies: ten minutes saved on almost every run.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -176,10 +168,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust, libraries and Tor
+      - name: Install Rust and Tor
         run: |
           rustup toolchain install "$STABLE" --profile minimal -t wasm32-unknown-unknown && rustup default "$STABLE"
-          sudo apt-get update && sudo apt-get install -y $SYSTEM_PACKAGES tor iproute2
+          sudo apt-get update && sudo apt-get install -y tor iproute2
           # The package starts a client of the public network: not needed.
           sudo systemctl disable --now tor.service tor@default.service || true
       - name: Build
@@ -211,10 +203,9 @@ jobs:
       # Includes the slow one: 64 MiB of Argon2id in plain Python.
       - name: Every vector computed again without our code
         run: python3 crates/phantom-crypto/testdata/reference.py --check --full
-      - name: Install Rust and libraries
+      - name: Install Rust
         run: |
           rustup toolchain install "$STABLE" --profile minimal -c llvm-tools -t wasm32-unknown-unknown && rustup default "$STABLE"
-          sudo apt-get update && sudo apt-get install -y $SYSTEM_PACKAGES
           cargo install cargo-llvm-cov --version 0.9.4 --locked
       - name: Coverage
         run: |
