@@ -97,7 +97,9 @@ What can be read, now or later:
 - After the end of the program the last keys pressed and the last screen stayed in the
   RAM. Every end, with `F12` too, now wipes all the memory of the program.
 - The most protected memory that Linux has (`memfd_secret`) was asked for in a way that
-  the system always refuses, and a weaker one was used without a word.
+  the system always refuses, and a weaker one was used without a word. Keys and opened
+  files now use it, up to the limit that the system sets (often 8 MiB): encrypted files
+  do not take it from them.
 - With a swap area on the disk the system could copy messages and keys there, while the
   app said that they were only in RAM. It now says when this can happen, and
   `--require-locked-secrets` refuses to start.

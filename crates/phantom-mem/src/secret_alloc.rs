@@ -8,8 +8,8 @@
 //!    `mlock` / `VirtualLock`.
 //! 3. [`MemorySecurityTier::GuardedHeap`] — the same without a hard lock.
 //!
-//! The first two count against `RLIMIT_MEMLOCK`, which is often 8 MiB for who
-//! is not root: what goes over it ends up in the third.
+//! The first two count against `RLIMIT_MEMLOCK`, which is often 8 MiB: what
+//! goes over it ends up in the next one, down to the third.
 //!
 //! Every mapping is surrounded by `PROT_NONE` guard pages, excluded from core
 //! dumps with `MADV_DONTDUMP`, and deterministically zeroed with volatile
@@ -111,15 +111,17 @@ unsafe impl Sync for SecretVec {}
 impl SecretVec {
     /// Allocates `len` zero-initialised secret bytes.
     pub fn new(len: usize) -> Result<Self, SecretAllocError> {
-        Self::new_with_wer_policy(len, true)
+        Self::allocate(len, true)
     }
 
-    /// Allocates guarded storage for ciphertext without consuming a WER exclusion.
+    /// The same for ciphertext, which leaves to the secrets what the system
+    /// grants only up to a limit: memory that stays in RAM and, on Windows,
+    /// exclusions from the error reports.
     pub(crate) fn new_ciphertext(len: usize) -> Result<Self, SecretAllocError> {
-        Self::new_with_wer_policy(len, false)
+        Self::allocate(len, false)
     }
 
-    fn new_with_wer_policy(len: usize, exclude_from_wer: bool) -> Result<Self, SecretAllocError> {
+    fn allocate(len: usize, secret: bool) -> Result<Self, SecretAllocError> {
         if len > DEFAULT_MAX_SECRET_BYTES {
             return Err(SecretAllocError::TooLarge {
                 requested: len,
@@ -132,7 +134,7 @@ impl SecretVec {
                 len: 0,
             });
         }
-        let storage = allocate_storage(len, exclude_from_wer)?;
+        let storage = allocate_storage(len, secret)?;
         Ok(Self { storage, len })
     }
 
@@ -336,17 +338,18 @@ impl Drop for Mapping {
     }
 }
 
-fn allocate_storage(len: usize, exclude_from_wer: bool) -> Result<Storage, SecretAllocError> {
+fn allocate_storage(len: usize, secret: bool) -> Result<Storage, SecretAllocError> {
     #[cfg(any(unix, windows))]
     {
-        if let Some(mapping) = allocate_tier1(len) {
-            return Ok(Storage::Mapped(mapping));
+        let best = if secret { allocate_tier1(len) } else { None };
+        match best {
+            Some(mapping) => Ok(Storage::Mapped(mapping)),
+            None => Ok(Storage::Mapped(allocate_guarded(len, secret)?)),
         }
-        Ok(Storage::Mapped(allocate_guarded(len, exclude_from_wer)?))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = exclude_from_wer;
+        let _ = secret;
         Ok(Storage::Heap(vec![0u8; len]))
     }
 }
@@ -369,11 +372,38 @@ fn allocate_tier1(len: usize) -> Option<Mapping> {
     if unsafe { libc::ftruncate(file.as_raw_fd(), total as libc::off_t) } != 0 {
         return None;
     }
-    // Refused over the limit of locked memory. The mapping stays valid after
-    // the descriptor is closed.
+    // The mapping stays valid after the descriptor is closed.
     let mut mapping = map_between_guards(len, Some(&file)).ok()?;
+    if !has_every_page(&mapping) {
+        // There is nothing to wipe, and to write there would end the program.
+        mapping.data_span = 0;
+        return None;
+    }
     mapping.tier = MemorySecurityTier::SecretMemfd;
     Some(mapping)
+}
+
+/// Asks for every page now, and says whether the system gives them all.
+///
+/// Over the limit of locked memory, Linux used to refuse the mapping. Since
+/// 2026 (CVE-2026-93243) it counts a page when something is first written
+/// there, together with those of the other programs of the same user, and over
+/// the limit it kills the program (`SIGBUS`). Only when it is the kernel itself
+/// that writes, the answer is an error.
+#[cfg(target_os = "linux")]
+fn has_every_page(mapping: &Mapping) -> bool {
+    (0..mapping.data_span).step_by(page_size()).all(|offset| {
+        // SAFETY: inside the data pages.
+        let first = unsafe { mapping.data.add(offset) }.as_ptr();
+        // Not the function of the C library, which can do without the kernel.
+        // SAFETY: the kernel writes one byte, where the program may write too.
+        let written = unsafe { libc::syscall(libc::SYS_getrandom, first, 1_usize, 0) };
+        if written == 1 {
+            // SAFETY: the page is there. New memory is all zeros.
+            unsafe { first.write(0) };
+        }
+        written == 1
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -451,10 +481,11 @@ fn map_between_guards(
 }
 
 #[cfg(unix)]
-fn allocate_guarded(len: usize, _exclude_from_wer: bool) -> Result<Mapping, SecretAllocError> {
+fn allocate_guarded(len: usize, secret: bool) -> Result<Mapping, SecretAllocError> {
     let mut mapping = map_between_guards(len, None)?;
     // SAFETY: the data pages are mapped and writable.
-    mapping.locked = unsafe { libc::mlock(mapping.data.as_ptr().cast(), mapping.data_span) } == 0;
+    mapping.locked =
+        secret && unsafe { libc::mlock(mapping.data.as_ptr().cast(), mapping.data_span) } == 0;
     if mapping.locked {
         mapping.tier = MemorySecurityTier::MlockedGuarded;
     }
@@ -462,7 +493,7 @@ fn allocate_guarded(len: usize, _exclude_from_wer: bool) -> Result<Mapping, Secr
 }
 
 #[cfg(windows)]
-fn allocate_guarded(len: usize, exclude_from_wer: bool) -> Result<Mapping, SecretAllocError> {
+fn allocate_guarded(len: usize, secret: bool) -> Result<Mapping, SecretAllocError> {
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect, VirtualUnlock, MEM_COMMIT,
         MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
@@ -499,7 +530,7 @@ fn allocate_guarded(len: usize, exclude_from_wer: bool) -> Result<Mapping, Secre
         return Err(SecretAllocError::AllocationFailed("VirtualProtect"));
     }
     // SAFETY: the data range is committed and writable.
-    let locked = unsafe { VirtualLock(data_ptr.cast(), data_span) } != 0;
+    let locked = secret && unsafe { VirtualLock(data_ptr.cast(), data_span) } != 0;
     let tier = if locked {
         MemorySecurityTier::MlockedGuarded
     } else {
@@ -508,7 +539,7 @@ fn allocate_guarded(len: usize, exclude_from_wer: bool) -> Result<Mapping, Secre
     let data = NonNull::new(data_ptr).ok_or(SecretAllocError::AllocationFailed(
         "VirtualAlloc guard offset",
     ))?;
-    if exclude_from_wer {
+    if secret {
         let wer_size = u32::try_from(data_span)
             .map_err(|_| SecretAllocError::AllocationFailed("WER memory block size"))?;
         // Register before any secret is copied into the allocation. Failure is
@@ -539,7 +570,7 @@ fn allocate_guarded(len: usize, exclude_from_wer: bool) -> Result<Mapping, Secre
         data_span,
         tier,
         locked,
-        wer_excluded: exclude_from_wer,
+        wer_excluded: secret,
     })
 }
 
@@ -656,34 +687,95 @@ mod tests {
         assert_eq!(secret.as_slice(), source);
     }
 
+    /// Puts this process, which has to be of the test alone, under a limit of
+    /// locked memory.
+    #[cfg(target_os = "linux")]
+    fn limit_locked_memory(bytes: usize) {
+        // It does not always bind the administrator.
+        // SAFETY: scalar arguments only.
+        let rc = unsafe {
+            match libc::geteuid() {
+                0 => libc::setresuid(65_534, 65_534, 65_534),
+                _ => 0,
+            }
+        };
+        assert_eq!(rc, 0, "setresuid: {}", std::io::Error::last_os_error());
+
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` points to a valid rlimit structure.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut limit) };
+        assert_eq!(rc, 0, "getrlimit: {}", std::io::Error::last_os_error());
+        limit.rlim_cur = limit.rlim_max.min(bytes as libc::rlim_t);
+        // SAFETY: `limit` points to a valid rlimit structure.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const limit) };
+        assert_eq!(rc, 0, "setrlimit: {}", std::io::Error::last_os_error());
+    }
+
+    /// Memory that the system grants only in part is weaker, and works: it does
+    /// not end the program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_goes_over_the_limit_is_weaker_and_works() {
+        const CHILD: &str = "PHANTOM_LIMIT_CHILD";
+        const LIMIT: usize = 64 * 1024;
+        if std::env::var_os(CHILD).is_none() {
+            let status = alone("what_goes_over_the_limit_is_weaker_and_works", CHILD, "1");
+            assert!(status.success(), "{status}");
+            return;
+        }
+        limit_locked_memory(LIMIT);
+        // An area that is larger, then many that are when put together.
+        for (areas, len) in [(1, 4 * LIMIT), (4 * LIMIT / 4096, 4096)] {
+            let mut secrets: Vec<_> = (0..areas)
+                .map(|_| SecretVec::new(len).expect("allocation must still succeed"))
+                .collect();
+            for secret in &mut secrets {
+                assert!(secret.iter().all(|byte| *byte == 0));
+                secret.fill(7);
+            }
+            assert!(secrets
+                .iter()
+                .flat_map(|secret| secret.iter())
+                .all(|byte| *byte == 7));
+            let last = secrets.last().expect("one area at least");
+            assert_ne!(last.tier(), MemorySecurityTier::SecretMemfd);
+        }
+    }
+
+    /// The same where the limit is looked at earlier: here a page is missing
+    /// because the file is too short for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_that_is_not_there_is_an_error_and_not_a_signal() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // SAFETY: the name ends with a zero.
+        let fd = unsafe { libc::memfd_create(c"short".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: a new descriptor, that nobody else owns.
+        let file = unsafe { OwnedFd::from_raw_fd(fd) };
+        let page = page_size();
+        for (pages, all_there) in [(5, true), (4, true), (3, false), (1, false)] {
+            // SAFETY: `file` is open.
+            let rc = unsafe { libc::ftruncate(file.as_raw_fd(), (pages * page) as libc::off_t) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            // A guard, three pages of data and the other guard.
+            let mut mapping = map_between_guards(3 * page, Some(&file)).expect("mapping");
+            assert_eq!(has_every_page(&mapping), all_there, "{pages} pages");
+            if !all_there {
+                mapping.data_span = 0;
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn secret_vec_falls_back_to_guarded_heap_when_mlock_denied() {
         if std::env::var_os("PHANTOM_MLOCK_CHILD").is_some() {
-            // The limit does not bind the administrator.
-            // SAFETY: scalar arguments only, in a process of its own.
-            let rc = unsafe {
-                match libc::geteuid() {
-                    0 => libc::setresuid(65_534, 65_534, 65_534),
-                    _ => 0,
-                }
-            };
-            assert_eq!(rc, 0, "setresuid: {}", std::io::Error::last_os_error());
-
-            let mut current = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `current` points to a valid rlimit structure.
-            let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut current) };
-            assert_eq!(rc, 0, "getrlimit: {}", std::io::Error::last_os_error());
-            let limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: current.rlim_max,
-            };
-            // SAFETY: `limit` points to a valid rlimit structure.
-            let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
-            assert_eq!(rc, 0, "setrlimit: {}", std::io::Error::last_os_error());
+            limit_locked_memory(0);
 
             // What was refused leaves nothing behind.
             let mappings = || {

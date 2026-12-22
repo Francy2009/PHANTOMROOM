@@ -295,6 +295,7 @@ fn open(key: &[u8], blob: &[u8], aad: &[u8]) -> VaultResult<SecretVec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secret_alloc::MemorySecurityTier;
 
     #[test]
     fn ram_vault_full_cycle() {
@@ -376,6 +377,18 @@ mod tests {
             zero_quota.insert(1, b"x"),
             Err(VaultError::QuotaExceeded { .. })
         ));
+    }
+
+    /// There is a limit to the memory that the system protects: encrypted files
+    /// would take it all, and leave none for their keys and for who opens them.
+    #[test]
+    fn what_is_encrypted_takes_no_protected_memory() {
+        let mut vault = RamVault::new(1024 * 1024).expect("vault");
+        vault.insert(1, b"content").expect("insert");
+        let entry = vault.entries.get(&1).expect("entry");
+        for ciphertext in [&entry.blob, &entry.wrapped_dek] {
+            assert_eq!(ciphertext.tier(), MemorySecurityTier::GuardedHeap);
+        }
     }
 
     #[test]
