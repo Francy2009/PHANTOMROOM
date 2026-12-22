@@ -64,9 +64,8 @@ fn take_terminal() -> std::io::Result<DefaultTerminal> {
 /// From here on an internal error, in any thread, ends the program like an
 /// emergency: nothing of it stays in RAM or on the screen.
 ///
-/// Only the place of the error is printed. The message of Rust may quote what
-/// the program was handling: "byte index 3 is not a char boundary; it is inside
-/// 'è' (bytes 2..4) of `…`", with the text of a message in it.
+/// Only the place of the error is printed. The message may quote what the
+/// program was handling: "called `Result::unwrap()` on an `Err` value: …".
 pub fn end_quietly_on_internal_errors() {
     std::panic::set_hook(Box::new(|info| {
         // Before anything that could fail in turn.
@@ -1424,9 +1423,7 @@ mod render_tests {
             let scratch = phantom_mem::claim_scratch().expect("scratch");
             std::fs::write(scratch.join("state"), "x").expect("state");
             println!("{}", scratch.display());
-            let text = "perché no".to_owned();
-            // Halfway through a letter.
-            let wrong = std::thread::spawn(move || text[..6].len());
+            let wrong = std::thread::spawn(|| panic!("no place for «what was written»"));
             panic!("still running: {:?}", wrong.join());
         }
 
@@ -1451,7 +1448,7 @@ mod render_tests {
         let told = String::from_utf8_lossy(&output.stderr);
         assert!(told.contains("errore interno ("), "{told}");
         assert!(
-            !told.contains("perch") && !told.contains("running"),
+            !told.contains("written") && !told.contains("running"),
             "{told}"
         );
     }

@@ -60,7 +60,7 @@ fn mac(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 fn forge_init(init: &mut HandshakeInit) {
     init.mac = mac(
-        b"phantomroom-init-v2",
+        b"phantomroom-init-v3",
         &[
             &init.x25519_public,
             &(init.mlkem_ek.len() as u64).to_le_bytes(),
@@ -72,7 +72,7 @@ fn forge_init(init: &mut HandshakeInit) {
 
 fn forge_resp(init: &HandshakeInit, resp: &mut HandshakeResp) {
     resp.mac = mac(
-        b"phantomroom-resp-v2",
+        b"phantomroom-resp-v3",
         &[
             &init.x25519_public,
             &(init.mlkem_ek.len() as u64).to_le_bytes(),
@@ -92,6 +92,7 @@ fn run(script: &Script) -> Option<()> {
     let mut received: HandshakeInit = deliver(&init, &script.init)?;
     if script.knows_the_code {
         forge_init(&mut received);
+        assert!(!script.init.is_empty() || received == init, "wrong MAC");
     }
     let init_intact = received == init;
     let commitment_intact = received.sas_commitment == init.sas_commitment;
@@ -106,6 +107,9 @@ fn run(script: &Script) -> Option<()> {
     let mut received: HandshakeResp = deliver(&resp, &script.resp)?;
     if script.knows_the_code {
         forge_resp(&init, &mut received);
+        // The answer to another first message has another MAC.
+        let untouched = init_intact && script.resp.is_empty();
+        assert!(!untouched || received == resp, "wrong MAC");
     }
     let intact = init_intact && received == resp;
     let finished = handshake_initiator_finish(initiator, &received);

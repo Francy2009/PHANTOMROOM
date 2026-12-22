@@ -25,13 +25,13 @@ fn chat(bytes: &[u8]) {
 
 fn code(text: &str) {
     if let Ok(code) = RoomCode::parse_lenient(text) {
-        assert_eq!(RoomCode::parse(&code.as_string()), Ok(code));
+        assert_eq!(RoomCode::parse(&code.as_string()), Ok(code.clone()));
         let (first, second) = code.halves();
         let typed = format!("{}\n{}", *first, *second);
         assert_eq!(RoomCode::parse_lenient(&typed), Ok(code));
     }
     if let Ok(code) = RoomCode::parse(text) {
-        assert_eq!(code.as_string(), text, "one way only to write a code");
+        assert_eq!(*code.as_string(), text, "one way only to write a code");
     }
     // What the screen says while a code is being typed.
     let _ = code_hint(text);

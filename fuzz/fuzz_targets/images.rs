@@ -40,7 +40,7 @@ fn check_filter(kind: CdrKind, picture: &[u8], native: Option<&[u8]>) {
     assert!(*again == *sent, "something was left");
     if let Some(native) = native {
         let sent = cdr_guest::process(&sent, kind.code()).expect("the filter broke a picture");
-        assert!(sent == native, "the filter changed a picture");
+        assert!(sent[..] == *native, "the filter changed a picture");
     }
 }
 
@@ -54,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
     if let Some(output) = &native {
         check(kind, output);
     }
-    check_filter(kind, data, native.as_deref());
+    check_filter(kind, data, native.as_ref().map(|output| &output[..]));
     if blake3::hash(data).as_bytes()[0] < 8 {
         if let Ok(output) = CdrEngine::sanitize(data, kind) {
             let native = native.expect("the sandbox accepts what the decoder refuses");
