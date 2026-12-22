@@ -24,8 +24,8 @@
 //!
 //! A path is closed for good when its stream ends, when a share fails its
 //! MAC, when it lags too much, or when it stays silent for
-//! [`PATH_SILENCE`] while the others go on. The tunnel continues with the
-//! other two; when only one is left, no more cells can be recovered and the
+//! [`PATH_SILENCE`] while the others go on: a stop of the whole network costs
+//! no path. The tunnel continues with the other two; when only one is left, no more cells can be recovered and the
 //! tunnel ends.
 
 use std::future::Future;
@@ -649,6 +649,8 @@ struct ReceiveLane {
     next: u64,
     /// When the last share arrived.
     heard: Instant,
+    /// Time passed since then in which the other paths went on.
+    silent: Duration,
 }
 
 impl ReceiveLane {
@@ -658,6 +660,7 @@ impl ReceiveLane {
             head: None,
             next: 0,
             heard: Instant::now(),
+            silent: Duration::ZERO,
         }
     }
 
@@ -701,6 +704,8 @@ async fn merge_shares(
     let mut written = 0usize;
     let mut patrol = tokio::time::interval(Duration::from_secs(1));
     patrol.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // When the patrol last passed, and the cells recovered until then.
+    let mut passed = (Instant::now(), 0u64);
     loop {
         if ready.is_none() {
             let heads: Vec<usize> = (0..PATHS).filter(|i| lanes[*i].head.is_some()).collect();
@@ -733,6 +738,7 @@ async fn merge_shares(
                 match share {
                     Some(share) => {
                         lane.heard = Instant::now();
+                        lane.silent = Duration::ZERO;
                         // Shares are numbered by position. Already recovered
                         // without this path: drop it.
                         if lane.next >= wanted {
@@ -758,10 +764,18 @@ async fn merge_shares(
                 }
             },
             _ = patrol.tick() => {
+                // No cell recovered: the whole network stopped, not one path.
+                let others_went_on = wanted > passed.1;
+                let since = passed.0.elapsed();
+                passed = (Instant::now(), wanted);
+                if !others_went_on {
+                    continue;
+                }
                 for (index, lane) in lanes.iter_mut().enumerate() {
+                    lane.silent += since.min(lane.heard.elapsed());
                     if lane.shares.is_some()
                         && wanted.saturating_sub(lane.next) >= SILENCE_MIN_LAG
-                        && lane.heard.elapsed() >= PATH_SILENCE
+                        && lane.silent >= PATH_SILENCE
                     {
                         lane.shares = None;
                         board.close(index, false);
@@ -774,4 +788,4 @@ async fn merge_shares(
 
 #[cfg(test)]
 #[path = "multipath_tests.rs"]
-mod tests;
+pub(crate) mod tests;

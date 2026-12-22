@@ -565,6 +565,45 @@ async fn a_guard_that_freezes_is_reported_and_the_conversation_restarts() {
     }
 }
 
+/// The whole network stops, for longer than anybody has to answer, and goes on.
+/// Conversations renew their keys every few seconds: these are at different
+/// points when it happens, and none may take the stop for a missing answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_the_whole_network_ends_no_conversation() {
+    const STOP: Duration = Duration::from_secs(50);
+    let mut people = futures::future::join_all((0..6).map(|number| async move {
+        tokio::time::sleep(Duration::from_millis(1300) * number).await;
+        let policy = if number % 2 == 0 {
+            PathPolicy::Allow
+        } else {
+            PathPolicy::Request
+        };
+        meet(MetronomeGear::Balanced, policy).await
+    }))
+    .await;
+    for (host, joiner) in &mut people {
+        talk(host, joiner, "prima", 1).await.expect("chat");
+    }
+    let before: Vec<_> = people.iter().map(|(_, joiner)| joiner.paths).collect();
+    let relays = (0..).take_while(|relay| relay_dir(*relay).exists());
+    let network: Vec<Broken> = relays.map(Broken::frozen).collect();
+    println!("    {} relays stopped", network.len());
+    tokio::time::sleep(STOP).await;
+    drop(network);
+    let ended: Vec<String> =
+        futures::future::join_all(people.iter_mut().map(|(host, joiner)| async {
+            let times = talk(host, joiner, "dopo", 10).await;
+            times.map(|mut times| report("after the stop", &mut times))
+        }))
+        .await
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(ended.is_empty(), "{ended:#?}");
+    let after: Vec<_> = people.iter().map(|(_, joiner)| joiner.paths).collect();
+    assert_eq!(after, before, "no path was given up");
+}
+
 /// What the local network sees: session and background noise must weigh the
 /// same, with one path and with three.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

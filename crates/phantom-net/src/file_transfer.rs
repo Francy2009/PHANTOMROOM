@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use phantom_crypto::pq_ratchet::{
     RatchetCell, CELL_FILE_ACCEPT, CELL_FILE_CHUNK, CELL_FILE_COMPLETE, CELL_FILE_OFFER,
-    CELL_FILE_REJECT, CELL_PANIC_WIPE,
+    CELL_FILE_REJECT, CELL_PANIC_WIPE, LIVE_GAP,
 };
 use phantom_mem::{RamVault, SecretVec, VaultError};
 use phantom_wasm_cdr::{CdrEngine, CdrKind};
@@ -80,14 +80,24 @@ fn defer_panic(deferred: &mut VecDeque<RatchetCell>, cell: RatchetCell) {
 }
 
 /// Receives one cell with a deadline so a stalled peer cannot freeze the
-/// dispatcher forever.
+/// dispatcher forever. The time in which the network is stopped does not
+/// count.
 async fn recv_with_timeout(
     receiver: &mut TunnelReceiver,
     timeout: Duration,
 ) -> Result<RatchetCell, NetError> {
-    tokio::time::timeout(timeout, receiver.recv())
-        .await
-        .map_err(|_| NetError::Timeout)?
+    let start = receiver.alive();
+    let mut left = timeout;
+    loop {
+        if let Ok(cell) = tokio::time::timeout(left, receiver.recv()).await {
+            return cell;
+        }
+        left = timeout.saturating_sub(receiver.alive().saturating_sub(start));
+        // The last cell may be a moment old.
+        if left <= LIVE_GAP {
+            return Err(NetError::Timeout);
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -489,6 +499,7 @@ mod tests {
 
     use super::*;
     use crate::isochronous::{IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelTasks};
+    use crate::multipath::tests::{circuit, Fault};
 
     fn tunnels(
         root: u8,
@@ -809,6 +820,93 @@ mod tests {
             "in the middle of the file: {pieces}"
         );
         assert!(arrived - written < Duration::from_secs(1));
+    }
+
+    /// A stop of the network counts neither for who sends nor for who
+    /// receives, at the offer, in the middle and at the confirmation. A person
+    /// who is there and does not answer does.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_survives_a_stop_of_the_network() {
+        let contents = vec![7u8; 100 * FILE_CHUNK_BYTES];
+        // Pieces received before the stop. The other end takes some time to
+        // answer, so the waits have already begun when the network stops.
+        for (before, thinking) in [(0, 15), (50, 0), (100, 15)] {
+            let (host, joiner, circuit) = circuit(Duration::from_millis(80));
+            let tunnel = |stream, role| {
+                IsochronousTunnel::spawn(stream, [37; 32], role, TunnelConfig::default())
+            };
+            let (host, _host_tasks) = tunnel(host, TunnelRole::Initiator);
+            let (joiner, _joiner_tasks) = tunnel(joiner, TunnelRole::Responder);
+            let (sender, mut receiver) = host.split();
+            let (remote_sender, mut remote_receiver) = joiner.split();
+            let stop = move || {
+                let circuit = circuit.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(thinking)).await;
+                    circuit.set(Fault::Frozen);
+                    tokio::time::sleep(Duration::from_secs(45)).await;
+                    circuit.set(Fault::None);
+                }
+            };
+            let remote = async {
+                let mut pieces = 0;
+                loop {
+                    let cell = recv_with_timeout(&mut remote_receiver, FILE_CHUNK_TIMEOUT)
+                        .await
+                        .expect("the person who receives keeps waiting");
+                    match cell.cell_type {
+                        CELL_FILE_OFFER => {
+                            if before == 0 {
+                                stop().await;
+                            }
+                            send_control(&remote_sender, CELL_FILE_ACCEPT, cell.stream_id)
+                                .await
+                                .expect("accept");
+                        }
+                        CELL_FILE_CHUNK => {
+                            pieces += 1;
+                            if pieces == before && before < 100 {
+                                tokio::spawn(stop());
+                            }
+                        }
+                        CELL_FILE_COMPLETE => break,
+                        other => panic!("cell {other}"),
+                    }
+                }
+                if before == 100 {
+                    stop().await;
+                }
+                FileTransfer::acknowledge(&remote_sender, TunnelRole::Responder)
+                    .await
+                    .expect("acknowledge");
+            };
+            let (sent, ()) = tokio::join!(
+                FileTransfer::send(
+                    &sender,
+                    &mut receiver,
+                    TunnelRole::Initiator,
+                    "lungo.txt",
+                    CdrKind::Text,
+                    &contents,
+                ),
+                remote
+            );
+            sent.unwrap_or_else(|error| panic!("stopped after {before} pieces: {error}"));
+
+            // Nobody answers, although the network works.
+            let asked = tokio::time::Instant::now();
+            let unanswered = FileTransfer::send(
+                &sender,
+                &mut receiver,
+                TunnelRole::Initiator,
+                "ignorato.txt",
+                CdrKind::Text,
+                b"ciao",
+            )
+            .await;
+            assert!(matches!(unanswered, Err(NetError::Timeout)));
+            assert_eq!(asked.elapsed().as_secs(), FILE_ACCEPT_TIMEOUT.as_secs());
+        }
     }
 
     #[tokio::test(start_paused = true)]

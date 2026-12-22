@@ -109,8 +109,18 @@ pub const CHECKPOINT_EVERY_GENERATIONS: u64 = 8;
 /// Maximum out-of-order message keys retained per receive chain.
 pub const MAX_SKIPPED_MESSAGE_KEYS: usize = 32;
 
-/// Maximum time allowed for a re-key response.
+/// Maximum time allowed for a re-key response, counted only while cells go
+/// both ways: see [`LIVE_GAP`].
 pub const REKEY_TIMEOUT_SECS: u64 = 30;
+
+/// Longest wait between two cells that still counts as a working connection
+/// (the slowest metronome sends four a second).
+///
+/// Limits on what the other person must do are measured in the time the
+/// connection works. When the network stops they stop with it, instead of
+/// closing the conversation; a person who goes on sending cells but never
+/// does what is expected still runs out of time.
+pub const LIVE_GAP: Duration = Duration::from_secs(1);
 
 const CELL_AAD: &[u8] = b"phantomroom-ratchet-cell-v1";
 const INIT_PAYLOAD_LEN: usize = X25519_PUBLIC_KEY_LEN + MLKEM768_ENCAPS_KEY_LEN;
@@ -329,11 +339,39 @@ fn try_chain_candidate(
     None
 }
 
+/// Time during which cells were flowing in one direction.
+struct LiveClock {
+    last: Instant,
+    total: Duration,
+}
+
+impl LiveClock {
+    const fn starting(now: Instant) -> Self {
+        Self {
+            last: now,
+            total: Duration::ZERO,
+        }
+    }
+
+    fn cell(&mut self, now: Instant) {
+        self.total += now.saturating_duration_since(self.last).min(LIVE_GAP);
+        self.last = now;
+    }
+}
+
 struct InitiatorRekey {
     x_secret: Zeroizing<[u8; 32]>,
     mlkem_dk: DecapsulationKey<MlKem768>,
     init_wire: Vec<u8>,
-    started_at: Instant,
+    sent: LiveClock,
+    received: LiveClock,
+}
+
+impl InitiatorRekey {
+    /// The response had all the time it needs, in both directions.
+    fn overdue(&self) -> bool {
+        self.sent.total.min(self.received.total) >= Duration::from_secs(REKEY_TIMEOUT_SECS)
+    }
 }
 
 struct RekeyActivation {
@@ -459,11 +497,22 @@ impl PqDoubleRatchet {
     /// Encrypts a cell. The returned vector may contain a re-key init cell
     /// followed by the data cell; the caller must send them in order.
     pub fn encrypt(&mut self, cell: &RatchetCell) -> Result<Vec<Vec<u8>>, RatchetError> {
+        self.encrypt_at(cell, Instant::now())
+    }
+
+    fn encrypt_at(
+        &mut self,
+        cell: &RatchetCell,
+        now: Instant,
+    ) -> Result<Vec<Vec<u8>>, RatchetError> {
         self.ensure_rekey_not_timed_out()?;
+        if let Some(pending) = &mut self.pending_rekey {
+            pending.sent.cell(now);
+        }
         let plaintext = Zeroizing::new(cell.encode_plaintext()?);
         let mut outgoing = Vec::new();
-        if self.should_rekey() {
-            if let Some(init_wire) = self.start_rekey()? {
+        if self.should_rekey(now) {
+            if let Some(init_wire) = self.start_rekey(now)? {
                 outgoing.push(init_wire);
             }
         }
@@ -480,6 +529,10 @@ impl PqDoubleRatchet {
     /// re-key operation succeeds. A responder keeps its old chains until the
     /// caller transmits the response and invokes [`Self::control_sent`].
     pub fn decrypt(&mut self, wire: &[u8]) -> Result<DecryptOutcome, RatchetError> {
+        self.decrypt_at(wire, Instant::now())
+    }
+
+    fn decrypt_at(&mut self, wire: &[u8], now: Instant) -> Result<DecryptOutcome, RatchetError> {
         self.ensure_rekey_not_timed_out()?;
         if wire.len() != CELL_WIRE_LEN {
             return Err(RatchetError::InvalidCellLength {
@@ -488,6 +541,9 @@ impl PqDoubleRatchet {
             });
         }
         let candidate = self.recv.try_decrypt_candidate(wire)?;
+        if let Some(pending) = &mut self.pending_rekey {
+            pending.received.cell(now);
+        }
         let cell = RatchetCell::decode_plaintext(&candidate.plaintext[..])?;
 
         let mut outgoing = Vec::new();
@@ -520,7 +576,7 @@ impl PqDoubleRatchet {
         }
         if let Some(activation) = activation {
             self.pending_rekey.take();
-            self.apply_activation(activation);
+            self.apply_activation(activation, now);
         }
         Ok(DecryptOutcome { cell, outgoing })
     }
@@ -538,11 +594,11 @@ impl PqDoubleRatchet {
             .pending_activation
             .take()
             .expect("pending re-key exists");
-        self.apply_activation(pending.activation);
+        self.apply_activation(pending.activation, Instant::now());
         true
     }
 
-    fn apply_activation(&mut self, activation: RekeyActivation) {
+    fn apply_activation(&mut self, activation: RekeyActivation, now: Instant) {
         let (send_key, recv_key) = initial_chain_keys(&activation.chain_seed, self.role);
         self.send = ChainState::new(send_key);
         self.recv.switch_to(ChainState::new(recv_key));
@@ -553,26 +609,29 @@ impl PqDoubleRatchet {
             self.checkpoint_fresh = true;
         }
         self.cells_since_rekey = 0;
-        self.last_rekey = Instant::now();
+        self.last_rekey = now;
     }
 
     fn ensure_rekey_not_timed_out(&self) -> Result<(), RatchetError> {
-        if self.pending_rekey.as_ref().is_some_and(|pending| {
-            pending.started_at.elapsed() >= Duration::from_secs(REKEY_TIMEOUT_SECS)
-        }) {
+        if self
+            .pending_rekey
+            .as_ref()
+            .is_some_and(InitiatorRekey::overdue)
+        {
             return Err(RatchetError::RekeyTimeout);
         }
         Ok(())
     }
 
-    fn should_rekey(&self) -> bool {
+    fn should_rekey(&self, now: Instant) -> bool {
         self.role == Role::Initiator
             && self.pending_rekey.is_none()
             && (self.cells_since_rekey >= REKEY_INTERVAL_CELLS
-                || self.last_rekey.elapsed() >= Duration::from_secs(REKEY_INTERVAL_SECS))
+                || now.saturating_duration_since(self.last_rekey)
+                    >= Duration::from_secs(REKEY_INTERVAL_SECS))
     }
 
-    fn start_rekey(&mut self) -> Result<Option<Vec<u8>>, RatchetError> {
+    fn start_rekey(&mut self, now: Instant) -> Result<Option<Vec<u8>>, RatchetError> {
         if self.pending_rekey.is_some() {
             return Ok(None);
         }
@@ -592,7 +651,8 @@ impl PqDoubleRatchet {
             x_secret: x_secret_bytes,
             mlkem_dk,
             init_wire: init_wire.clone(),
-            started_at: Instant::now(),
+            sent: LiveClock::starting(now),
+            received: LiveClock::starting(now),
         });
         Ok(Some(init_wire))
     }
@@ -965,6 +1025,80 @@ mod tests {
         );
     }
 
+    /// Both ends with a re-key proposed at `start` whose answer has not left
+    /// yet, and the answer.
+    fn waiting_for_the_answer(start: Instant) -> (PqDoubleRatchet, PqDoubleRatchet, Vec<u8>) {
+        let root = [0x36u8; 32];
+        let mut host = PqDoubleRatchet::new_initiator(root);
+        let mut joiner = PqDoubleRatchet::new_responder(root);
+        host.cells_since_rekey = REKEY_INTERVAL_CELLS;
+        let wires = host.encrypt_at(&noise(), start).expect("encrypt");
+        assert_eq!(wires.len(), 2, "re-key init + data");
+        let init = joiner.decrypt_at(&wires[0], start).expect("rekey init");
+        joiner.decrypt_at(&wires[1], start).expect("data");
+        (host, joiner, init.outgoing[0].clone())
+    }
+
+    fn noise() -> RatchetCell {
+        RatchetCell::new(CELL_CHAFF, 0, Vec::new()).expect("cell")
+    }
+
+    /// Whatever the moment in which the network stops, and for however long,
+    /// the answer is still good when it arrives.
+    #[test]
+    fn a_stop_of_the_network_does_not_expire_a_rekey() {
+        for stop in [40, 24 * 3600] {
+            let start = Instant::now();
+            let (mut host, mut joiner, answer) = waiting_for_the_answer(start);
+            let back = start + Duration::from_secs(stop);
+            // What was on its way arrives at once, before the answer.
+            for _ in 0..20 {
+                let wire = joiner.encrypt_at(&noise(), start).expect("noise").remove(0);
+                host.decrypt_at(&wire, back).expect("late cell");
+                let sent = host.encrypt_at(&noise(), back).expect("still open");
+                assert_eq!(sent.len(), 1, "one re-key at a time");
+            }
+            host.decrypt_at(&answer, back).expect("late answer");
+            assert!(joiner.control_sent(&answer));
+            assert_eq!((host.generation(), joiner.generation()), (1, 1));
+        }
+    }
+
+    /// Who goes on talking without ever answering would keep the old keys in
+    /// use: the conversation ends. One direction alone proves nothing, because
+    /// the proposal, or the answer, may be waiting in the other.
+    #[test]
+    fn a_rekey_never_answered_expires_while_cells_flow() {
+        let limit = Duration::from_secs(REKEY_TIMEOUT_SECS);
+        for (sending, receiving) in [(true, true), (true, false), (false, true)] {
+            // The slowest metronome, and cells too rare to count in full.
+            for (gap, live) in [(250, 250), (10_000, 1_000)] {
+                let start = Instant::now();
+                let (mut host, mut joiner, answer) = waiting_for_the_answer(start);
+                let steps = u32::try_from(limit.as_millis() / live).expect("steps");
+                let mut now = start;
+                for step in 1..=2 * steps {
+                    now += Duration::from_millis(gap);
+                    let expired = sending && receiving && step > steps;
+                    if receiving {
+                        let wire = joiner.encrypt_at(&noise(), now).expect("noise").remove(0);
+                        assert_eq!(host.decrypt_at(&wire, now).is_err(), expired, "{step}");
+                    }
+                    if sending {
+                        let sent = host.encrypt_at(&noise(), now);
+                        assert_eq!(sent.is_err(), expired, "{step}");
+                    }
+                }
+                let late = host.decrypt_at(&answer, now);
+                if sending && receiving {
+                    assert_eq!(late, Err(RatchetError::RekeyTimeout));
+                } else {
+                    assert_eq!(late.expect("answer").cell.cell_type, CELL_RATCHET_KEM_RESP);
+                }
+            }
+        }
+    }
+
     #[test]
     fn retained_rekey_root_does_not_reconstruct_chain_seeds() {
         let root = [0x34u8; 32];
@@ -1063,7 +1197,8 @@ mod tests {
             x_secret: Zeroizing::new(vectors::array("ratchet.rekey_x25519_secret")),
             mlkem_dk: DecapsulationKey::from_seed(seed.into()),
             init_wire: rekey,
-            started_at: Instant::now(),
+            sent: LiveClock::starting(Instant::now()),
+            received: LiveClock::starting(Instant::now()),
         });
         let answer = host.decrypt(&vectors::bytes("ratchet.rekey_resp"));
         assert_eq!(

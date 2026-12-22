@@ -15,7 +15,7 @@ const ROOT: [u8; 32] = [0x5Au8; 32];
 // ---- simulated circuits ---------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     None,
     /// Accepts bytes, delivers nothing.
     Frozen,
@@ -32,14 +32,14 @@ type DeliveryLog = Arc<Mutex<Vec<(Instant, usize)>>>;
 
 /// Handle on a running circuit.
 #[derive(Clone)]
-struct Circuit {
+pub(crate) struct Circuit {
     fault: watch::Sender<Fault>,
     /// Chunks delivered towards the joiner.
     towards_joiner: DeliveryLog,
 }
 
 impl Circuit {
-    fn set(&self, fault: Fault) {
+    pub(crate) fn set(&self, fault: Fault) {
         self.fault.send_replace(fault);
     }
 
@@ -101,7 +101,7 @@ async fn relay(
 }
 
 /// A circuit between the host's end and the joiner's end.
-fn circuit(latency: Duration) -> (BoxedPath, BoxedPath, Circuit) {
+pub(crate) fn circuit(latency: Duration) -> (BoxedPath, BoxedPath, Circuit) {
     let (host, host_far) = tokio::io::duplex(8 * 1024);
     let (joiner, joiner_far) = tokio::io::duplex(8 * 1024);
     let (fault, _) = watch::channel(Fault::None);
@@ -358,6 +358,46 @@ async fn a_short_pause_does_not_cost_the_path() {
     expect_cells(&mut joiner, 1_000, 2_000).await;
     assert_eq!(host_status.borrow().open, [false, true, true]);
     assert_eq!(joiner_status.borrow().open, [false, true, true]);
+}
+
+/// A stop of the whole network is nobody's fault: however long it lasts, a
+/// path that comes back after the others is not a silent one.
+#[tokio::test(start_paused = true)]
+async fn a_stop_of_the_whole_network_costs_no_path() {
+    for stop in [45, 600] {
+        for last in 0..PATHS {
+            let (host, joiner, circuits) = open_paths([Some(80), Some(120), Some(150)]);
+            let (host, host_status) = MultipathTunnel::spawn(host);
+            let (mut joiner, joiner_status) = MultipathTunnel::spawn(joiner);
+            let (_host_read, mut host_write) = tokio::io::split(host);
+            tokio::spawn(async move {
+                for number in 0..2_000 {
+                    host_write.write_all(&cell(number)).await.expect("write");
+                    tokio::time::sleep(Duration::from_millis(31)).await;
+                }
+                std::future::pending::<()>().await;
+            });
+            expect_cells(&mut joiner, 0, 10).await;
+            for circuit in &circuits {
+                circuit.set(Fault::Frozen);
+            }
+            tokio::time::sleep(Duration::from_secs(stop)).await;
+            for (path, circuit) in circuits.iter().enumerate() {
+                if path != last {
+                    circuit.set(Fault::None);
+                }
+            }
+            let resume = circuits[last].clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(PATH_SILENCE - Duration::from_secs(5)).await;
+                resume.set(Fault::None);
+            });
+            expect_cells(&mut joiner, 10, 2_000).await;
+            for status in [&host_status, &joiner_status] {
+                assert_eq!(status.borrow().open, [true; PATHS], "{stop} s, path {last}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

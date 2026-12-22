@@ -93,6 +93,11 @@ All notable changes to PHANTOMROOM are documented here.
 - A connection that stopped without closing was never reported, and messages
   looked sent. After 20 seconds without a cell the app now says so, and again
   when the connection is back.
+- When the whole network stopped for more than about 30 seconds and then went on,
+  the conversation could close, a file on its way fail and one of the three paths
+  be given up. The time that the other person has to answer now runs only while
+  cells arrive. A connection that is really lost, for example by changing Wi-Fi
+  network, still ends the conversation.
 
 ### Changed
 - Background noise now has the rhythm of a real session, one cell per path at

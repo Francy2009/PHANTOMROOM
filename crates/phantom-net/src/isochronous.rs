@@ -7,13 +7,14 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use phantom_crypto::pq_ratchet::{
     PqDoubleRatchet, RatchetCell, RatchetCheckpoint, CELL_CHAFF, CELL_DATA_LEN, CELL_FILE_CHUNK,
     CELL_FILE_COMPLETE, CELL_PANIC_WIPE, CELL_RATCHET_KEM_INIT, CELL_RATCHET_KEM_RESP,
-    CELL_WIRE_LEN,
+    CELL_WIRE_LEN, LIVE_GAP,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -125,6 +126,7 @@ pub struct TunnelConnection {
     gear: mpsc::Sender<MetronomeGear>,
     checkpoints: watch::Receiver<RatchetCheckpoint>,
     silence: watch::Receiver<bool>,
+    alive: Arc<AtomicU64>,
 }
 
 impl TunnelConnection {
@@ -143,6 +145,7 @@ impl TunnelConnection {
                 security: self.security,
                 checkpoints: self.checkpoints,
                 silence: self.silence,
+                alive: self.alive,
             },
         )
     }
@@ -210,6 +213,7 @@ pub struct TunnelReceiver {
     security: mpsc::UnboundedReceiver<()>,
     checkpoints: watch::Receiver<RatchetCheckpoint>,
     silence: watch::Receiver<bool>,
+    alive: Arc<AtomicU64>,
 }
 
 impl TunnelReceiver {
@@ -235,6 +239,13 @@ impl TunnelReceiver {
         self.silence.clone()
     }
 
+    /// For how long cells have been arriving. It stands still while the
+    /// network does (see [`LIVE_GAP`]).
+    #[must_use]
+    pub fn alive(&self) -> Duration {
+        Duration::from_micros(self.alive.load(Atomic::Relaxed))
+    }
+
     /// A second receiver, filled by hand through the returned sender. Whoever
     /// reads the tunnel can so handle some cells at once and pass the others to
     /// [`FileTransfer`](crate::FileTransfer), which wants a receiver.
@@ -247,6 +258,7 @@ impl TunnelReceiver {
             security,
             checkpoints: self.checkpoints.clone(),
             silence: self.silence.clone(),
+            alive: Arc::clone(&self.alive),
         };
         (sender, branch)
     }
@@ -312,6 +324,7 @@ impl IsochronousTunnel {
         let (control_tx, control_rx) = mpsc::channel(256);
         let (gear_tx, gear_rx) = mpsc::channel(8);
         let (silence_tx, silence_rx) = watch::channel(false);
+        let alive = Arc::new(AtomicU64::new(0));
 
         let send_task = tokio::spawn(send_loop(
             writer,
@@ -336,6 +349,7 @@ impl IsochronousTunnel {
                 control: control_tx,
                 checkpoints: checkpoint_tx,
                 silence: silence_tx,
+                alive: Arc::clone(&alive),
             },
             config.frame_observer,
         ));
@@ -350,6 +364,7 @@ impl IsochronousTunnel {
                 gear: gear_tx,
                 checkpoints: checkpoint_rx,
                 silence: silence_rx,
+                alive,
             },
             TunnelTasks {
                 send: send_task,
@@ -648,6 +663,7 @@ struct ReceiveChannels {
     control: mpsc::Sender<Vec<u8>>,
     checkpoints: Arc<watch::Sender<RatchetCheckpoint>>,
     silence: watch::Sender<bool>,
+    alive: Arc<AtomicU64>,
 }
 
 async fn recv_loop<R>(
@@ -664,13 +680,18 @@ async fn recv_loop<R>(
         control,
         checkpoints,
         silence,
+        alive,
     } = channels;
     let mut wire = vec![0u8; CELL_WIRE_LEN];
     let mut consecutive_invalid = 0u32;
+    let mut heard = tokio::time::Instant::now();
     loop {
         if read_cell(&mut reader, &mut wire, &silence).await.is_err() {
             break;
         }
+        let gap = heard.elapsed().min(LIVE_GAP);
+        heard = tokio::time::Instant::now();
+        alive.fetch_add(gap.as_micros() as u64, Atomic::Relaxed);
         if let Some(observer) = &observer {
             let _ = observer.send((Instant::now(), wire.len()));
         }

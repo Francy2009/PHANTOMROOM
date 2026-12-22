@@ -79,7 +79,9 @@ più veloce.
 - una quota non supera il controllo;
 - resta indietro di 1024 celle (32 secondi alla velocità normale, 8 a quella
   veloce, 4 minuti a quella lenta);
-- tace per 30 secondi mentre gli altri vanno avanti di almeno 32 celle.
+- tace per 30 secondi mentre gli altri vanno avanti di almeno 32 celle. Il tempo
+  in cui si ferma tutta la rete non conta: quando riparte, un percorso che torna
+  dopo gli altri non viene chiuso.
 
 A 2 percorsi su 3 compare un avviso, perché non c'è più margine. Sotto i 2 la
 conversazione si chiude: con una quota sola non si legge niente. Un percorso

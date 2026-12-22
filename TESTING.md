@@ -42,6 +42,8 @@ commit that gets signed.
 | Wants the session to use one circuit only | An error, never a silent fallback | `no_silent_fallback_to_one_path`, `an_altered_offer_is_refused` |
 | Connects to the address without knowing the code | Cannot become a path, cannot block the opening | `strangers_cannot_become_a_path`, `a_flood_of_strangers_ends_the_opening`, fuzz `strangers` |
 | Freezes or kills relays | The conversation goes on or the app says that it stopped | `a_relay_dies_…`, `a_relay_freezes_…`, `a_guard_that_freezes_…` (Tor), `silence_is_reported_until_it_ends` |
+| Stops the whole network for a while | The conversation, its paths and the files on their way are still there afterwards | `a_stop_of_the_whole_network_ends_no_conversation` (Tor), `a_stop_of_the_whole_network_costs_no_path`, `a_file_survives_a_stop_of_the_network` |
+| Never answers a renewal of the keys | The conversation ends: old keys are not used forever | `a_rekey_never_answered_expires_while_cells_flow` |
 | Sends a hostile picture or document | Rebuilt from its pixels inside the sandbox, within limits, or refused | `cdr_bomb_is_stopped_within_budget`, `a_long_decoding_does_not_consume_the_stack`, `png_exif_metadata_is_removed_and_pixels_survive`, fuzz `images`, fuzz `files` |
 | Hides commands or reversed text in a message or in a file name | Removed before anything is shown | `chat_sanitizer_strips_ansi_and_bidi`, `a_received_name_shows_what_it_is`, fuzz `text`, fuzz `files` |
 | Reads the memory of the process, or a core dump | Secrets are left out of dumps; guard pages stop reads that run over | `secrets_are_left_out_of_core_dumps`, `guard_pages_stop_reads_outside_the_secret`, AddressSanitizer, Valgrind |
