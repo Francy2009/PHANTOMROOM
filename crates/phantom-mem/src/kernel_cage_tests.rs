@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use super::*;
+use crate::secret_alloc::SecretVec;
 
 const CHILD: &str = "PHANTOM_CAGE_CHILD";
 
@@ -406,7 +407,9 @@ fn a_compromised_program_finds_every_way_out_closed() {
             "system call {number}"
         );
     }
-    for number in [libc::SYS_clone3, 0x4000_0000 | libc::SYS_getpid] {
+    // Many of the newer ones do not exist yet, or not here.
+    let missing = [libc::SYS_clone3, 0x4000_0000 | libc::SYS_getpid];
+    for number in missing.into_iter().chain(NEWEST_SYSCALL + 1..700) {
         let error = call(number, [-1; 6]).expect_err("missing system call");
         assert_eq!(
             error.raw_os_error(),
@@ -420,13 +423,13 @@ fn a_compromised_program_finds_every_way_out_closed() {
 fn the_cage_leaves_what_the_application_needs() {
     let Some(caged) = caged() else {
         let around = Surroundings::new("needs");
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let (mut stream, _) = around.tcp[0].accept().expect("connection");
-                stream.write_all(b"hello").expect("greeting");
-            });
-            around.enter("the_cage_leaves_what_the_application_needs");
+        let listener = around.tcp[0].try_clone().expect("listener");
+        // Nobody waits for it: the caged program may fail before it connects.
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("connection");
+            stream.write_all(b"hello").expect("greeting");
         });
+        around.enter("the_cage_leaves_what_the_application_needs");
         return;
     };
     // Like a pluggable transport, which must be started before.
@@ -437,7 +440,10 @@ fn the_cage_leaves_what_the_application_needs() {
         .expect("transport");
     let mut rules = caged.rules();
     rules.children.push(transport.id());
+    let protection = || SecretVec::new(1).expect("protected memory").tier();
+    let best = protection();
     engage_kernel_cage(&rules).expect("kernel cage");
+    assert_eq!(protection(), best);
 
     assert_eq!(
         std::fs::read(caged.dir.join("documents/letter")).expect("letter"),

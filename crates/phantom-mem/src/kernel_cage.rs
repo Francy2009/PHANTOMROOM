@@ -22,7 +22,8 @@
 //! The Seccomp filter is a denylist rather than a full allowlist because Arti
 //! and the async runtime use a large, version-dependent syscall surface. Where
 //! the application needs few cases of a system call (`ioctl`, `fcntl`,
-//! `socket`), only those are allowed.
+//! `socket`), only those are allowed. System calls newer than the ones it needs
+//! do not exist for it: a new version of Linux does not open new ways out.
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,6 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_process_vm_readv,
     libc::SYS_process_vm_writev,
     libc::SYS_process_madvise,
-    libc::SYS_process_mrelease,
     libc::SYS_pidfd_open,
     libc::SYS_pidfd_getfd,
     libc::SYS_pidfd_send_signal,
@@ -80,7 +80,6 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_chmod,
     libc::SYS_fchmod,
     libc::SYS_fchmodat,
-    libc::SYS_fchmodat2,
     libc::SYS_chown,
     libc::SYS_fchown,
     libc::SYS_lchown,
@@ -94,9 +93,6 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_removexattr,
     libc::SYS_lremovexattr,
     libc::SYS_fremovexattr,
-    SYS_SETXATTRAT,
-    SYS_REMOVEXATTRAT,
-    SYS_FILE_SETATTR,
     // Namespaces and mounts.
     libc::SYS_unshare,
     libc::SYS_setns,
@@ -111,7 +107,6 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_fsmount,
     libc::SYS_fspick,
     libc::SYS_mount_setattr,
-    SYS_OPEN_TREE_ATTR,
     // Files opened behind the back of Landlock, and watching what others do
     // with theirs.
     libc::SYS_open_by_handle_at,
@@ -160,15 +155,10 @@ pub const DENIED_SYSCALL_NUMBERS: &[i64] = &[
     libc::SYS_adjtimex,
 ];
 
-// Not in `libc` yet. New system calls have the same number everywhere.
+/// The newest system call that the application needs. Those after it, such as
+/// `fchmodat2` or `fchroot`, do not exist inside the cage.
 #[cfg(target_os = "linux")]
-const SYS_SETXATTRAT: i64 = 463;
-#[cfg(target_os = "linux")]
-const SYS_REMOVEXATTRAT: i64 = 466;
-#[cfg(target_os = "linux")]
-const SYS_OPEN_TREE_ATTR: i64 = 467;
-#[cfg(target_os = "linux")]
-const SYS_FILE_SETATTR: i64 = 469;
+const NEWEST_SYSCALL: i64 = libc::SYS_memfd_secret;
 
 /// The only requests `ioctl` takes: state and size of the terminal, bytes
 /// waiting to be read, blocking and inheritance of a descriptor.
@@ -404,9 +394,8 @@ fn apply_seccomp(rules: &CageRules) -> KernelResult<()> {
         BTreeMap::from([(libc::SYS_clone3, Vec::new())]),
         libc::ENOSYS,
     )?;
-    #[cfg(target_arch = "x86_64")]
-    seccompiler::apply_filter_all_threads(&NO_X32)
-        .map_err(|_| KernelError::Rejected("seccomp x32 TSYNC failed"))?;
+    seccompiler::apply_filter_all_threads(&NOTHING_NEWER)
+        .map_err(|_| KernelError::Rejected("seccomp TSYNC failed"))?;
 
     let mut denied: BTreeMap<i64, Vec<SeccompRule>> = DENIED_SYSCALL_NUMBERS
         .iter()
@@ -416,11 +405,12 @@ fn apply_seccomp(rules: &CageRules) -> KernelResult<()> {
     install(denied, libc::EPERM)
 }
 
-/// Refuses the system calls of the x32 ABI, which some kernels accept from any
-/// 64-bit program: they have other numbers, and would pass every other rule.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const NO_X32: [seccompiler::sock_filter; 4] = {
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// Answers like an older kernel, which the libraries know how to do without, to
+/// every system call after [`NEWEST_SYSCALL`]. That includes the ones of the x32
+/// ABI, which some kernels accept from any 64-bit program: they have other
+/// numbers, all of them greater, and would pass every other rule.
+#[cfg(target_os = "linux")]
+const NOTHING_NEWER: [seccompiler::sock_filter; 4] = {
     const fn instruction(code: u32, jt: u8, k: u32) -> seccompiler::sock_filter {
         seccompiler::sock_filter {
             code: code as u16,
@@ -433,9 +423,9 @@ const NO_X32: [seccompiler::sock_filter; 4] = {
         // The number of the system call is the first field of `seccomp_data`.
         instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
         instruction(
-            libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K,
+            libc::BPF_JMP | libc::BPF_JGT | libc::BPF_K,
             1,
-            X32_SYSCALL_BIT,
+            NEWEST_SYSCALL as u32,
         ),
         instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
         instruction(
