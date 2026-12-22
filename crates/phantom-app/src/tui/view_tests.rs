@@ -252,8 +252,6 @@ async fn ticks_next_to_messages_and_files() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_internal_error_shows_and_leaves_nothing() {
-    use std::os::unix::process::ExitStatusExt;
-
     const CHILD: &str = "PHANTOM_INTERNAL_ERROR";
     if std::env::var_os(CHILD).is_some() {
         end_quietly_on_internal_errors();
@@ -275,7 +273,8 @@ fn an_internal_error_shows_and_leaves_nothing() {
         .env(CHILD, "1")
         .output()
         .expect("child");
-    assert_eq!(output.status.signal(), Some(6), "{}", output.status);
+    // Not a signal: the system writes down which program it stopped.
+    assert_eq!(output.status.code(), Some(1), "{}", output.status);
     let printed = String::from_utf8_lossy(&output.stdout);
     let scratch = printed
         .lines()
