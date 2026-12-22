@@ -93,6 +93,8 @@ All notable changes to PHANTOMROOM are documented here.
 - A connection that stopped without closing was never reported, and messages
   looked sent. After 20 seconds without a cell the app now says so, and again
   when the connection is back.
+- The practice room (`--demo`) raised a false security alarm at the first
+  message, because the simulated person spoke before the words were confirmed.
 - When the whole network stopped for more than about 30 seconds and then went on,
   the conversation could close, a file on its way fail and one of the three paths
   be given up. The time that the other person has to answer now runs only while

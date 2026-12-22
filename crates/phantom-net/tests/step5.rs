@@ -239,6 +239,13 @@ async fn decoy_session_is_protocol_indistinguishable() {
         .expect("sas timeout")
         .expect("sas cell");
     assert_eq!(sas.cell_type, CELL_SAS_CONFIRM);
+    tokio::time::timeout(Duration::from_millis(100), client_receiver.recv())
+        .await
+        .expect_err("nothing is said before both have confirmed");
+    client_sender
+        .send(RatchetCell::new(CELL_SAS_CONFIRM, 0, vec![0]).expect("confirmation"))
+        .await
+        .expect("send confirmation");
 
     let chat = tokio::time::timeout(Duration::from_secs(3), client_receiver.recv())
         .await

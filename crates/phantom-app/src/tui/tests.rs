@@ -109,7 +109,7 @@ async fn demo_room_reaches_chat_after_both_confirmations() {
     assert_eq!(app.screen(), Screen::Room);
     assert!(app.state().room_code().is_some());
 
-    // Drive session events until the SAS arrives.
+    // Drive session events until the other person has compared the SAS.
     loop {
         let event = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -119,26 +119,16 @@ async fn demo_room_reaches_chat_after_both_confirmations() {
         .expect("timeout")
         .expect("event");
         app.on_session_event(event);
-        if app.screen() == Screen::Verify {
+        if app.screen() == Screen::Verify && app.state().peer_sas_confirmed() {
             break;
         }
     }
+    // This one takes longer: what is written meanwhile would be lost.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(app.sas_words().is_some());
     app.on_event(&key(KeyCode::Char('s')));
     assert!(app.state().local_sas_confirmed());
-    loop {
-        let event = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            app.session_rx().expect("rx").recv(),
-        )
-        .await
-        .expect("timeout")
-        .expect("event");
-        app.on_session_event(event);
-        if app.screen() == Screen::Chat {
-            break;
-        }
-    }
+    assert_eq!(app.screen(), Screen::Chat);
 
     type_text(&mut app, "ciao");
     app.on_event(&key(KeyCode::Enter));
@@ -147,6 +137,24 @@ async fn demo_room_reaches_chat_after_both_confirmations() {
         .chat()
         .iter()
         .any(|line| line.from == ChatParty::Local && line.text() == "ciao"));
+    let answered = |app: &TuiApp| {
+        let mut lines = app.state().chat().iter();
+        lines.any(|line| line.from == ChatParty::Peer && line.text() == "ack")
+    };
+    while !answered(&app) {
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            app.session_rx().expect("rx").recv(),
+        )
+        .await
+        .expect("timeout")
+        .expect("event");
+        assert!(
+            !matches!(event, SessionEvent::SecurityAlert(_)),
+            "no message is missing"
+        );
+        app.on_session_event(event);
+    }
 
     // Esc asks for confirmation; "s" leaves and wipes.
     app.on_event(&key(KeyCode::Esc));

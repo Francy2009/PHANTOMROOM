@@ -33,6 +33,9 @@ const DECOY_DOCUMENTS: [(&str, &str); DECOY_DOCUMENT_COUNT] = [
     ),
 ];
 
+/// Time between two messages that the decoy peer writes by itself.
+const HEARTBEAT: Duration = Duration::from_secs(60);
+
 /// Decoy peer background tasks.
 pub struct DecoyTasks {
     tunnel: TunnelTasks,
@@ -81,6 +84,15 @@ impl DecoyPeerActor {
                 shown: 0,
             };
             let _ = send(&sender, CELL_SAS_CONFIRM, 0, b"sas-ok").await;
+            // Like a real person, who cannot write before both have confirmed:
+            // what comes earlier is dropped, and would be reported as missing.
+            loop {
+                match receiver.recv().await {
+                    Ok(cell) if cell.cell_type == CELL_SAS_CONFIRM => break,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
             chat.say(b"status: online").await;
             for (name, text) in DECOY_DOCUMENTS {
                 let _ = FileTransfer::send_unacknowledged(
@@ -103,7 +115,7 @@ impl DecoyPeerActor {
                 }
             }
 
-            let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
+            let mut heartbeat = tokio::time::interval(HEARTBEAT);
             loop {
                 tokio::select! {
                     cell = receiver.recv() => {
