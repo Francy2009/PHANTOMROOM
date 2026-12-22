@@ -1,9 +1,8 @@
-//! Plausible-deniability decoy peer.
+//! The other person of the practice room (`--demo`).
 //!
-//! When the user starts a session with the configured decoy code, a local
-//! `DecoyPeerActor` answers the handshake, confirms the SAS, keeps the
-//! isochronous 4096-byte heartbeat and exchanges plausible generic work
-//! messages. Protocol-level traffic is indistinguishable from a real room.
+//! A local `DecoyPeerActor` confirms the SAS, keeps the isochronous 4096-byte
+//! heartbeat, answers every message and offers two documents, so that the
+//! application can be tried without a network and without anybody else.
 
 use std::time::Duration;
 
@@ -57,7 +56,7 @@ impl Drop for DecoyTasks {
     }
 }
 
-/// Plausible-deniability decoy peer.
+/// The peer of the practice room.
 pub struct DecoyPeerActor;
 
 impl DecoyPeerActor {

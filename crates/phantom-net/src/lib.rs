@@ -6,7 +6,7 @@
 //! * [`isochronous`] — constant-rate pull-based 4096-byte tunnel;
 //! * [`multipath`] — the same tunnel over three circuits, two of which are
 //!   enough;
-//! * [`decoy_loop`] — plausible-deniability decoy peer.
+//! * [`decoy_loop`] — the peer of the practice room (`--demo`).
 #![forbid(unsafe_code)]
 
 pub mod decoy_loop;

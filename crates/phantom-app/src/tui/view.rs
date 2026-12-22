@@ -1038,7 +1038,7 @@ fn draw_help(frame: &mut Frame<'_>) {
     let rows = [
         (
             "Vai online",
-            "ricevi un codice in 2 parti: una a voce, una per un altro canale",
+            "ricevi un codice: metà a voce, metà per un altro canale",
         ),
         (
             "Connettiti",
@@ -1046,7 +1046,7 @@ fn draw_help(frame: &mut Frame<'_>) {
         ),
         (
             "Verifica",
-            "confrontate a voce le 6 parole e le 6 cifre: se diverse, premi N",
+            "confrontate a voce parole e cifre: se diverse, premi N",
         ),
         ("", ""),
         ("Invio", "invia il messaggio"),
@@ -1087,20 +1087,13 @@ fn draw_help(frame: &mut Frame<'_>) {
         ]));
     }
     lines.push(Line::default());
-    lines.push(
-        Line::from(Span::styled(
-            "I file ricevuti vengono ripuliti (metadati, EXIF, codici nascosti) e restano solo in RAM.",
-            Style::new().fg(DIM),
-        ))
-        .centered(),
-    );
-    lines.push(
-        Line::from(Span::styled(
-            "premi un tasto per chiudere",
-            Style::new().fg(DIM),
-        ))
-        .centered(),
-    );
+    for note in [
+        "Le foto partono senza posizione, data e altri dati nascosti.",
+        "I file ricevuti vengono ripuliti e restano solo in RAM.",
+        "premi un tasto per chiudere",
+    ] {
+        lines.push(Line::styled(note, Style::new().fg(DIM)).centered());
+    }
     frame.render_widget(
         Paragraph::new(lines)
             .block(panel("Aiuto"))
@@ -1694,12 +1687,15 @@ mod render_tests {
     async fn the_help_fits_its_window() {
         let mut app = TuiApp::new(None, true).expect("app");
         app.overlay = Some(Overlay::Help);
-        let screen = render(&mut app);
-        assert!(
-            screen.contains("✓  ✓✓  ✗  in viaggio, arrivato"),
-            "{screen}"
-        );
-        assert!(screen.contains("premi un tasto per chiudere"), "{screen}");
+        let screen = render_on(&mut app, 80, 24);
+        for text in [
+            "Vai online  ricevi un codice: metà a voce, metà per un altro canale",
+            "Verifica  confrontate a voce parole e cifre: se diverse, premi N",
+            "✓  ✓✓  ✗  in viaggio, arrivato (non per forza letto), non arrivato",
+            "premi un tasto per chiudere",
+        ] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }

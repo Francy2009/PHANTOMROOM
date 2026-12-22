@@ -155,8 +155,8 @@ pub struct FileTransfer;
 
 impl FileTransfer {
     /// Sends a file without waiting for the accept/reject round-trip, and
-    /// returns its number. Used by the decoy peer, which must keep the
-    /// conversation plausible.
+    /// returns its number. Used by the peer of the practice room, which does not
+    /// wait for the person.
     pub(crate) async fn send_unacknowledged(
         sender: &TunnelSender,
         name: &str,

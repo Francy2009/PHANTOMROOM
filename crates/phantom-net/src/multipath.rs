@@ -25,8 +25,8 @@
 //! A path is closed for good when its stream ends, when a share fails its
 //! MAC, when it lags too much, or when it stays silent for
 //! [`PATH_SILENCE`] while the others go on: a stop of the whole network costs
-//! no path. The tunnel continues with the other two; when only one is left, no more cells can be recovered and the
-//! tunnel ends.
+//! no path. The tunnel continues with the other two; when only one is left, no
+//! more cells can be recovered and the tunnel ends.
 
 use std::future::Future;
 use std::pin::Pin;

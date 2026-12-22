@@ -51,9 +51,10 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum file offers accepted (and therefore CDR runs) in one session.
 ///
-/// Each offer can cost a 32 MiB thread, a 64 MiB wasm instance and up to 500M
-/// fuel, even if the vault later rejects the result. Bounding the count caps
-/// the amplification a malicious peer can obtain.
+/// Each offer can cost a 32 MiB thread, a 64 MiB wasm instance and all the fuel
+/// of a run (`FUEL_BUDGET`, some seconds of one processor), even if the vault
+/// later rejects the result. Bounding the count caps the amplification a
+/// malicious peer can obtain.
 pub const MAX_FILES_PER_SESSION: u32 = 32;
 
 /// SAS confirmation payload: normal confirmation.
@@ -366,13 +367,11 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// Opens a plausible-deniability decoy room with the given code.
+    /// Opens the practice room of `--demo`.
     ///
     /// The session is a real one: the same handshake, the same SAS gate, the
     /// same isochronous tunnel and the same chat/file flow. Only the peer is
-    /// local (`DecoyPeerActor`), so no packet leaves the machine. This is what
-    /// makes the decoy code meaningful under coercion: the screen shows a
-    /// working room, not an idle one.
+    /// local (`DecoyPeerActor`), so no packet leaves the machine.
     #[must_use]
     pub fn decoy(
         code: RoomCode,
@@ -927,9 +926,8 @@ async fn decoy_task(
     let k_pake = code.pake_secret();
     drop(code);
 
-    // The decoy peer answers the same handshake the real peer would, then keeps
-    // the tunnel alive with plausible traffic. Its tasks stop when the handle is
-    // dropped (see `DecoyTasks::drop`).
+    // The peer inside the process answers the same handshake a real one would.
+    // Its tasks stop when the handle is dropped (see `DecoyTasks::drop`).
     let peer_k_pake = k_pake.clone();
     let peer_task = tokio::spawn(async move {
         let secrets = handshake_responder(&mut peer, &peer_k_pake).await.ok()?;
@@ -1322,7 +1320,7 @@ async fn handle_message(
             }
         }
         CELL_SAS_CONFIRM => {
-            // Legacy peers send an empty payload: a normal confirmation.
+            // Anything else is a normal confirmation.
             if cell.payload.first() == Some(&SAS_CONFIRM_DURESS) {
                 let _ = event_tx.send(SessionEvent::PeerDuress).await;
             }

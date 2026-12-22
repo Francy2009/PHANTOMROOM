@@ -229,14 +229,17 @@ mod tests {
 
     /// Opening a pipe waits for somebody to write in it.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_pipe_is_refused_without_waiting() {
+    #[test]
+    fn a_pipe_is_refused_without_waiting() {
         let folder = Folder::new("pipe");
         let path = folder.0.join("pipe");
         let made = std::process::Command::new("mkfifo").arg(&path).status();
         assert!(made.expect("mkfifo").success());
-        let loaded = tokio::time::timeout(std::time::Duration::from_secs(10), load_file(path));
-        let error = loaded.await.expect("it waits").err().expect("refused");
+        // On a thread that nobody waits for, or the test would never fail.
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(read(&path).err()));
+        let answer = answer.recv_timeout(std::time::Duration::from_secs(10));
+        let error = answer.expect("it waits").expect("refused");
         assert!(error.contains("non è un file"), "{error}");
     }
 }
