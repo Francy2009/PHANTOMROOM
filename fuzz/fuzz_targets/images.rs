@@ -2,10 +2,14 @@
 //! inside the WebAssembly sandbox; here they run natively, which is much
 //! faster, and one input in 32 also goes through the sandbox: it must give
 //! the same result or refuse.
+//!
+//! Before that, the filter that takes position, camera and the rest off the
+//! pictures that are sent: it must leave the same picture or refuse.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use phantom_wasm_cdr::{CdrEngine, CdrKind};
+use phantom_text::is_deceptive;
+use phantom_wasm_cdr::{strip_metadata, CdrEngine, CdrKind};
 
 const HEADER: usize = 13;
 
@@ -18,14 +22,25 @@ fn check(kind: CdrKind, output: &[u8]) {
         assert_eq!((output[4], width, height), (0, 0, 0));
         let text = std::str::from_utf8(payload).expect("UTF-8");
         assert!(!text.contains(|c: char| {
-            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                || matches!(c, '\u{61C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_deceptive(c)
         }));
     } else {
         assert_eq!(output[4], 1);
         assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
         assert_eq!(payload.len(), width * height * 4);
+    }
+}
+
+fn check_filter(kind: CdrKind, picture: &[u8], native: Option<&[u8]>) {
+    let Ok(sent) = strip_metadata(picture, kind) else {
+        return;
+    };
+    assert!(sent.len() <= picture.len() + 1);
+    let again = strip_metadata(&sent, kind).expect("the filter refuses what it made");
+    assert!(*again == *sent, "something was left");
+    if let Some(native) = native {
+        let sent = cdr_guest::process(&sent, kind.code()).expect("the filter broke a picture");
+        assert!(sent == native, "the filter changed a picture");
     }
 }
 
@@ -39,6 +54,7 @@ fuzz_target!(|data: &[u8]| {
     if let Some(output) = &native {
         check(kind, output);
     }
+    check_filter(kind, data, native.as_deref());
     if blake3::hash(data).as_bytes()[0] < 8 {
         if let Ok(output) = CdrEngine::sanitize(data, kind) {
             let native = native.expect("the sandbox accepts what the decoder refuses");

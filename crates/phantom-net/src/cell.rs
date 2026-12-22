@@ -99,8 +99,9 @@ impl CellType {
             Self::SasConfirm => 180,
             Self::ChatMsg => 160,
             Self::ChatReceipt => 150,
-            Self::FileOffer | Self::FileAccept | Self::FileReject => 120,
-            Self::FileChunk | Self::FileComplete => 100,
+            // Equal, so that they arrive in the order in which they were sent.
+            Self::FileOffer | Self::FileAccept | Self::FileReject | Self::FileComplete => 120,
+            Self::FileChunk => 100,
             Self::Chaff => 0,
         }
     }

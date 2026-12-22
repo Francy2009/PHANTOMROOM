@@ -17,6 +17,7 @@ libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 phantom-app = { path = "../crates/phantom-app" }
 phantom-crypto = { path = "../crates/phantom-crypto" }
 phantom-net = { path = "../crates/phantom-net" }
+phantom-text = { path = "../crates/phantom-text" }
 phantom-wasm-cdr = { path = "../crates/phantom-wasm-cdr" }
 cdr-guest = { path = "../wasm-guests/cdr-guest" }
 async-trait = "0.1"

@@ -20,9 +20,10 @@ fn guest_build_command(cargo: OsString, guest_manifest: &Path) -> Command {
     command
 }
 
-fn tracked_paths(manifest: &Path) -> [PathBuf; 6] {
+fn tracked_paths(manifest: &Path) -> [PathBuf; 8] {
     let guest_dir = manifest.join("../../wasm-guests/cdr-guest");
     let abi_dir = manifest.join("../../wasm-guests/cdr-guest-abi");
+    let text_dir = manifest.join("../phantom-text");
     [
         guest_dir.join("src"),
         guest_dir.join(".cargo/config.toml"),
@@ -30,6 +31,8 @@ fn tracked_paths(manifest: &Path) -> [PathBuf; 6] {
         guest_dir.join("Cargo.lock"),
         abi_dir.join("src"),
         abi_dir.join("Cargo.toml"),
+        text_dir.join("src"),
+        text_dir.join("Cargo.toml"),
     ]
 }
 
@@ -84,6 +87,7 @@ mod tests {
             "wasm-guests/cdr-guest/.cargo/config.toml",
             "wasm-guests/cdr-guest/Cargo.toml",
             "wasm-guests/cdr-guest-abi/Cargo.toml",
+            "phantom-text/src",
         ] {
             assert!(paths.iter().any(|path| path.ends_with(expected)));
         }

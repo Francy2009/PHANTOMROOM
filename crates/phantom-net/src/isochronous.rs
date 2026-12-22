@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering as Atomic};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as Atomic};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,24 @@ pub enum TunnelRole {
     Responder,
 }
 
+impl TunnelRole {
+    /// Number of the first file sent from this end. The next ones grow by two:
+    /// the initiator uses odd numbers, the responder even ones.
+    #[must_use]
+    pub const fn first_transfer(self) -> u32 {
+        match self {
+            Self::Initiator => 1,
+            Self::Responder => 2,
+        }
+    }
+
+    /// Whether a file with this number comes from the other end.
+    #[must_use]
+    pub const fn is_peer_transfer(self, number: u32) -> bool {
+        number != 0 && number % 2 != self.first_transfer() % 2
+    }
+}
+
 /// Tunnel configuration.
 #[derive(Clone)]
 pub struct TunnelConfig {
@@ -118,67 +136,24 @@ impl Default for TunnelConfig {
 
 /// Application-side connection.
 pub struct TunnelConnection {
-    outbound: mpsc::Sender<RatchetCell>,
-    file: mpsc::Sender<RatchetCell>,
-    urgent: mpsc::Sender<RatchetCell>,
-    inbound: mpsc::Receiver<RatchetCell>,
-    security: mpsc::UnboundedReceiver<()>,
-    gear: mpsc::Sender<MetronomeGear>,
-    checkpoints: watch::Receiver<RatchetCheckpoint>,
-    silence: watch::Receiver<bool>,
-    alive: Arc<AtomicU64>,
+    sender: TunnelSender,
+    receiver: TunnelReceiver,
 }
 
 impl TunnelConnection {
     /// Splits the connection into a cloneable sender and a receiver.
     #[must_use]
     pub fn split(self) -> (TunnelSender, TunnelReceiver) {
-        (
-            TunnelSender {
-                outbound: self.outbound,
-                file: self.file,
-                urgent: self.urgent,
-                gear: self.gear,
-            },
-            TunnelReceiver {
-                inbound: self.inbound,
-                security: self.security,
-                checkpoints: self.checkpoints,
-                silence: self.silence,
-                alive: self.alive,
-            },
-        )
-    }
-
-    /// Queues a cell.
-    pub async fn send(&self, cell: RatchetCell) -> Result<(), NetError> {
-        queue_for(&self.outbound, &self.file, &cell)
-            .send(cell)
-            .await
-            .map_err(|_| NetError::Closed)
-    }
-
-    /// Receives a data cell.
-    pub async fn recv(&mut self) -> Result<RatchetCell, NetError> {
-        self.inbound.recv().await.ok_or(NetError::Closed)
-    }
-}
-
-/// The contents of files have a queue of their own.
-fn queue_for<'a>(
-    outbound: &'a mpsc::Sender<RatchetCell>,
-    file: &'a mpsc::Sender<RatchetCell>,
-    cell: &RatchetCell,
-) -> &'a mpsc::Sender<RatchetCell> {
-    match cell.cell_type {
-        CELL_FILE_CHUNK | CELL_FILE_COMPLETE => file,
-        _ => outbound,
+        (self.sender, self.receiver)
     }
 }
 
 /// Cloneable tunnel sender.
 #[derive(Clone)]
 pub struct TunnelSender {
+    role: TunnelRole,
+    /// Number of the next file sent from this end.
+    transfers: Arc<AtomicU32>,
     outbound: mpsc::Sender<RatchetCell>,
     file: mpsc::Sender<RatchetCell>,
     urgent: mpsc::Sender<RatchetCell>,
@@ -189,10 +164,32 @@ impl TunnelSender {
     /// Queues a cell. The contents of a file wait until there is nothing else
     /// to send.
     pub async fn send(&self, cell: RatchetCell) -> Result<(), NetError> {
-        queue_for(&self.outbound, &self.file, &cell)
+        self.queue_for(&cell)
             .send(cell)
             .await
             .map_err(|_| NetError::Closed)
+    }
+
+    /// The contents of the files of this end, up to their last cell, have a
+    /// queue of their own. The answers about the files of the other person do
+    /// not: they must arrive before whatever is sent after them.
+    fn queue_for(&self, cell: &RatchetCell) -> &mpsc::Sender<RatchetCell> {
+        match cell.cell_type {
+            CELL_FILE_CHUNK => &self.file,
+            CELL_FILE_COMPLETE if !self.role.is_peer_transfer(cell.stream_id) => &self.file,
+            _ => &self.outbound,
+        }
+    }
+
+    /// Which end of the tunnel this is.
+    #[must_use]
+    pub const fn role(&self) -> TunnelRole {
+        self.role
+    }
+
+    /// A number for a new file: every cell about it carries it.
+    pub(crate) fn next_transfer(&self) -> u32 {
+        self.transfers.fetch_add(2, Atomic::Relaxed)
     }
 
     /// Queues a cell on the urgent lane, bypassing the metronome queue.
@@ -356,15 +353,21 @@ impl IsochronousTunnel {
 
         (
             TunnelConnection {
-                outbound: outbound_tx,
-                file: file_tx,
-                urgent: urgent_tx,
-                inbound: inbound_rx,
-                security: security_rx,
-                gear: gear_tx,
-                checkpoints: checkpoint_rx,
-                silence: silence_rx,
-                alive,
+                sender: TunnelSender {
+                    role,
+                    transfers: Arc::new(AtomicU32::new(role.first_transfer())),
+                    outbound: outbound_tx,
+                    file: file_tx,
+                    urgent: urgent_tx,
+                    gear: gear_tx,
+                },
+                receiver: TunnelReceiver {
+                    inbound: inbound_rx,
+                    security: security_rx,
+                    checkpoints: checkpoint_rx,
+                    silence: silence_rx,
+                    alive,
+                },
             },
             TunnelTasks {
                 send: send_task,

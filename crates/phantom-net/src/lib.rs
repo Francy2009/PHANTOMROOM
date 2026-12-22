@@ -29,8 +29,7 @@ pub use cell::{
 };
 pub use decoy_loop::{DecoyPeerActor, DecoyTasks, DECOY_DOCUMENT_COUNT};
 pub use file_transfer::{
-    FileTransfer, ReceivedFile, FILE_PERSIST_TIMEOUT, INITIATOR_FILE_STREAM, MAX_FILE_BYTES,
-    RESPONDER_FILE_STREAM,
+    clean_name, FileTransfer, ReceivedFile, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 pub use isochronous::{
     IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelReceiver, TunnelRole,

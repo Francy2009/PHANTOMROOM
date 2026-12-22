@@ -15,6 +15,7 @@
 //! The state machine lives in [`TuiApp`] and has no terminal dependency, so
 //! it is unit-tested without a TTY; [`run`] wires it to `crossterm`.
 
+mod rows;
 mod view;
 
 use std::collections::VecDeque;
@@ -36,14 +37,16 @@ use phantom_tripwire::{
 use phantom_wasm_cdr::CdrKind;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+use rows::RowIndex;
 
 use crate::app_state::{AppEvent, AppState, ChatParty, Delivery, Screen};
 use crate::cover::CoverTraffic;
 use crate::observers::{Finding, Severity};
 use crate::outgoing_file::{load_file, LoadedFile};
 use crate::session::{
-    FileFailure, OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL, MAX_CHAT_BYTES,
+    FileFailure, OnlineOptions, ProgressStep, SessionEvent, SessionHandle, CODE_TTL,
 };
 
 /// Words shown for a rotating-verification checkpoint.
@@ -108,8 +111,8 @@ pub enum Overlay {
     Help,
     /// Focus-locked preview of a vault file (the buffer lives in `AppState`).
     Preview {
-        /// First visible line.
-        scroll: u16,
+        /// First visible row.
+        scroll: usize,
     },
     /// "Leave the conversation?" confirmation.
     ConfirmLeave,
@@ -151,7 +154,14 @@ pub struct TuiApp {
     status: String,
     online: bool,
     peer_connected: bool,
-    chat_scroll: u16,
+    /// Rows of the conversation below the ones on the screen.
+    chat_scroll: usize,
+    /// Messages arrived below the ones on the screen since the last drawing.
+    chat_below: usize,
+    /// Rows of the open preview, for the width of the last drawing.
+    preview_rows: Option<RowIndex>,
+    /// Rows of the preview that were on the screen.
+    preview_page: usize,
     session: Option<SessionHandle>,
     session_rx: Option<mpsc::Receiver<SessionEvent>>,
     tripwire_task: Option<tokio::task::JoinHandle<()>>,
@@ -199,6 +209,9 @@ impl TuiApp {
             online: false,
             peer_connected: false,
             chat_scroll: 0,
+            chat_below: 0,
+            preview_rows: None,
+            preview_page: 1,
             session: None,
             session_rx: None,
             tripwire_task: None,
@@ -274,12 +287,6 @@ impl TuiApp {
     #[must_use]
     pub const fn is_demo(&self) -> bool {
         self.demo
-    }
-
-    /// Chat scroll offset from the bottom.
-    #[must_use]
-    pub const fn chat_scroll(&self) -> u16 {
-        self.chat_scroll
     }
 
     /// Kernel cage report.
@@ -518,28 +525,30 @@ impl TuiApp {
     }
 
     fn on_paste(&mut self, text: &str) {
-        let clean: String = text
-            .chars()
-            .filter(|character| !character.is_control() || *character == ' ')
-            .collect();
-        match self.state.screen() {
-            Screen::Room if self.state.is_joining() => {
-                let mut input = self.state.join_input().to_owned();
-                input.push_str(&clean);
-                self.state.set_join_input(input);
-            }
-            Screen::Chat if self.overlay.is_none() => {
-                let mut input = self.state.chat_input().to_owned();
-                if input.len() + clean.len() > MAX_CHAT_BYTES {
-                    self.status = "Testo troppo lungo da incollare: un messaggio ha al massimo \
-                                   circa 4000 lettere. Non è stato inserito."
-                        .to_owned();
-                    return;
-                }
-                input.push_str(&clean);
-                self.state.set_chat_input(input);
-            }
-            _ => {}
+        // A code copied from a message may be on two lines.
+        let clean: Zeroizing<String> = Zeroizing::new(
+            text.chars()
+                .map(|character| match character {
+                    '\n' | '\r' | '\t' => ' ',
+                    character => character,
+                })
+                .filter(|character| !character.is_control())
+                .collect(),
+        );
+        let (taken, too_long) = match self.state.screen() {
+            Screen::Room if self.state.is_joining() && self.session.is_none() => (
+                self.state.join_input_mut().push(&clean),
+                "Testo troppo lungo da incollare: non è un codice.",
+            ),
+            Screen::Chat if self.overlay.is_none() => (
+                self.state.chat_input_mut().push(&clean),
+                "Testo troppo lungo da incollare: un messaggio ha al massimo circa 4000 lettere. \
+                 Non è stato inserito.",
+            ),
+            _ => return,
+        };
+        if !taken {
+            too_long.clone_into(&mut self.status);
         }
     }
 
@@ -570,35 +579,27 @@ impl TuiApp {
             Overlay::Help => {
                 self.overlay = None;
             }
-            Overlay::Preview { scroll } => match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.overlay = Some(Overlay::Preview {
-                        scroll: scroll.saturating_add(1),
-                    });
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.overlay = Some(Overlay::Preview {
-                        scroll: scroll.saturating_sub(1),
-                    });
-                }
-                KeyCode::PageDown => {
-                    self.overlay = Some(Overlay::Preview {
-                        scroll: scroll.saturating_add(10),
-                    });
-                }
-                KeyCode::PageUp => {
-                    self.overlay = Some(Overlay::Preview {
-                        scroll: scroll.saturating_sub(10),
-                    });
-                }
-                _ => self.close_preview(),
-            },
+            Overlay::Preview { scroll } => {
+                let scroll = match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        scroll.saturating_add(self.preview_page)
+                    }
+                    KeyCode::PageUp => scroll.saturating_sub(self.preview_page),
+                    KeyCode::Home => 0,
+                    // Drawing stops at the last row.
+                    KeyCode::End => usize::MAX,
+                    _ => {
+                        self.close_preview();
+                        return Flow::Continue;
+                    }
+                };
+                self.overlay = Some(Overlay::Preview { scroll });
+            }
             Overlay::ConfirmLeave => {
                 self.overlay = None;
-                if matches!(
-                    key.code,
-                    KeyCode::Char('s' | 'S' | 'y' | 'Y') | KeyCode::Enter
-                ) {
+                if matches!(key.code, KeyCode::Char('s' | 'S' | 'y' | 'Y')) {
                     self.leave_room();
                     self.status = "Conversazione chiusa e cancellata dalla memoria.".to_owned();
                 }
@@ -629,7 +630,7 @@ impl TuiApp {
         match item {
             MenuItem::GoOnline => self.go_online(),
             MenuItem::Connect => {
-                self.state.set_join_input(String::new());
+                self.state.join_input_mut().clear();
                 self.state.set_joining(true);
                 self.state.set_screen(Screen::Room);
                 self.status.clear();
@@ -649,27 +650,20 @@ impl TuiApp {
         if !self.state.is_joining() || self.session.is_some() {
             return Flow::Continue;
         }
-        let mut input = self.state.join_input().to_owned();
         match key.code {
             KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if input.len() < 256 {
-                    input.push(character);
-                }
+                let mut bytes = [0; 4];
+                let letter = character.encode_utf8(&mut bytes);
+                self.state.join_input_mut().push(letter);
             }
-            KeyCode::Backspace => {
-                input.pop();
-            }
+            KeyCode::Backspace => self.state.join_input_mut().pop(),
             KeyCode::Tab => {
-                input = complete_last_word(&input);
+                let completed = Zeroizing::new(complete_last_word(self.state.join_input()));
+                self.state.join_input_mut().replace(&completed);
             }
-            KeyCode::Enter => {
-                input.zeroize();
-                self.connect();
-                return Flow::Continue;
-            }
+            KeyCode::Enter => self.connect(),
             _ => {}
         }
-        self.state.set_join_input(input);
         Flow::Continue
     }
 
@@ -680,7 +674,6 @@ impl TuiApp {
             KeyCode::Char(character @ ('s' | 'S' | 'y' | 'Y' | 'c' | 'C')) => {
                 self.confirm_sas(matches!(character, 'c' | 'C'));
             }
-            KeyCode::Enter => self.confirm_sas(false),
             KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                 self.leave_room();
                 self.status =
@@ -707,46 +700,28 @@ impl TuiApp {
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) -> Flow {
-        let mut input = self.state.chat_input().to_owned();
         match key.code {
-            KeyCode::Esc => {
-                self.overlay = Some(Overlay::ConfirmLeave);
-                return Flow::Continue;
-            }
-            KeyCode::F(1) => {
-                self.overlay = Some(Overlay::Help);
-                return Flow::Continue;
-            }
-            KeyCode::PageUp => {
-                self.chat_scroll = self.chat_scroll.saturating_add(5);
-                return Flow::Continue;
-            }
-            KeyCode::PageDown => {
-                self.chat_scroll = self.chat_scroll.saturating_sub(5);
-                return Flow::Continue;
-            }
+            KeyCode::Esc => self.overlay = Some(Overlay::ConfirmLeave),
+            KeyCode::F(1) => self.overlay = Some(Overlay::Help),
+            KeyCode::PageUp => self.chat_scroll = self.chat_scroll.saturating_add(5),
+            KeyCode::PageDown => self.chat_scroll = self.chat_scroll.saturating_sub(5),
             KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if input.len() + character.len_utf8() > MAX_CHAT_BYTES {
+                let mut bytes = [0; 4];
+                let letter = character.encode_utf8(&mut bytes);
+                if !self.state.chat_input_mut().push(letter) {
                     self.status = MESSAGE_FULL.to_owned();
-                    return Flow::Continue;
                 }
-                input.push(character);
             }
-            KeyCode::Backspace => {
-                input.pop();
-            }
+            KeyCode::Backspace => self.state.chat_input_mut().pop(),
             KeyCode::Tab => {
-                if let Some(rest) = input.strip_prefix("/file ") {
-                    input = format!("/file {}", complete_path(rest));
+                if let Some(rest) = self.state.chat_input().strip_prefix("/file ") {
+                    let completed = format!("/file {}", complete_path(rest));
+                    self.state.chat_input_mut().replace(&completed);
                 }
             }
-            KeyCode::Enter => {
-                self.state.set_chat_input(input);
-                return self.submit_chat();
-            }
+            KeyCode::Enter => return self.submit_chat(),
             _ => {}
         }
-        self.state.set_chat_input(input);
         Flow::Continue
     }
 
@@ -756,7 +731,7 @@ impl TuiApp {
             return Flow::Continue;
         }
         if let Some(command) = line.strip_prefix('/') {
-            self.clear_chat_input();
+            self.state.chat_input_mut().clear();
             let (name, argument) = command
                 .split_once(' ')
                 .map_or((command, ""), |(name, rest)| (name, rest.trim()));
@@ -812,7 +787,7 @@ impl TuiApp {
         match session.send_chat(line) {
             Ok(id) => {
                 self.state.send_chat(id);
-                self.chat_scroll = 0;
+                self.show_newest();
                 if self.status == MESSAGE_FULL {
                     self.status = CHANNEL_READY.to_owned();
                 }
@@ -852,13 +827,14 @@ impl TuiApp {
         }
     }
 
-    fn clear_chat_input(&mut self) {
-        self.state.set_chat_input(String::new());
+    fn show_newest(&mut self) {
+        self.chat_scroll = 0;
+        self.chat_below = 0;
     }
 
     fn system(&mut self, text: impl Into<String>) {
         self.state.add_chat(ChatParty::System, text);
-        self.chat_scroll = 0;
+        self.show_newest();
     }
 
     fn set_gear(&mut self, argument: &str) {
@@ -885,7 +861,10 @@ impl TuiApp {
             return;
         }
         let path = expand_home(argument);
-        self.system(format!("Preparo il file {} …", path.display()));
+        self.system(format!(
+            "Preparo il file {} …",
+            quoted(&path.to_string_lossy())
+        ));
         let epoch = self.load_epoch;
         self.file_loads
             .spawn(async move { (epoch, load_file(path).await) });
@@ -907,7 +886,7 @@ impl TuiApp {
             self.system("Nessuna connessione attiva: file non inviato.");
             return;
         };
-        let sent = match session.send_file(file.name.clone(), file.kind, file.original.clone()) {
+        let sent = match session.send_file(file.name.clone(), file.kind, file.sent.clone()) {
             Ok(sent) => sent,
             Err(error) => {
                 self.system(format!("Invio del file non riuscito: {error}"));
@@ -925,14 +904,14 @@ impl TuiApp {
                 self.state.mark_file_sent(id, sent);
                 self.system(format!(
                     "File in invio: {} ({}). /apri {} per vederlo.",
-                    file.name,
+                    quoted(&file.name),
                     kind_label(file.kind, file.width, file.height),
                     self.file_number(id)
                 ));
             }
             Err(_) => self.system(format!(
                 "File in invio: {}. Non ne tengo una copia: spazio esaurito.",
-                file.name
+                quoted(&file.name)
             )),
         }
     }
@@ -964,6 +943,7 @@ impl TuiApp {
         };
         let id = files[index - 1].id;
         self.state.open_file_preview(id);
+        self.preview_rows = None;
         if self.state.preview().is_some() {
             self.overlay = Some(Overlay::Preview { scroll: 0 });
         }
@@ -971,6 +951,7 @@ impl TuiApp {
 
     fn close_preview(&mut self) {
         self.state.close_preview();
+        self.preview_rows = None;
         if matches!(self.overlay, Some(Overlay::Preview { .. })) {
             self.overlay = None;
         }
@@ -978,7 +959,7 @@ impl TuiApp {
 
     fn enter_chat_if_ready(&mut self) {
         if self.state.screen() == Screen::Chat {
-            self.chat_scroll = 0;
+            self.show_newest();
             self.status = CHANNEL_READY.to_owned();
         }
     }
@@ -1094,7 +1075,8 @@ impl TuiApp {
         self.balance_cover();
         self.online = false;
         self.peer_connected = false;
-        self.chat_scroll = 0;
+        self.show_newest();
+        self.preview_rows = None;
         self.status.zeroize();
         self.code_deadline = None;
         self.service_retired = false;
@@ -1207,7 +1189,8 @@ impl TuiApp {
             }
             SessionEvent::Chat { text, shown } => {
                 self.state.add_chat(ChatParty::Peer, text);
-                self.chat_scroll = 0;
+                // Whoever is reading above stays there: see `draw_chat`.
+                self.chat_below = self.chat_below.saturating_add(1);
                 shown.confirm();
             }
             SessionEvent::ChatDelivered(last) => self.state.chat_delivered(last),
@@ -1224,7 +1207,7 @@ impl TuiApp {
                 let name = self
                     .state
                     .file_outcome(id, Delivery::Failed)
-                    .map_or_else(String::new, |name| format!(" {name}"));
+                    .map_or_else(String::new, |name| format!(" {}", quoted(name)));
                 self.system(format!("✗ File{name} non consegnato: {}.", why(reason)));
             }
             SessionEvent::File {
@@ -1238,11 +1221,20 @@ impl TuiApp {
                 .state
                 .store_file(name.clone(), kind, width, height, payload)
             {
+                // The session stopped waiting: the other person has already
+                // been told that the file did not arrive.
+                Ok(id) if persisted.send(()).is_err() => {
+                    self.state.discard_file(id);
+                    self.system(format!(
+                        "File {} arrivato troppo tardi e scartato: fattelo rimandare.",
+                        quoted(&name)
+                    ));
+                }
                 Ok(id) => {
-                    let _ = persisted.send(());
                     let number = self.file_number(id);
                     self.system(format!(
-                        "File ricevuto e ripulito: {name} ({}). /apri {number} per vederlo.",
+                        "File ricevuto e ripulito: {} ({}). /apri {number} per vederlo.",
+                        quoted(&name),
                         kind_label(kind, width, height)
                     ));
                 }
@@ -1376,6 +1368,15 @@ impl TuiApp {
     }
 }
 
+/// Columns of a file name inside a sentence.
+const QUOTED_NAME_COLUMNS: usize = 40;
+
+/// A file name inside a sentence of this application. The other person chooses
+/// it, and could make it look like the rest of the sentence.
+fn quoted(name: &str) -> String {
+    format!("«{}»", rows::one_row(name, QUOTED_NAME_COLUMNS))
+}
+
 /// Explains why a file was not delivered.
 fn why(reason: FileFailure) -> &'static str {
     match reason {
@@ -1486,23 +1487,14 @@ fn expand_home(path: &str) -> PathBuf {
 /// Completes a filesystem path (read-only directory listing).
 #[must_use]
 pub fn complete_path(partial: &str) -> String {
-    let expanded = expand_home(partial);
-    let (dir, prefix) = if partial.ends_with('/') || partial.is_empty() {
-        (expanded.clone(), String::new())
+    // Only what is after the last `/` is completed. The rest stays as it was
+    // typed: `~`, `..` and so on.
+    let last = partial.rfind(std::path::is_separator);
+    let (base, prefix) = partial.split_at(last.map_or(0, |separator| separator + 1));
+    let dir = if base.is_empty() {
+        PathBuf::from(".")
     } else {
-        let parent = expanded
-            .parent()
-            .map_or_else(|| PathBuf::from("."), PathBuf::from);
-        let parent = if parent.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            parent
-        };
-        let prefix = expanded
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        (parent, prefix)
+        expand_home(base)
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return partial.to_owned();
@@ -1512,7 +1504,7 @@ pub fn complete_path(partial: &str) -> String {
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            (name.starts_with(&prefix) && (!name.starts_with('.') || prefix.starts_with('.')))
+            (name.starts_with(prefix) && (!name.starts_with('.') || prefix.starts_with('.')))
                 .then_some((name, is_dir))
         })
         .collect();
@@ -1527,7 +1519,6 @@ pub fn complete_path(partial: &str) -> String {
             common.pop();
         }
     }
-    let base = &partial[..partial.len() - prefix.len()];
     let mut out = format!("{base}{common}");
     if matches.len() == 1 && first.1 {
         out.push('/');

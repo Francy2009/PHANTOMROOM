@@ -9,19 +9,17 @@ use phantom_app::session::{sanitize_chat_text, MAX_CHAT_CHARS};
 use phantom_app::tui::{code_hint, complete_last_word};
 use phantom_crypto::RoomCode;
 use phantom_net::pluggable::{parse_bridge_lines, read_pt_handshake, MAX_BRIDGES};
+use phantom_text::is_deceptive;
 
-fn invisible(character: char) -> bool {
-    (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
-        || matches!(character, '\u{61C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-}
-
-/// Nothing the peer writes may move the cursor, change colours or reverse
-/// the text on the screen.
+/// Nothing the peer writes may move the cursor, change colours, hide or
+/// reverse a part of the text, or look like more than one message.
 fn chat(bytes: &[u8]) {
     let clean = sanitize_chat_text(bytes);
     assert!(clean.chars().count() <= MAX_CHAT_CHARS);
-    assert!(!clean.contains(invisible), "{clean:?}");
+    assert!(
+        !clean.contains(|c: char| c.is_control() || is_deceptive(c)),
+        "{clean:?}"
+    );
     assert_eq!(sanitize_chat_text(clean.as_bytes()), clean);
 }
 

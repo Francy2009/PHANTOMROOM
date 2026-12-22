@@ -23,9 +23,11 @@ mod limits;
 
 pub mod cdr;
 pub mod engine;
+mod metadata;
 
 pub use cdr::{
     CdrError, CdrKind, FUEL_BUDGET, MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES,
     MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
 pub use engine::{CdrEngine, CdrOutput};
+pub use metadata::strip_metadata;

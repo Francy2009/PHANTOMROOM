@@ -12,9 +12,9 @@ use phantom_crypto::pq_ratchet::{
 };
 use phantom_net::file_transfer::MAX_DEFERRED_CELLS;
 use phantom_net::{
-    FileTransfer, IsochronousTunnel, TunnelConfig, TunnelRole, INITIATOR_FILE_STREAM,
-    MAX_FILE_BYTES,
+    clean_name, FileTransfer, IsochronousTunnel, TunnelConfig, TunnelRole, MAX_FILE_BYTES,
 };
+use phantom_text::is_deceptive;
 use phantom_wasm_cdr::CdrKind;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -67,9 +67,8 @@ struct FileOffer<'a> {
 }
 
 fn cells(script: &Script) -> Vec<RatchetCell> {
-    let file = |cell_type, payload| {
-        RatchetCell::new(cell_type, INITIATOR_FILE_STREAM, payload).expect("cell")
-    };
+    let number = TunnelRole::Initiator.first_transfer();
+    let file = |cell_type, payload| RatchetCell::new(cell_type, number, payload).expect("cell");
     let mut hash = *blake3::hash(script.content).as_bytes();
     hash[0] ^= u8::from(script.lie_about_hash);
     let offer = FileOffer {
@@ -120,7 +119,6 @@ async fn run(script: Script<'_>) {
     let outcome = FileTransfer::receive_with(
         &sender,
         &mut receiver,
-        role,
         None,
         |size| {
             asked = Some(size);
@@ -142,12 +140,13 @@ async fn run(script: Script<'_>) {
     assert!(script.can_fit && asked.is_some_and(|size| size <= MAX_FILE_BYTES));
     assert!(!file.name.is_empty() && file.name.chars().count() <= 128);
     assert!(
-        !file.name.contains(|c: char| c.is_control()
-            || matches!(c, '/' | '\\' | '\u{61C}' | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')),
+        !file
+            .name
+            .contains(|c: char| c.is_control() || matches!(c, '/' | '\\') || is_deceptive(c)),
         "{:?}",
         file.name
     );
+    assert_eq!(clean_name(&file.name), file.name);
     let pixels = file.width as usize * file.height as usize;
     match file.kind {
         CdrKind::Text => assert!(std::str::from_utf8(payload.as_slice()).is_ok()),

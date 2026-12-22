@@ -14,8 +14,59 @@ use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::session::MAX_CHAT_BYTES;
+
 /// Maximum number of retained chat lines.
 pub const MAX_CHAT_LINES: usize = 512;
+
+/// Longest code that can be typed, in bytes: twice what is needed.
+pub const MAX_CODE_INPUT_BYTES: usize = 256;
+
+/// Text being typed. It has its place in memory from the beginning: growing
+/// would leave a copy of it behind, and nobody would wipe that one.
+pub struct Typed {
+    text: Zeroizing<String>,
+    limit: usize,
+}
+
+impl Typed {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: Zeroizing::new(String::with_capacity(limit)),
+            limit,
+        }
+    }
+
+    /// Adds `text` at the end, if all of it fits. Returns whether it did.
+    pub fn push(&mut self, text: &str) -> bool {
+        let fits = text.len() <= self.limit - self.text.len();
+        if fits {
+            self.text.push_str(text);
+        }
+        fits
+    }
+
+    /// Removes the last character.
+    pub fn pop(&mut self) {
+        self.text.pop();
+    }
+
+    /// Puts `text` in place of what was there, if it fits. Returns whether it
+    /// did.
+    pub fn replace(&mut self, text: &str) -> bool {
+        let fits = text.len() <= self.limit;
+        if fits {
+            self.clear();
+            self.text.push_str(text);
+        }
+        fits
+    }
+
+    /// Wipes it.
+    pub fn clear(&mut self) {
+        self.text.zeroize();
+    }
+}
 
 /// Screens of the linear flow: home → room → verify → chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,14 +257,14 @@ pub struct AppState {
     screen: Screen,
     memory_tier: MemorySecurityTier,
     room_code: Option<RoomCode>,
-    join_input: String,
+    join_input: Typed,
     /// The current room is a join (true) or a host (false).
     joining: bool,
     sas: Option<SasCode>,
     local_sas_confirmed: bool,
     peer_sas_confirmed: bool,
     chat: Vec<ChatLine>,
-    chat_input: String,
+    chat_input: Typed,
     files: Vec<FileEntry>,
     next_file_id: u64,
     vault: RamVault,
@@ -233,13 +284,13 @@ impl AppState {
             screen: Screen::Home,
             memory_tier: active_memory_tier(),
             room_code: None,
-            join_input: String::new(),
+            join_input: Typed::new(MAX_CODE_INPUT_BYTES),
             joining: false,
             sas: None,
             local_sas_confirmed: false,
             peer_sas_confirmed: false,
             chat: Vec::new(),
-            chat_input: String::new(),
+            chat_input: Typed::new(MAX_CHAT_BYTES),
             files: Vec::new(),
             next_file_id: 1,
             vault: RamVault::new(DEFAULT_VAULT_QUOTA_BYTES)?,
@@ -295,12 +346,12 @@ impl AppState {
     /// Code being typed on the "connect" page.
     #[must_use]
     pub fn join_input(&self) -> &str {
-        &self.join_input
+        &self.join_input.text
     }
 
-    /// Updates the code being typed.
-    pub fn set_join_input(&mut self, value: String) {
-        self.join_input = value;
+    /// Changes the code being typed.
+    pub const fn join_input_mut(&mut self) -> &mut Typed {
+        &mut self.join_input
     }
 
     /// Whether the current room is a join rather than a host.
@@ -367,12 +418,12 @@ impl AppState {
     /// Chat input.
     #[must_use]
     pub fn chat_input(&self) -> &str {
-        &self.chat_input
+        &self.chat_input.text
     }
 
-    /// Updates the chat input.
-    pub fn set_chat_input(&mut self, value: String) {
-        self.chat_input = value;
+    /// Changes the chat input.
+    pub const fn chat_input_mut(&mut self) -> &mut Typed {
+        &mut self.chat_input
     }
 
     /// Moves the chat input, sent by the session with number `id`, to the
@@ -381,7 +432,7 @@ impl AppState {
         if !self.session_active {
             return;
         }
-        let text = self.chat_input.trim().to_owned();
+        let text = self.chat_input().trim().to_owned();
         if text.is_empty() {
             return;
         }
@@ -389,7 +440,7 @@ impl AppState {
         if let Some(line) = self.chat.last_mut() {
             line.outgoing = Some(Outgoing::new(id));
         }
-        self.chat_input.zeroize();
+        self.chat_input.clear();
     }
 
     /// The other person has every message up to number `last`, included.
@@ -465,6 +516,12 @@ impl AppState {
         Ok(id)
     }
 
+    /// Forgets a file just stored.
+    pub fn discard_file(&mut self, id: u64) {
+        let _ = self.vault.delete(id);
+        self.files.retain(|file| file.id != id);
+    }
+
     /// Marks a stored file as sent by the session with number `sent`.
     pub fn mark_file_sent(&mut self, id: u64, sent: u64) {
         if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
@@ -474,21 +531,16 @@ impl AppState {
 
     /// Opens a focus-locked preview for a stored file.
     pub fn open_file_preview(&mut self, id: u64) {
-        let Some(entry) = self.files.iter().find(|file| file.id == id).cloned() else {
+        let Some(entry) = self.files.iter().find(|file| file.id == id) else {
             return;
         };
+        let (kind, width, height) = (entry.kind, entry.width, entry.height);
         match self.vault.checkout_ephemeral_view(id) {
             Ok(view) => {
-                self.preview = Some(PreviewBuffer::new(
-                    id,
-                    entry.kind,
-                    entry.width,
-                    entry.height,
-                    view,
-                ));
+                self.preview = Some(PreviewBuffer::new(id, kind, width, height, view));
                 self.preview_wiped = false;
             }
-            Err(_) => self.add_chat(ChatParty::System, "preview failed"),
+            Err(_) => self.add_chat(ChatParty::System, "Non riesco ad aprire il file."),
         }
     }
 
@@ -554,7 +606,7 @@ impl AppState {
     /// Installs the code that was typed.
     pub fn set_room_code(&mut self, code: RoomCode) {
         self.room_code = Some(code);
-        self.join_input = code.as_string();
+        self.join_input.replace(&code.as_string());
     }
 
     /// Returns `true` after a panic wipe.
@@ -589,8 +641,8 @@ impl AppState {
     /// caller) so both panic and normal process exit leave no plaintext behind.
     fn wipe_sensitive(&mut self) {
         self.room_code = None;
-        self.join_input.zeroize();
-        self.chat_input.zeroize();
+        self.join_input.clear();
+        self.chat_input.clear();
         self.chat.clear();
         for file in &mut self.files {
             file.name.zeroize();
@@ -639,7 +691,7 @@ mod tests {
     fn leaving_a_room_wipes_its_state() {
         let mut state = AppState::new().expect("state");
         state.generate_code();
-        state.set_join_input("leftover".to_owned());
+        assert!(state.join_input_mut().push("leftover"));
         state
             .set_sas(SasCode::new([0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6]).expect("valid test SAS"));
         state.add_chat(ChatParty::Local, "secret line");
@@ -654,10 +706,44 @@ mod tests {
         assert!(!state.session_active());
     }
 
+    /// What is typed never moves in memory, and nothing of it stays behind.
+    #[test]
+    fn typed_text_keeps_its_place_and_is_wiped() {
+        let mut typed = Typed::new(16);
+        let place = typed.text.as_ptr();
+        assert!(typed.push("volpe panda "));
+        assert!(!typed.push("gufo!"), "one byte too many");
+        assert!(typed.push("gufo"));
+        typed.pop();
+        assert_eq!(*typed.text, "volpe panda guf");
+        assert!(!typed.replace(&"a".repeat(17)));
+        assert!(typed.replace("rana"));
+        assert_eq!(*typed.text, "rana");
+        typed.clear();
+        assert!(typed.push(&"\0".repeat(16)), "the same room as before");
+        assert_eq!(typed.text.as_ptr(), place);
+    }
+
+    #[test]
+    fn a_discarded_file_leaves_nothing() {
+        let mut state = AppState::new().expect("state");
+        let mut store = |name: &str| {
+            let data = SecretVec::from_slice(name.as_bytes()).expect("secret");
+            state
+                .store_file(name.to_owned(), CdrKind::Text, 0, 0, Arc::new(data))
+                .expect("store")
+        };
+        let (first, second) = (store("a.txt"), store("b.txt"));
+        state.discard_file(second);
+        assert_eq!(state.files().len(), 1);
+        assert_eq!(state.files()[0].id, first);
+        assert_eq!(state.vault().len(), 1);
+    }
+
     #[test]
     fn chat_is_not_marked_sent_without_a_live_session() {
         let mut state = AppState::new().expect("state");
-        state.set_chat_input("not sent".to_owned());
+        assert!(state.chat_input_mut().push("not sent"));
 
         state.send_chat(0);
 
@@ -674,7 +760,7 @@ mod tests {
         let mut state = AppState::new().expect("state");
         state.set_session_active(true);
         for id in [3, 4, 6] {
-            state.set_chat_input(format!("message {id}"));
+            assert!(state.chat_input_mut().push(&format!("message {id}")));
             state.send_chat(id);
             state.add_chat(ChatParty::Peer, "answer");
         }

@@ -97,7 +97,6 @@ impl DecoyPeerActor {
             for (name, text) in DECOY_DOCUMENTS {
                 let _ = FileTransfer::send_unacknowledged(
                     &sender,
-                    TunnelRole::Responder,
                     name,
                     CdrKind::Text,
                     text.as_bytes(),

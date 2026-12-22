@@ -27,7 +27,6 @@ use phantom_crypto::transcript::{Direction, Transcript, TranscriptFingerprint, T
 use phantom_crypto::RatchetCheckpoint;
 use phantom_crypto::RoomCode;
 use phantom_mem::SecretVec;
-use phantom_net::file_transfer::{is_bidi_control, peer_stream};
 use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
     onion_address_from_seed, ArtiTorProvider, BoxedPath, DecoyPeerActor, FileTransfer,
@@ -987,11 +986,10 @@ async fn run_authenticated(
     tokio::join!(
         async {
             tokio::select! {
-                () = conversation(sender, receiver, role, event_tx, gate, inbox, file_cells) => {}
+                () = conversation(sender, receiver, event_tx, gate, inbox, file_cells) => {}
                 () = files(
                     file_sender,
                     file_receiver,
-                    role,
                     event_tx,
                     &mut channels.commands,
                     file_gate,
@@ -1227,7 +1225,6 @@ impl SasGate {
 async fn conversation(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
-    role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
     gate: SasGate,
     mut inbox: Inbox,
@@ -1255,9 +1252,9 @@ async fn conversation(
             return;
         };
         match cell.cell_type {
-            CELL_FILE_OFFER if cell.stream_id == peer_stream(role) && !gate.open() => {
+            CELL_FILE_OFFER if sender.role().is_peer_transfer(cell.stream_id) && !gate.open() => {
                 // Never run CDR or touch the vault before the SAS gate opens.
-                let _ = FileTransfer::reject(&sender, role).await;
+                let _ = FileTransfer::reject(&sender, cell.stream_id).await;
             }
             CELL_FILE_OFFER | CELL_FILE_ACCEPT | CELL_FILE_REJECT | CELL_FILE_CHUNK
             | CELL_FILE_COMPLETE => {
@@ -1326,7 +1323,6 @@ async fn handle_message(
 async fn files(
     sender: TunnelSender,
     mut receiver: TunnelReceiver,
-    role: TunnelRole,
     event_tx: &mpsc::Sender<SessionEvent>,
     commands: &mut mpsc::Receiver<SessionCommand>,
     mut gate: SasGate,
@@ -1343,7 +1339,6 @@ async fn files(
                 handle_file_command(
                     command,
                     &sender,
-                    role,
                     &mut receiver,
                     event_tx,
                     &mut deferred,
@@ -1356,7 +1351,6 @@ async fn files(
             handle_file_offer(
                 cell,
                 &sender,
-                role,
                 &mut receiver,
                 event_tx,
                 &mut deferred,
@@ -1371,17 +1365,17 @@ async fn files(
 async fn handle_file_offer(
     cell: RatchetCell,
     sender: &TunnelSender,
-    role: TunnelRole,
     receiver: &mut TunnelReceiver,
     event_tx: &mpsc::Sender<SessionEvent>,
     deferred: &mut VecDeque<RatchetCell>,
     gate: &mut SasGate,
 ) {
-    if cell.cell_type != CELL_FILE_OFFER || cell.stream_id != peer_stream(role) {
+    let transfer = cell.stream_id;
+    if cell.cell_type != CELL_FILE_OFFER || !sender.role().is_peer_transfer(transfer) {
         return;
     }
     if gate.files_accepted >= MAX_FILES_PER_SESSION {
-        let _ = FileTransfer::reject(sender, role).await;
+        let _ = FileTransfer::reject(sender, transfer).await;
         let _ = event_tx
             .send(SessionEvent::Notice(
                 "file budget exhausted for this session".to_owned(),
@@ -1395,7 +1389,6 @@ async fn handle_file_offer(
     let received = FileTransfer::receive_with(
         sender,
         receiver,
-        role,
         Some(cell),
         |size| size <= MAX_FILE_BYTES,
         deferred,
@@ -1425,24 +1418,31 @@ async fn handle_file_offer(
     if event_tx.send(event).await.is_err() {
         return;
     }
-    match tokio::time::timeout(FILE_PERSIST_TIMEOUT, persisted_rx).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            // The interface could not keep it: the sender must know.
-            let _ = FileTransfer::reject(sender, role).await;
-            return;
-        }
-        Err(_) => return,
+    if !was_kept(persisted_rx).await {
+        let _ = FileTransfer::reject(sender, transfer).await;
+        return;
     }
     if let Some(fingerprint) = gate.record(false, TranscriptItem::File(meta.hash)) {
         let _ = event_tx.send(SessionEvent::Transcript(fingerprint)).await;
     }
-    if let Err(error) = FileTransfer::acknowledge(sender, role).await {
+    if let Err(error) = FileTransfer::acknowledge(sender, transfer).await {
         let _ = event_tx
             .send(SessionEvent::Notice(format!(
                 "file completion acknowledgement failed: {error}"
             )))
             .await;
+    }
+}
+
+/// Whether the interface kept the file. After the answer it can no longer say
+/// that it did: both people must have the same idea of what arrived.
+async fn was_kept(mut persisted: oneshot::Receiver<()>) -> bool {
+    match tokio::time::timeout(FILE_PERSIST_TIMEOUT, &mut persisted).await {
+        Ok(answer) => answer.is_ok(),
+        Err(_) => {
+            persisted.close();
+            persisted.try_recv().is_ok()
+        }
     }
 }
 
@@ -1498,7 +1498,6 @@ async fn handle_control_command(
 async fn handle_file_command(
     command: SessionCommand,
     sender: &TunnelSender,
-    role: TunnelRole,
     receiver: &mut TunnelReceiver,
     event_tx: &mpsc::Sender<SessionEvent>,
     deferred: &mut VecDeque<RatchetCell>,
@@ -1520,16 +1519,7 @@ async fn handle_file_command(
             .await;
         return;
     }
-    match FileTransfer::send_with(
-        sender,
-        receiver,
-        role,
-        &name,
-        kind,
-        payload.as_slice(),
-        deferred,
-    )
-    .await
+    match FileTransfer::send_with(sender, receiver, &name, kind, payload.as_slice(), deferred).await
     {
         Ok(hash) => {
             let _ = event_tx.send(SessionEvent::FileDelivered(id)).await;
@@ -1554,58 +1544,18 @@ pub const MAX_CHAT_BYTES: usize = CELL_DATA_LEN;
 /// Maximum number of characters retained from one peer chat cell.
 pub const MAX_CHAT_CHARS: usize = 4096;
 
-/// Strips terminal escape sequences, bidi controls and non-printable control
-/// characters from a peer chat cell before it reaches the UI.
+/// What to show of a message of the other person: one line, without commands
+/// for the terminal and without characters that hide or move the others.
 pub fn sanitize_chat_text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let mut out = String::with_capacity(text.len().min(MAX_CHAT_CHARS));
-    let mut emitted = 0usize;
-    let mut chars = text.chars().peekable();
-
-    while let Some(character) = chars.next() {
-        if emitted >= MAX_CHAT_CHARS {
-            break;
-        }
-        if character == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
-        if is_bidi_control(character)
-            || (character.is_control()
-                && character != '\n'
-                && character != '\r'
-                && character != '\t')
-        {
-            continue;
-        }
-        out.push(character);
-        emitted += 1;
-    }
+    // Never longer than the original: nothing is left behind by growing.
+    let mut out = String::with_capacity(text.len());
+    let shown = phantom_text::visible(&text).take(MAX_CHAT_CHARS);
+    out.extend(shown.map(|character| match character {
+        // This application never sends them.
+        '\n' | '\r' | '\t' => ' ',
+        character => character,
+    }));
     out
 }
 
@@ -1654,7 +1604,6 @@ mod tests {
                     payload: Arc::new(SecretVec::from_slice(b"file").expect("secret")),
                 },
                 &file_sender,
-                TunnelRole::Initiator,
                 &mut receiver,
                 &event_tx,
                 &mut deferred,
@@ -1709,15 +1658,13 @@ mod tests {
         let input = "hello \x1b]0;title\x07world \x1b[31mred\x1b[0m \u{202E}trojan\u{200B}";
         let output = sanitize_chat_text(input.as_bytes());
         assert_eq!(output, "hello world red trojan");
-        assert!(!output.contains('\x1b'));
-        assert!(!output.contains('\u{202E}'));
-        assert!(!output.contains('\u{200B}'));
     }
 
     #[test]
-    fn chat_sanitizer_preserves_plain_text_and_newlines() {
-        let input = "line one\nline two\ttabbed\r\n";
-        assert_eq!(sanitize_chat_text(input.as_bytes()), input);
+    fn a_message_is_one_line() {
+        let input = "perché no?\nline two\ttabbed\r\n";
+        let output = sanitize_chat_text(input.as_bytes());
+        assert_eq!(output, "perché no? line two tabbed  ");
     }
 
     /// The decoy room must be a real session: same handshake, same SAS gate,

@@ -2829,6 +2829,7 @@ dependencies = [
  "phantom-crypto",
  "phantom-mem",
  "phantom-net",
+ "phantom-text",
  "phantom-tripwire",
  "phantom-wasm-cdr",
  "postcard",
@@ -2836,6 +2837,7 @@ dependencies = [
  "ratatui",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-segmentation",
  "zeroize",
 ]
 
@@ -2881,6 +2883,7 @@ dependencies = [
  "futures",
  "phantom-crypto",
  "phantom-mem",
+ "phantom-text",
  "phantom-wasm-cdr",
  "png",
  "postcard",
@@ -2902,6 +2905,10 @@ dependencies = [
  "tor-rtcompat",
  "zeroize",
 ]
+
+[[package]]
+name = "phantom-text"
+version = "0.1.0"
 
 [[package]]
 name = "phantom-tripwire"

@@ -1,7 +1,7 @@
 //! Step 3 acceptance tests: CDR metadata removal, text sanitisation and
 //! anti-DoS fuel/memory containment.
 
-use phantom_wasm_cdr::{CdrEngine, CdrError, CdrKind};
+use phantom_wasm_cdr::{CdrEngine, CdrError, CdrKind, MAX_INPUT_BYTES};
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(
@@ -143,4 +143,21 @@ fn a_long_decoding_does_not_consume_the_stack() {
     let output = CdrEngine::sanitize(&png, CdrKind::Png).expect("a real picture");
     assert_eq!((output.width, output.height), (width, height));
     assert_eq!(output.payload.as_slice(), rgba);
+}
+
+/// The longest text and the largest pictures that the application says it can
+/// send. The whole sizes only with optimisations, or it takes minutes.
+#[test]
+fn the_largest_files_are_accepted() {
+    let scale = if cfg!(debug_assertions) { 4 } else { 1 };
+    let text = "perché no?\n".repeat(MAX_INPUT_BYTES / 12 / scale);
+    let output = CdrEngine::sanitize(text.as_bytes(), CdrKind::Text).expect("a long text");
+    assert!(output.payload.as_slice() == text.as_bytes());
+
+    // 4 million pixels.
+    let side = 2_000 / scale;
+    let rgba: Vec<u8> = (0..side * side * 4).map(|at| (at / 97) as u8).collect();
+    let side = u32::try_from(side).expect("side");
+    let output = CdrEngine::sanitize(&encode_png(&rgba, side, side), CdrKind::Png);
+    assert!(output.expect("a large picture").payload.as_slice() == rgba);
 }

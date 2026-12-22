@@ -1,0 +1,15 @@
+[package]
+name = "phantom-text"
+# Not the version of the workspace: the guest of the sandbox has a lock file of
+# its own, which would have to change at every release.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "What a terminal may show of a text written by somebody else"
+publish = false
+
+[lints]
+workspace = true

@@ -19,6 +19,7 @@ test-network = ["dep:tor-proto"]
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
+phantom-text.workspace = true
 phantom-wasm-cdr.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

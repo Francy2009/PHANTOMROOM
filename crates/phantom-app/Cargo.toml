@@ -18,6 +18,7 @@ test-network = ["phantom-net/test-network"]
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
+phantom-text.workspace = true
 phantom-wasm-cdr.workspace = true
 phantom-net.workspace = true
 phantom-tripwire.workspace = true
@@ -28,6 +29,7 @@ rand.workspace = true
 postcard.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
+unicode-segmentation.workspace = true
 futures.workspace = true
 
 [[bin]]

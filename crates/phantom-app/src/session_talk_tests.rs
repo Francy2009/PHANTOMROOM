@@ -452,6 +452,37 @@ async fn a_file_that_is_not_kept_is_not_delivered() {
     assert_eq!(host_events.file_failed.len(), 2);
 }
 
+/// Whoever is receiving a file sends one back, and does not wait for the first
+/// to end: both arrive, and nobody is told otherwise.
+#[tokio::test(start_paused = true)]
+async fn a_file_sent_back_at_once_does_not_undo_the_first() {
+    for gear in [MetronomeGear::Stealth, MetronomeGear::Balanced] {
+        let (host, mut host_events, joiner, mut joiner_events) = verified_pair().await;
+        for session in [&host, &joiner] {
+            session.set_gear(gear).expect("gear");
+        }
+        a_while().await;
+        let send = |session: &SessionHandle, name: &str, text: &str| {
+            let payload = SecretVec::from_slice(text.as_bytes()).expect("secret");
+            session
+                .send_file(name, CdrKind::Text, Arc::new(payload))
+                .expect("queued")
+        };
+        let first = send(&host, "domanda.txt", &"riga\n".repeat(8_000));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let second = send(&joiner, "risposta.txt", "eccola");
+        tokio::join!(
+            host_events.until(|peer| peer.files.len() == 1 && fingerprint_with(peer, 1, 1)),
+            joiner_events.until(|peer| peer.files.len() == 1 && fingerprint_with(peer, 1, 1)),
+        );
+        assert_eq!(host_events.file_delivered, [first]);
+        assert_eq!(joiner_events.file_delivered, [second]);
+        assert_eq!(host_events.file_failed, []);
+        assert_eq!(joiner_events.file_failed, []);
+        assert_eq!(host_events.fingerprint, joiner_events.fingerprint);
+    }
+}
+
 /// Somebody makes one message out of three disappear.
 #[tokio::test(start_paused = true)]
 async fn a_missing_message_raises_an_alarm() {

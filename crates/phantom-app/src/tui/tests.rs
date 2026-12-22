@@ -5,6 +5,7 @@ use phantom_tripwire::UsbDeviceKey;
 
 use super::*;
 use crate::app_state::Delivery;
+use crate::session::MAX_CHAT_BYTES;
 
 fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -179,6 +180,42 @@ async fn verify_refusal_wipes_the_room() {
     assert!(app.session_rx().is_none());
 }
 
+/// Enter is pressed without looking, at the end of whatever was being typed.
+#[tokio::test]
+async fn enter_never_answers_an_important_question() {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    app.on_session_event(sas());
+    app.on_event(&key(KeyCode::Enter));
+    assert!(!app.state().local_sas_confirmed());
+    assert_eq!(app.screen(), Screen::Verify);
+
+    app.state.set_screen(Screen::Chat);
+    app.on_event(&key(KeyCode::Esc));
+    assert_eq!(app.overlay(), Some(&Overlay::ConfirmLeave));
+    app.on_event(&key(KeyCode::Enter));
+    assert_eq!(app.screen(), Screen::Chat, "the conversation goes on");
+    assert!(app.overlay().is_none());
+}
+
+/// The second half comes in a message, and may be copied with its line ends.
+#[tokio::test]
+async fn a_code_pasted_on_several_lines_is_understood() {
+    let mut app = TuiApp::new(None, false).expect("app");
+    app.on_event(&key(KeyCode::Char('2')));
+    let code = RoomCode::generate();
+    let (first, second) = code.halves();
+    app.on_event(&Event::Paste(format!("{}\r\n", *first)));
+    app.on_event(&Event::Paste(second.replace(' ', "\n")));
+    assert!(app.code_hint().valid, "{}", app.state().join_input());
+
+    // Something else, by mistake: it does not get in.
+    let before = app.state().join_input().to_owned();
+    app.on_event(&Event::Paste("testo ".repeat(100)));
+    assert_eq!(app.state().join_input(), before);
+    assert!(app.status().contains("troppo lungo"), "{}", app.status());
+}
+
 #[tokio::test]
 async fn focus_loss_closes_a_preview() {
     let mut app = TuiApp::new(None, true).expect("app");
@@ -205,6 +242,40 @@ fn path_completion_extends_a_unique_prefix() {
     let dir = env!("CARGO_MANIFEST_DIR");
     let completed = complete_path(&format!("{dir}/Cargo.to"));
     assert_eq!(completed, format!("{dir}/Cargo.toml"));
+}
+
+/// Tab after a path that ends with a dot stopped the program.
+#[test]
+fn any_path_can_be_completed() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    assert_eq!(
+        complete_path(&format!("{dir}/src/../s")),
+        format!("{dir}/src/../src/")
+    );
+    for path in [
+        "",
+        ".",
+        "..",
+        "/",
+        "/.",
+        "/..",
+        "~",
+        "~/",
+        "~/.",
+        "~/..",
+        "è/.",
+        "xè/.",
+        "xè/..",
+        "//",
+        "/tmp/.",
+        "/tmp/./.",
+        "/non esiste/è",
+        "./.",
+        "\0",
+        "/\0/.",
+    ] {
+        assert!(complete_path(path).starts_with(path), "{path:?}");
+    }
 }
 
 async fn pump_until(app: &mut TuiApp, mut done: impl FnMut(&TuiApp) -> bool) {

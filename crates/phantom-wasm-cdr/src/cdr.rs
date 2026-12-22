@@ -7,8 +7,11 @@ pub use crate::limits::{
     MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
 
-/// Fuel budget for a single CDR run (500 million interpreter units).
-pub const FUEL_BUDGET: u64 = 500_000_000;
+/// Fuel budget for a single CDR run (10 billion interpreter units): a few
+/// seconds of work for the slowest decoder. It is enough for the longest text
+/// ([`MAX_INPUT_BYTES`]) and for the largest pictures that fit in the memory of
+/// the guest, about 4 million pixels.
+pub const FUEL_BUDGET: u64 = 10_000_000_000;
 
 /// Maximum accepted image width or height.
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;

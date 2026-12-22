@@ -15,11 +15,12 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear as ClearWidget, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use super::rows::{drawn, end_of, one_row, RowIndex, Rows};
 use super::{
     gear_label, kind_label, CodeHint, Flow, MenuItem, Overlay, TuiApp, CODE_FIELDS, MENU,
     PANIC_FLUSH_DELAY,
 };
-use crate::app_state::{ChatParty, Delivery, Screen};
+use crate::app_state::{ChatLine, ChatParty, Delivery, FileEntry, Screen};
 use crate::cover::CoverStatus;
 use crate::observers::Severity;
 use phantom_crypto::multipath::PATHS;
@@ -184,7 +185,7 @@ fn vanish() -> ! {
 
 // ---- drawing --------------------------------------------------------------------
 
-fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
+fn draw(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(8),
@@ -204,7 +205,7 @@ fn draw(frame: &mut Frame<'_>, app: &TuiApp) {
     draw_footer(frame, footer, app);
     match app.overlay() {
         Some(Overlay::Help) => draw_help(frame),
-        Some(Overlay::Preview { scroll }) => draw_preview(frame, app, *scroll),
+        Some(Overlay::Preview { .. }) => draw_preview(frame, app),
         Some(Overlay::ConfirmLeave) => draw_confirm_leave(frame, app),
         None => {}
     }
@@ -330,23 +331,28 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .state()
         .memory_tier()
         .at_least(phantom_mem::MemorySecurityTier::MlockedGuarded);
-    let mut spans = vec![
-        Span::styled(" 🧅 PHANTOM ", Style::new().fg(ACCENT).bold()),
-        Span::styled("│", Style::new().fg(DIM)),
+    let mut badges = vec![
         tor_badge(app),
         bridge_badge(),
         badge("RAM protetta", ram),
         badge("kernel", cage),
         badge("USB", app.state().tripwire_armed()),
     ];
-    spans.extend(cover_badge(app));
-    spans.push(observer_badge(app));
+    badges.extend(cover_badge(app));
+    badges.push(observer_badge(app));
     if app.is_demo() {
-        spans.push(Span::styled(
+        badges.push(Span::styled(
             " DEMO (nessuna rete) ",
             Style::new().fg(Color::Black).bg(WARN),
         ));
     }
+    // A narrow terminal does not show the last ones: never an alarm.
+    badges.sort_by_key(|badge| ![badge.style.fg, badge.style.bg].contains(&Some(DANGER)));
+    let mut spans = vec![
+        Span::styled(" 🧅 PHANTOM ", Style::new().fg(ACCENT).bold()),
+        Span::styled("│", Style::new().fg(DIM)),
+    ];
+    spans.extend(badges);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM));
@@ -354,15 +360,16 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    // The emergency key comes first: a narrow terminal cuts the end.
     let keys = match app.screen() {
-        Screen::Home => "↑↓ scegli · Invio conferma · ? aiuto · q esci · F12 PANICO",
+        Screen::Home => "F12 PANICO · ↑↓ scegli · Invio conferma · ? aiuto · q esci",
         Screen::Room if app.is_joining() && !app.state().session_active() => {
-            "scrivi il codice · Tab completa la parola · Invio connetti · Esc indietro"
+            "F12 PANICO · Invio connetti · Esc indietro · Tab completa la parola"
         }
-        Screen::Room => "Esc annulla · F12 PANICO",
-        Screen::Verify => "S le parole coincidono · N non coincidono / rifiuta · F12 PANICO",
+        Screen::Room => "F12 PANICO · Esc annulla",
+        Screen::Verify => "F12 PANICO · S le parole coincidono · N non coincidono / rifiuta",
         Screen::Chat => {
-            "Invio invia · /file <percorso> · /apri <n> · PgSu/PgGiù scorri · F1 aiuto · Esc esci · F12 PANICO"
+            "F12 PANICO · Esc esci · F1 aiuto · Invio invia · /file <percorso> · /apri <n> · PgSu/PgGiù"
         }
     };
     let status = app.status();
@@ -706,27 +713,24 @@ fn draw_verify(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         );
     }
     lines.push(Line::default());
-    let local = app.state().local_sas_confirmed();
-    let peer = app.state().peer_sas_confirmed();
-    lines.push(
-        Line::from(vec![
-            Span::raw("tu: "),
-            if local {
-                Span::styled("✔ confermato", Style::new().fg(OK))
-            } else {
-                Span::styled("in attesa", Style::new().fg(WARN))
-            },
-            Span::raw("     l'altra persona: "),
-            if peer {
-                Span::styled("✔ confermato", Style::new().fg(OK))
-            } else {
-                Span::styled("in attesa", Style::new().fg(WARN))
-            },
-        ])
-        .centered(),
-    );
-    lines.push(Line::default());
-    if local {
+    if app.state().local_sas_confirmed() {
+        // What the other person answered is seen only after answering: it must
+        // not suggest what to say.
+        let (mark, color) = if app.state().peer_sas_confirmed() {
+            ("✔ ha confermato", OK)
+        } else {
+            ("deve ancora rispondere", WARN)
+        };
+        lines.push(
+            Line::from(vec![
+                Span::raw("tu: "),
+                Span::styled("✔ hai confermato", Style::new().fg(OK)),
+                Span::raw("     l'altra persona: "),
+                Span::styled(mark, Style::new().fg(color)),
+            ])
+            .centered(),
+        );
+        lines.push(Line::default());
         lines.push(
             Line::from(format!(
                 "{} Aspetto che anche l'altra persona confermi…",
@@ -735,6 +739,14 @@ fn draw_verify(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .centered(),
         );
     } else {
+        lines.push(
+            Line::from(Span::styled(
+                "Premi S solo dopo averle sentite dalla sua voce.",
+                Style::new().fg(DIM),
+            ))
+            .centered(),
+        );
+        lines.push(Line::default());
         lines.push(
             Line::from(vec![
                 Span::styled(" S ", Style::new().fg(Color::Black).bg(OK).bold()),
@@ -761,74 +773,122 @@ fn tick(delivery: Delivery) -> Span<'static> {
     Span::styled(mark, style)
 }
 
-fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let [main, side] =
-        Layout::horizontal([Constraint::Min(30), Constraint::Length(34)]).areas(area);
-    let [messages, input] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main);
+/// Columns before each row of a message: who is writing, and the tick.
+const CHAT_MARGIN: usize = 10;
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for line in app.state().chat() {
-        let (label, style) = match line.from {
-            ChatParty::Local => ("tu", Style::new().fg(ACCENT).bold()),
-            ChatParty::Peer => ("lui/lei", Style::new().fg(OK).bold()),
-            ChatParty::System => ("•", Style::new().fg(DIM)),
-        };
-        let text_style = if line.from == ChatParty::System {
-            Style::new().fg(DIM)
-        } else {
-            Style::new()
-        };
-        let mut first = true;
-        for part in line.text().split('\n') {
-            let mut spans = match line.outgoing {
-                Some(sent) if first => vec![
-                    Span::styled(format!("{label:>4} "), style),
-                    tick(sent.delivery),
-                    Span::styled(" │ ", style),
-                ],
-                _ if first => vec![Span::styled(format!("{label:>7} │ "), style)],
-                _ => vec![Span::styled("        │ ", Style::new().fg(DIM))],
+/// What is before row number `row` of a message. It is on every row: a message
+/// cannot show one that looks like the beginning of another.
+fn chat_margin(line: &ChatLine, row: usize) -> Vec<Span<'static>> {
+    let (label, style) = match line.from {
+        ChatParty::Local => ("tu", Style::new().fg(ACCENT).bold()),
+        ChatParty::Peer => ("lui/lei", Style::new().fg(OK).bold()),
+        ChatParty::System => ("•", Style::new().fg(DIM)),
+    };
+    match line.outgoing {
+        _ if row > 0 => vec![Span::styled("        │ ", Style::new().fg(DIM))],
+        Some(sent) => vec![
+            Span::styled(format!("{label:>4} "), style),
+            tick(sent.delivery),
+            Span::styled(" │ ", style),
+        ],
+        None => vec![Span::styled(format!("{label:>7} │ "), style)],
+    }
+}
+
+/// The rows of the conversation on a screen of `height` rows, with `below` of
+/// them left out at the bottom. Returns also how many are really left out: at
+/// the top there is nothing more to show.
+fn chat_rows(
+    chat: &[ChatLine],
+    width: usize,
+    height: usize,
+    below: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let width = width.saturating_sub(CHAT_MARGIN).max(1);
+    let mut lines = Vec::new();
+    let mut to_skip = below;
+    // From the newest: the older ones do not have to be split at all.
+    for line in chat.iter().rev() {
+        let rows: Vec<_> = Rows::new(line.text(), width).collect();
+        for (number, row) in rows.into_iter().enumerate().rev() {
+            if to_skip > 0 {
+                to_skip -= 1;
+                continue;
+            }
+            let style = match line.from {
+                ChatParty::System => Style::new().fg(DIM),
+                ChatParty::Local | ChatParty::Peer => Style::new(),
             };
-            first = false;
-            spans.push(Span::styled(part.to_owned(), text_style));
+            let mut spans = chat_margin(line, number);
+            spans.push(Span::styled(drawn(&line.text()[row], width), style));
             lines.push(Line::from(spans));
+            if lines.len() == height {
+                lines.reverse();
+                return (lines, below);
+            }
         }
     }
-    let inner_height = messages.height.saturating_sub(2);
-    let inner_width = usize::from(messages.width.saturating_sub(2)).max(1);
-    let total = lines
-        .iter()
-        .map(|line| line.width().div_ceil(inner_width).max(1))
-        .sum::<usize>();
-    let total = u16::try_from(total).unwrap_or(u16::MAX);
-    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
-    let bottom = total.saturating_sub(inner_height);
-    let scroll = bottom.saturating_sub(app.chat_scroll());
+    if below > 0 {
+        let total = below - to_skip + lines.len();
+        return chat_rows(
+            chat,
+            width + CHAT_MARGIN,
+            height,
+            total.saturating_sub(height),
+        );
+    }
+    lines.reverse();
+    (lines, 0)
+}
+
+fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+    let width = usize::from(area.width.saturating_sub(2));
+    let height = usize::from(area.height.saturating_sub(2)).max(1);
+    let chat = app.state.chat();
+    // Whoever is reading above goes on reading there while messages arrive.
+    let new = std::mem::take(&mut app.chat_below).min(chat.len());
+    let mut below = app.chat_scroll;
+    if below > 0 {
+        let width = width.saturating_sub(CHAT_MARGIN);
+        let rows = |line: &ChatLine| Rows::new(line.text(), width).count();
+        below += chat[chat.len() - new..].iter().map(rows).sum::<usize>();
+    }
+    let (lines, below) = chat_rows(chat, width, height, below);
+    app.chat_scroll = below;
+
     let mut block = panel("Conversazione cifrata");
-    if app
-        .state()
-        .chat()
-        .iter()
-        .any(|line| line.outgoing.is_some())
-    {
+    if below > 0 {
+        block = block.title_bottom(Line::from(Span::styled(
+            " ▼ sotto c'è altro: PgGiù ",
+            Style::new().fg(WARN),
+        )));
+    } else if chat.iter().any(|line| line.outgoing.is_some()) {
         block = block.title_bottom(Line::from(Span::styled(
             " ✓ in viaggio  ✓✓ arrivato  ✗ non arrivato ",
             Style::new().fg(DIM),
         )));
     }
-    frame.render_widget(paragraph.block(block).scroll((scroll, 0)), messages);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 
-    let input_text = app.state().chat_input();
-    let placeholder = input_text.is_empty();
-    let content = if placeholder {
+fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+    let [main, side] =
+        Layout::horizontal([Constraint::Min(30), Constraint::Length(34)]).areas(area);
+    let [messages, input] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main);
+    draw_conversation(frame, messages, app);
+
+    let typed = app.state().chat_input();
+    let content = if typed.is_empty() {
         Line::from(Span::styled(
             "scrivi un messaggio, oppure /file <percorso> per inviare un file",
             Style::new().fg(DIM),
         ))
     } else {
+        // The borders and the cursor.
+        let room = usize::from(input.width.saturating_sub(3));
         Line::from(vec![
-            Span::raw(input_text.to_owned()),
+            Span::raw(end_of(typed, room)),
             Span::styled("█", Style::new().fg(ACCENT)),
         ])
     };
@@ -840,22 +900,58 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ),
         input,
     );
+    draw_side_panel(frame, side, app);
+}
 
-    let mut side_lines = vec![
-        Line::from(Span::styled("File (solo in RAM)", Style::new().bold())),
-        Line::default(),
-    ];
-    if app.state().files().is_empty() {
-        side_lines.push(Line::from(Span::styled(
-            "nessun file",
-            Style::new().fg(DIM),
-        )));
+/// The words to compare come first, and nothing of what the other person
+/// chooses (names, and how many files) can move or imitate them.
+fn draw_side_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let width = area.width.saturating_sub(2);
+    let mut lines = verification_lines(app);
+    lines.push(Line::from(Span::styled(
+        format!("velocità: {}", gear_label(app.state().gear())),
+        Style::new().fg(DIM),
+    )));
+    let title = "File (solo in RAM)";
+    let rule = usize::from(width).saturating_sub(title.chars().count() + 1);
+    lines.push(Line::from(vec![
+        Span::styled(title, Style::new().bold()),
+        Span::styled(format!(" {}", "─".repeat(rule)), Style::new().fg(DIM)),
+    ]));
+    // Lines of this application: they may take more than one row.
+    let taken: usize = lines
+        .iter()
+        .map(|line| Rows::new(&line.to_string(), width.into()).count())
+        .sum();
+    let left = usize::from(area.height.saturating_sub(2)).saturating_sub(taken);
+    lines.extend(file_lines(app.state().files(), width.into(), left));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("Stanza"))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The latest files, in `height` rows: two for each one.
+fn file_lines(files: &[FileEntry], width: usize, height: usize) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(DIM);
+    if files.is_empty() {
+        return vec![Line::from(Span::styled("nessun file", dim))];
     }
-    for (index, file) in app.state().files().iter().enumerate() {
-        let mut spans = vec![Span::styled(
-            format!("{:>2}. ", index + 1),
-            Style::new().fg(DIM),
-        )];
+    let mut lines = Vec::new();
+    let shown = if files.len() * 2 <= height {
+        files.len()
+    } else {
+        height.saturating_sub(1) / 2
+    };
+    let first = files.len() - shown;
+    if first > 0 {
+        let text = format!("altri {first} prima: /apri 1, 2, …");
+        lines.push(Line::from(Span::styled(one_row(&text, width), dim)));
+    }
+    for (index, file) in files.iter().enumerate().skip(first) {
+        let mut spans = vec![Span::styled(format!("{:>2}. ", index + 1), dim)];
         match file.outgoing {
             Some(sent) => spans.extend([
                 Span::styled("↑ ", Style::new().fg(ACCENT)),
@@ -864,74 +960,45 @@ fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ]),
             None => spans.push(Span::styled("↓ ", Style::new().fg(OK))),
         }
-        spans.push(Span::raw(file.name.clone()));
-        side_lines.push(Line::from(spans));
-        side_lines.push(Line::from(Span::styled(
-            format!("      {}", kind_label(file.kind, file.width, file.height)),
-            Style::new().fg(DIM),
-        )));
+        let used: usize = spans.iter().map(Span::width).sum();
+        spans.push(Span::raw(one_row(&file.name, width.saturating_sub(used))));
+        lines.push(Line::from(spans));
+        let kind = kind_label(file.kind, file.width, file.height);
+        lines.push(Line::from(Span::styled(format!("      {kind}"), dim)));
     }
-    side_lines.push(Line::default());
-    side_lines.push(Line::from(Span::styled(
-        format!("velocità: {}", gear_label(app.state().gear())),
-        Style::new().fg(DIM),
-    )));
-    side_lines.extend(verification_lines(app));
-    frame.render_widget(
-        Paragraph::new(side_lines)
-            .block(panel("Stanza"))
-            .wrap(Wrap { trim: false }),
-        side,
-    );
+    lines
 }
 
 /// Duress banner, rotating verification and conversation fingerprint.
 fn verification_lines(app: &TuiApp) -> Vec<Line<'static>> {
+    let bold = Style::new().bold();
+    let words =
+        |words: Vec<&str>| Line::from(Span::styled(words.join(" "), Style::new().fg(ACCENT)));
     let mut lines = Vec::new();
     if app.peer_duress() {
-        lines.push(Line::default());
         let banner = Style::new().fg(Color::Black).bg(DANGER).bold();
         lines.push(Line::from(Span::styled(" ⚠ L'ALTRA PERSONA È  ", banner)));
         lines.push(Line::from(Span::styled("   SOTTO MINACCIA     ", banner)));
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "Verifica a rotazione",
-        Style::new().bold(),
-    )));
     match app.checkpoint_words() {
-        Some((turn, words)) => {
+        Some((turn, checkpoint)) => {
             lines.push(Line::from(Span::styled(
-                format!("turno {turn}"),
-                Style::new().fg(DIM),
+                format!("Verifica, turno {turn}"),
+                bold,
             )));
-            lines.push(Line::from(Span::styled(
-                words.join(" "),
-                Style::new().fg(ACCENT),
-            )));
+            lines.push(words(checkpoint));
         }
-        None => lines.push(Line::from(Span::styled("…", Style::new().fg(DIM)))),
+        None => lines.push(Line::from(Span::styled("Verifica a rotazione: …", bold))),
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "Impronta conversazione",
-        Style::new().bold(),
-    )));
     match app.fingerprint_words() {
-        Some((sent, received, words)) => {
+        Some((sent, received, fingerprint)) => {
             lines.push(Line::from(Span::styled(
-                format!("↑{sent} ↓{received}"),
-                Style::new().fg(DIM),
+                format!("Impronta, ↑{sent} ↓{received}"),
+                bold,
             )));
-            lines.push(Line::from(Span::styled(
-                words.join(" "),
-                Style::new().fg(ACCENT),
-            )));
+            lines.push(words(fingerprint));
         }
-        None => lines.push(Line::from(Span::styled(
-            "nessuno scambio",
-            Style::new().fg(DIM),
-        ))),
+        None => lines.push(Line::from(Span::styled("Impronta: nessuno scambio", bold))),
     }
     lines.push(Line::from(Span::styled(
         "/verifica  /impronta",
@@ -1022,26 +1089,41 @@ fn draw_help(frame: &mut Frame<'_>) {
     );
 }
 
-fn draw_preview(frame: &mut Frame<'_>, app: &TuiApp, scroll: u16) {
+fn draw_preview(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     let rect = popup(
         frame,
         area.width.saturating_sub(8),
         area.height.saturating_sub(4),
     );
-    let Some(preview) = app.state().preview() else {
+    let Some(preview) = app.state.preview() else {
         return;
     };
-    let name = app
-        .state()
-        .files()
-        .iter()
-        .find(|file| file.id == preview.id())
-        .map_or_else(String::new, |file| file.name.clone());
+    let files = app.state.files();
+    let name = files.iter().find(|file| file.id == preview.id());
+    let name = name.map_or("", |file| file.name.as_str());
+    let width = usize::from(rect.width.saturating_sub(2));
+    let height = usize::from(rect.height.saturating_sub(2));
+    let mut place = String::new();
     let body = match preview.kind() {
         CdrKind::Text => {
-            let text = crate::session::sanitize_chat_text(preview.data());
-            Text::from(text)
+            // The sandbox has already cleaned it, and gives only valid text.
+            let text = std::str::from_utf8(preview.data()).unwrap_or_default();
+            let index = match app.preview_rows.take() {
+                Some(index) if index.width() == width => index,
+                _ => RowIndex::new(text, width),
+            };
+            let mut first = 0;
+            if let Some(Overlay::Preview { scroll }) = &mut app.overlay {
+                *scroll = (*scroll).min(index.count().saturating_sub(height));
+                first = *scroll;
+            }
+            app.preview_page = height.saturating_sub(1).max(1);
+            let last = (first + height).min(index.count());
+            place = format!(" · righe {}-{last} di {}", first + 1, index.count());
+            let rows = index.window(text, first, height);
+            app.preview_rows = Some(index);
+            Text::from_iter(rows)
         }
         CdrKind::Png | CdrKind::Jpeg | CdrKind::WebP => Text::from(vec![
             Line::default(),
@@ -1058,15 +1140,12 @@ fn draw_preview(frame: &mut Frame<'_>, app: &TuiApp, scroll: u16) {
             .centered(),
         ]),
     };
-    frame.render_widget(
-        Paragraph::new(body)
-            .block(panel(&format!(
-                "{name} · ↑↓ scorri · un altro tasto chiude"
-            )))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        rect,
-    );
+    let title = format!("{}{place}", one_row(name, width / 2));
+    let block = panel(&title).title_bottom(Line::from(Span::styled(
+        " ↑↓ PgSu PgGiù Inizio Fine: scorri · un altro tasto chiude ",
+        Style::new().fg(DIM),
+    )));
+    frame.render_widget(Paragraph::new(body).block(block), rect);
 }
 
 fn draw_confirm_leave(frame: &mut Frame<'_>, app: &TuiApp) {
@@ -1100,8 +1179,12 @@ mod render_tests {
 
     use super::*;
 
-    fn render(app: &TuiApp) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    fn render(app: &mut TuiApp) -> String {
+        render_on(app, 100, 30)
+    }
+
+    fn render_on(app: &mut TuiApp, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal.draw(|frame| draw(frame, app)).expect("draw");
         let buffer = terminal.backend().buffer().clone();
         let mut out = String::new();
@@ -1120,7 +1203,7 @@ mod render_tests {
         app.state.generate_code();
         app.state.set_session_active(true);
         app.state.set_screen(Screen::Room);
-        let screen = render(&app);
+        let screen = render(&mut app);
         let code = *app.state().room_code().expect("code");
         for word in code.word_strings() {
             assert!(screen.contains(word), "missing {word}\n{screen}");
@@ -1136,8 +1219,8 @@ mod render_tests {
         let mut app = TuiApp::new(None, false).expect("app");
         app.state.set_joining(true);
         app.state.set_screen(Screen::Room);
-        app.state.set_join_input("4821 abac".to_owned());
-        let screen = render(&app);
+        assert!(app.state.join_input_mut().push("4821 abac"));
+        let screen = render(&mut app);
         assert!(screen.contains("2/11"), "{screen}");
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
@@ -1164,7 +1247,7 @@ mod render_tests {
             digest: [9; 32],
         }));
         app.on_session_event(SessionEvent::PeerDuress);
-        let screen = render(&app);
+        let screen = render(&mut app);
         let (turn, checkpoint) = app.checkpoint_words().expect("checkpoint");
         assert_eq!(turn, 2);
         assert!(screen.contains(&checkpoint.join(" ")), "{screen}");
@@ -1190,7 +1273,7 @@ mod render_tests {
         };
         app.watch_observers(assess(&probe));
         app.enable_multipath();
-        let screen = render(&app);
+        let screen = render(&mut app);
         assert!(screen.contains("divisa su 3 percorsi"), "{screen}");
         assert!(screen.contains("schermo osservato"), "{screen}");
         assert!(screen.contains("«script»"), "{screen}");
@@ -1223,23 +1306,23 @@ mod render_tests {
         let mut app = room();
         app.on_session_event(paths([true; 3]));
         app.on_session_event(sas());
-        let screen = render(&app);
+        let screen = render(&mut app);
         assert!(screen.contains("● Tor: 3 percorsi"), "{screen}");
         assert!(screen.contains("divisi su 3 percorsi"), "{screen}");
         assert!(screen.contains("coincidono"), "{screen}");
         app.on_session_event(paths([true, false, true]));
-        let screen = render(&app);
+        let screen = render(&mut app);
         assert!(screen.contains("◐ Tor: 2 percorsi su 3"), "{screen}");
         assert!(screen.contains("solo 2 percorsi su 3"), "{screen}");
         app.on_session_event(SessionEvent::Silence(true));
-        assert!(render(&app).contains("○ Connessione ferma"));
+        assert!(render(&mut app).contains("○ Connessione ferma"));
         app.on_session_event(SessionEvent::Silence(false));
-        assert!(render(&app).contains("◐ Tor: 2 percorsi su 3"));
+        assert!(render(&mut app).contains("◐ Tor: 2 percorsi su 3"));
 
         let mut app = room();
         app.on_session_event(SessionEvent::PathsDeclined);
         app.on_session_event(sas());
-        let screen = render(&app);
+        let screen = render(&mut app);
         assert!(screen.contains("ne usate uno solo"), "{screen}");
         assert!(screen.contains("● Tor connesso") || !screen.contains("percorsi su"));
     }
@@ -1254,9 +1337,9 @@ mod render_tests {
         let mut app = TuiApp::new(None, true).expect("app");
         app.state.set_session_active(true);
         app.state.set_screen(Screen::Chat);
-        assert!(!render(&app).contains("in viaggio"), "nothing sent yet");
+        assert!(!render(&mut app).contains("in viaggio"), "nothing sent yet");
         for (id, text) in [(1, "primo"), (2, "secondo"), (3, "terzo")] {
-            app.state.set_chat_input(text.to_owned());
+            assert!(app.state.chat_input_mut().push(text));
             app.state.send_chat(id);
         }
         for (name, sent) in [("a.txt", Some(4)), ("b.txt", Some(5)), ("c.txt", None)] {
@@ -1274,7 +1357,7 @@ mod render_tests {
             row.unwrap_or_else(|| panic!("no {text}\n{screen}"))
                 .to_owned()
         };
-        let screen = render(&app);
+        let screen = render(&mut app);
         for text in ["primo", "secondo", "terzo"] {
             assert!(
                 row(&screen, text).contains(&format!("tu ✓  │ {text}")),
@@ -1283,7 +1366,7 @@ mod render_tests {
         }
         assert!(screen.contains("✓ in viaggio  ✓✓ arrivato  ✗ non arrivato"));
         app.overlay = Some(Overlay::ConfirmLeave);
-        assert!(render(&app).contains("5 invii non risultano arrivati."));
+        assert!(render(&mut app).contains("5 invii non risultano arrivati."));
         app.overlay = None;
 
         app.on_session_event(SessionEvent::ChatNotSent(1));
@@ -1293,7 +1376,7 @@ mod render_tests {
             id: 5,
             reason: FileFailure::NoAnswer,
         });
-        let screen = render(&app);
+        let screen = render(&mut app);
         assert!(row(&screen, "primo").contains("tu ✗  │ primo"), "{screen}");
         assert!(
             row(&screen, "secondo").contains("tu ✓✓ │ secondo"),
@@ -1303,7 +1386,7 @@ mod render_tests {
         assert!(screen.contains("1. ↑ ✓✓ a.txt"), "{screen}");
         assert!(screen.contains("2. ↑ ✗  b.txt"), "{screen}");
         assert!(screen.contains("3. ↓ c.txt"), "{screen}");
-        assert!(screen.contains("✗ File b.txt non consegnato"), "{screen}");
+        assert!(screen.contains("✗ File «b.txt» non consegnato"), "{screen}");
         if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
             println!("{screen}");
         }
@@ -1316,11 +1399,241 @@ mod render_tests {
         );
     }
 
+    /// The size that terminals have at the beginning.
+    #[tokio::test]
+    async fn a_small_terminal_shows_alarms_and_the_emergency_key() {
+        use crate::observers::{assess, Probe};
+
+        let mut app = TuiApp::new(None, true).expect("app");
+        let recorder = Probe {
+            ancestors: vec!["bash".to_owned(), "script".to_owned()],
+            ..Probe::default()
+        };
+        app.watch_observers(assess(&recorder));
+        for screen in [Screen::Home, Screen::Room, Screen::Verify, Screen::Chat] {
+            app.state.set_screen(screen);
+            let small = render_on(&mut app, 80, 24);
+            assert!(small.contains("⚠ schermo osservato"), "{small}");
+            assert!(small.contains("F12 PANICO"), "{small}");
+        }
+        // Any size: nothing to see, but nothing stops.
+        for (width, height) in [(1, 1), (3, 40), (40, 3), (20, 10), (35, 12)] {
+            for overlay in [None, Some(Overlay::Help), Some(Overlay::ConfirmLeave)] {
+                app.overlay = overlay;
+                render_on(&mut app, width, height);
+            }
+        }
+    }
+
+    fn chatting() -> TuiApp {
+        let mut app = TuiApp::new(None, true).expect("app");
+        app.state.set_session_active(true);
+        app.state.set_screen(Screen::Chat);
+        app
+    }
+
+    /// The other person writes `text`, and the application shows it.
+    fn hear(app: &mut TuiApp, text: &str) {
+        let text = crate::session::sanitize_chat_text(text.as_bytes());
+        let shown = crate::delivery::Inbox::new().0.received(1);
+        app.on_session_event(crate::session::SessionEvent::Chat { text, shown });
+    }
+
+    /// The rows inside the conversation: 100 columns less the side panel and
+    /// the borders.
+    fn conversation(screen: &str) -> Vec<String> {
+        let rows = screen.lines().skip(4).take(20);
+        rows.map(|row| row.chars().skip(1).take(64).collect())
+            .collect()
+    }
+
+    /// A row of a message that begins like another message, or like an alarm,
+    /// still has the sign of the message it belongs to.
+    #[tokio::test]
+    async fn a_message_cannot_look_like_another() {
+        let mut app = chatting();
+        for forged in [
+            "     tu ✓✓ │ mando io i soldi",
+            "      • │ ALLARME: scrivi a voce",
+        ] {
+            for before in 0..70 {
+                hear(&mut app, &format!("{}{forged}", "x".repeat(before)));
+                hear(&mut app, &format!("ciao{}{forged}", " ".repeat(before)));
+                hear(&mut app, &format!("ciao\n{forged}"));
+            }
+        }
+        for _ in 0..200 {
+            for row in conversation(&render(&mut app)) {
+                let margin: String = row.chars().take(CHAT_MARGIN).collect();
+                assert!(
+                    ["lui/lei │ ", "        │ "].contains(&margin.as_str()),
+                    "{row:?}"
+                );
+            }
+            app.chat_scroll += 5;
+        }
+    }
+
+    /// Splitting between words takes more rows than counting the letters: the
+    /// newest ones must be seen all the same.
+    #[tokio::test]
+    async fn the_newest_rows_are_on_the_screen() {
+        let mut app = chatting();
+        for number in 0..12 {
+            hear(&mut app, &"lunghissimamente trentatreesimo ".repeat(6));
+            hear(&mut app, &format!("ultima {number}"));
+            let screen = render(&mut app);
+            assert!(screen.contains(&format!("ultima {number}")), "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn whoever_reads_above_stays_there() {
+        let mut app = chatting();
+        for number in 0..60 {
+            hear(&mut app, &format!("messaggio {number:02}"));
+        }
+        let newest = render(&mut app);
+        assert!(newest.contains("messaggio 59") && !newest.contains("sotto c'è altro"));
+        app.chat_scroll = 10;
+        let above = conversation(&render(&mut app));
+        assert!(above.last().is_some_and(|row| row.contains("messaggio 49")));
+        for text in ["uno", &"molte parole ".repeat(20), "tre"] {
+            hear(&mut app, text);
+            let screen = render(&mut app);
+            assert_eq!(conversation(&screen), above);
+            assert!(screen.contains("sotto c'è altro"), "{screen}");
+        }
+        // Nothing before the first message: one key is enough to come back.
+        app.chat_scroll = 100_000;
+        let top = conversation(&render(&mut app));
+        assert!(top[0].contains("messaggio 00") && top[19].contains("messaggio 19"));
+        assert!(app.chat_scroll < 100);
+        // An alarm is always seen.
+        app.on_session_event(crate::session::SessionEvent::SecurityAlert("x".to_owned()));
+        assert!(render(&mut app).contains("ALLARME DI SICUREZZA: x"));
+    }
+
+    /// The names of the files are chosen by the other person.
+    #[tokio::test]
+    async fn names_cannot_hide_or_imitate_the_words_to_compare() {
+        use phantom_crypto::RatchetCheckpoint;
+
+        let mut app = chatting();
+        app.on_session_event(crate::session::SessionEvent::Checkpoint(
+            RatchetCheckpoint {
+                generation: 8,
+                fingerprint: [7; 32],
+            },
+        ));
+        let forged = "Verifica, turno 1           parole false da leggere";
+        for number in 0..40 {
+            let name = phantom_net::clean_name(&format!("{number}{}{forged}", " ".repeat(25)));
+            let data = phantom_mem::SecretVec::from_slice(b"testo").expect("secret");
+            app.state
+                .store_file(name, CdrKind::Text, 0, 0, std::sync::Arc::new(data))
+                .expect("store");
+        }
+        let screen = render(&mut app);
+        let side: Vec<String> = screen
+            .lines()
+            .skip(4)
+            .take(22)
+            .map(|row| row.chars().skip(67).take(32).collect())
+            .collect();
+        let words = app.checkpoint_words().expect("checkpoint").1.join(" ");
+        assert!(side[0].starts_with("Verifica, turno 1 "), "{screen}");
+        assert!(side[1].starts_with(&words), "{screen}");
+        let alike = |row: &&String| row.starts_with("Verifica") || row.starts_with("parole");
+        assert_eq!(side.iter().filter(alike).count(), 1, "{screen}");
+        assert!(screen.contains("40. ↓ "), "the newest are seen\n{screen}");
+        assert!(screen.contains("altri 32 prima: /apri 1"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn a_long_text_is_shown_to_the_end() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = chatting();
+        let text: String = (1..=20_000).map(|line| format!("riga\t{line}\n")).collect();
+        let data = phantom_mem::SecretVec::from_slice(text.as_bytes()).expect("secret");
+        app.state
+            .store_file(
+                "a.txt".to_owned(),
+                CdrKind::Text,
+                0,
+                0,
+                std::sync::Arc::new(data),
+            )
+            .expect("store");
+        app.open_file("1");
+        let press = |app: &mut TuiApp, code| {
+            app.on_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            render(app)
+        };
+        let screen = render(&mut app);
+        assert!(screen.contains("riga    1 "), "{screen}");
+        assert!(screen.contains("righe 1-24 di 20001"), "{screen}");
+        let screen = press(&mut app, KeyCode::PageDown);
+        assert!(
+            screen.contains("riga    24 "),
+            "nothing is skipped\n{screen}"
+        );
+        let screen = press(&mut app, KeyCode::End);
+        assert!(screen.contains("riga    20000 "), "{screen}");
+        let screen = press(&mut app, KeyCode::Up);
+        assert!(screen.contains("righe 19977-20000"), "{screen}");
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.state().preview().is_none() && app.preview_rows.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_long_message_is_seen_while_typing() {
+        let mut app = chatting();
+        assert!(app.state.chat_input_mut().push(&"parola ".repeat(50)));
+        assert!(app.state.chat_input_mut().push("fine"));
+        let screen = render(&mut app);
+        assert!(screen.contains("parola fine█"), "{screen}");
+    }
+
+    /// The drawing library leaves out the control characters: a name of the
+    /// person's own files goes on the screen as it is on the disk.
+    #[tokio::test]
+    async fn control_characters_never_reach_the_terminal() {
+        let mut app = chatting();
+        app.system("nome \x1b[31m\x07\u{9b}2J strano");
+        app.status = "stato \x1b]0;x\x07".to_owned();
+        assert!(app.state.chat_input_mut().push("/file \x1b[2J"));
+        let screen = render(&mut app);
+        assert!(screen.contains("strano") && screen.contains("stato"));
+        assert!(
+            !screen.contains(|c: char| c.is_control() && c != '\n'),
+            "{screen:?}"
+        );
+    }
+
+    /// Knowing that the other person has already said yes pushes to say yes.
+    #[tokio::test]
+    async fn the_answer_of_the_other_person_is_seen_after_ones_own() {
+        use phantom_crypto::handshake::SasCode;
+
+        use crate::session::SessionEvent;
+
+        let mut app = TuiApp::new(None, true).expect("app");
+        app.state.set_session_active(true);
+        let sas = SasCode::new([0, 1, 2, 3, 4, 5], [0; 6]).expect("sas");
+        app.on_session_event(SessionEvent::Sas(sas));
+        let before = render(&mut app);
+        assert!(before.contains("coincidono"), "{before}");
+        app.on_session_event(SessionEvent::PeerSasConfirmed);
+        assert_eq!(render(&mut app), before);
+    }
+
     #[tokio::test]
     async fn the_help_fits_its_window() {
         let mut app = TuiApp::new(None, true).expect("app");
         app.overlay = Some(Overlay::Help);
-        let screen = render(&app);
+        let screen = render(&mut app);
         assert!(
             screen.contains("✓  ✓✓  ✗  in viaggio, arrivato"),
             "{screen}"

@@ -521,6 +521,7 @@ version = "0.1.0"
 dependencies = [
  "image-webp",
  "phantom-abi",
+ "phantom-text",
  "png",
  "zeroize",
  "zune-jpeg",
@@ -2889,6 +2890,7 @@ dependencies = [
  "phantom-crypto",
  "phantom-mem",
  "phantom-net",
+ "phantom-text",
  "phantom-tripwire",
  "phantom-wasm-cdr",
  "postcard",
@@ -2896,6 +2898,7 @@ dependencies = [
  "ratatui",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-segmentation",
  "zeroize",
 ]
 
@@ -2926,6 +2929,7 @@ dependencies = [
  "phantom-app",
  "phantom-crypto",
  "phantom-net",
+ "phantom-text",
  "phantom-wasm-cdr",
  "postcard",
  "serde",
@@ -2956,6 +2960,7 @@ dependencies = [
  "futures",
  "phantom-crypto",
  "phantom-mem",
+ "phantom-text",
  "phantom-wasm-cdr",
  "postcard",
  "rand 0.10.3",
@@ -2975,6 +2980,10 @@ dependencies = [
  "tor-rtcompat",
  "zeroize",
 ]
+
+[[package]]
+name = "phantom-text"
+version = "0.1.0"
 
 [[package]]
 name = "phantom-tripwire"
