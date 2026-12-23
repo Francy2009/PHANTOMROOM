@@ -8,8 +8,11 @@
 //!
 //! * `memfd_secret` / guarded `mmap` + `mlock` allocations ([`secret_alloc`]);
 //! * the at-rest-in-RAM [`ram_vault`];
+//! * whether the system may copy the RAM to the disk ([`swap`]);
 //! * early process hardening ([`hardening`]);
 //! * private RAM-backed scratch directories ([`ram_dir`]);
+//! * the allocator that wipes every block that is freed ([`wiping_alloc`]);
+//! * the end of the program, which wipes all the rest ([`vanish`]);
 //! * Landlock + Seccomp-BPF confinement ([`kernel_cage`]).
 //!
 //! The workspace forbids `unsafe_code`; the opt-out is declared in this
@@ -22,16 +25,17 @@ pub mod kernel_cage;
 pub mod ram_dir;
 pub mod ram_vault;
 pub mod secret_alloc;
+pub mod swap;
+pub mod vanish;
+pub mod wiping_alloc;
 
-pub use hardening::{
-    apply_early_hardening, set_window_display_affinity, KernelError, KernelResult,
-};
-pub use kernel_cage::{engage_zero_disk_cage, engage_zero_disk_cage_with_allowlist, CageReport};
-pub use ram_dir::{RamDir, RamDirError};
-pub use ram_vault::{
-    RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES, MASTER_KEY_ROTATION_INTERVAL,
-};
+pub use hardening::{apply_early_hardening, KernelError, KernelResult};
+pub use kernel_cage::{engage_kernel_cage, CageReport, CageRules};
+pub use ram_dir::{claim_scratch, scratch, wipe_scratch, RamDir, RamDirError};
+pub use ram_vault::{RamVault, VaultError, DEFAULT_VAULT_QUOTA_BYTES};
 pub use secret_alloc::{
-    active_memory_tier, probe_memory_tier, raise_memlock_limit, MemorySecurityTier,
-    SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES, PAGE_SIZE_FALLBACK,
+    MemorySecurityTier, SecretAllocError, SecretVec, DEFAULT_MAX_SECRET_BYTES, PAGE_SIZE_FALLBACK,
 };
+pub use swap::{lock_memory, may_reach_disk};
+pub use vanish::vanish;
+pub use wiping_alloc::WipingAllocator;

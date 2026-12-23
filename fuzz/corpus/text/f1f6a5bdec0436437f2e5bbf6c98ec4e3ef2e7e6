@@ -1,0 +1,2 @@
+# commento
+Bridge obfs4 192.0.2.3:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI cert=abc iat-fffffffffffffffmode=AAAAAAAAAAAAAAAAAAAAAAAAA url=it://tsepxample.com/ ,front=a.b

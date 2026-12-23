@@ -13,19 +13,6 @@
 
 [advisories]
 ignore = [
-
-    # libsqlite3-sys (bundled SQLite < 3.54.0): a crafted database file plus a
-    # sibling `-wal` with a different page size can return stale page-cache
-    # memory. Local attack, requires the victim to open attacker-written files.
-    #
-    # Not reachable: SQLite is only used by `tor-dirmgr` for Arti's directory
-    # cache, and Arti runs with a per-process state directory created by
-    # `phantom-net` at `/dev/shm/phantomroom-arti-<pid>` with mode 0700. No
-    # other principal can write a database or `-wal` pair there, and the
-    # directory is recreated (empty) on every start. Blocked on arti 0.49
-    # pulling rusqlite 0.41; no newer arti release exists yet.
-    "RUSTSEC-2026-0459",
-
     # rsa 0.9 "Marvin" timing side channel on RSA decryption.
     #
     # Not reachable: rsa is pulled in by `ssh-key-fork-arti` through
@@ -48,7 +35,7 @@ ignore = [
 ]
 
 # Unmaintained/yanked crates are reported but do not fail the build. The
-# current ones (bincode, chrono, humantime, paste, ttf-parser) are all
-# transitive dependencies of arti and iced; they are tracked in SECURITY.md
+# current ones (bincode, chrono, humantime, paste) all come from the libraries
+# we use, not from this repository; they are tracked in SECURITY.md
 # rather than ignored, so they stay visible in every CI run.
 informational_warnings = ["unmaintained", "yanked"]

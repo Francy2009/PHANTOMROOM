@@ -1,0 +1,4 @@
+# commento
+Bridge obfs4 192.0.2.3:443 AAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1 cert=abc iat-mode=0
+192.0.2.4:9001 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+snowfla COke=https://examÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿple.com/ ,front=a.b

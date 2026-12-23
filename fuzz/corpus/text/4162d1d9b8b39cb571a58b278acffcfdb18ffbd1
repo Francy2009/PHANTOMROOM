@@ -1,0 +1,2 @@
+# commento
+Bridge obfs4 192.0.2.3:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=abc iat-mode= 192.0.2.5:80 AAAAAAAAAAAAAAAAAAAAAAAA¿¾¾ºAAAAAAAAAAAA url=https://example.com/ front=a.b

@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 phantom-abi = { path = "../cdr-guest-abi" }
+phantom-text = { path = "../../crates/phantom-text" }
 png = "0.18"
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
 image-webp = "0.2"

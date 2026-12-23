@@ -4,11 +4,12 @@
 # Two independent checks:
 #
 # 1. Manifest check (hard, offline): every internal `phantom-*` path dependency
-#    must also declare a `version` equal to the workspace version. Internal
-#    deps are declared once in the root `[workspace.dependencies]` table and
-#    inherited by members via `.workspace = true`, but a member may also inline
-#    one, so both places are checked. Without the version `cargo publish` fails
-#    with "no matching package named `phantom-*`".
+#    must also declare a `version` equal to the one of that crate, which is the
+#    workspace version unless its manifest says another. Internal deps are
+#    declared once in the root `[workspace.dependencies]` table and inherited by
+#    members via `.workspace = true`, but a member may also inline one, so both
+#    places are checked. Without the version `cargo publish` fails with "no
+#    matching package named `phantom-*`".
 # 2. Dry-run check: `cargo publish --dry-run` per crate in topological order.
 #    Dependent crates cannot resolve their internal deps until those deps are
 #    actually on crates.io, so that specific error is reported as SKIP. Any
@@ -21,9 +22,9 @@ set -uo pipefail
 CRATES=(
   phantom-mem
   phantom-crypto
+  phantom-text
   phantom-tripwire
   phantom-wasm-cdr
-  phantom-mailboxd
   phantom-net
   phantom-app
 )
@@ -41,13 +42,15 @@ echo "workspace version: $version"
 manifest_failed=0
 
 # A `phantom-* = { path = ..., version = "..." }` line must carry the current
-# workspace version. Prints an error and flags the failure when it does not.
+# version of that crate. Prints an error and flags the failure when it does not.
 check_line() {
   local file=$1 line=$2
-  local dep
+  local dep wanted
   dep=$(printf '%s' "$line" | cut -d' ' -f1)
-  if ! printf '%s' "$line" | grep -q "version = \"$version\""; then
-    echo "::error file=$file::$dep must declare version = \"$version\""
+  wanted=$(grep -m1 '^version = ' "crates/$dep/Cargo.toml" | cut -d'"' -f2)
+  wanted=${wanted:-$version}
+  if ! printf '%s' "$line" | grep -qF "version = \"$wanted\""; then
+    echo "::error file=$file::$dep must declare version = \"$wanted\""
     manifest_failed=1
   fi
 }
@@ -66,7 +69,7 @@ while IFS= read -r manifest; do
     [ -z "$line" ] && continue
     check_line "$manifest" "$line"
   done < <(grep -E '^phantom-[a-z-]+ = \{ path = ' "$manifest")
-done < <(find crates relay -name Cargo.toml -print \
+done < <(find crates -name Cargo.toml -print \
   | xargs grep -lE '^phantom-[a-z-]+ = \{ path = ' 2>/dev/null)
 
 if [ "$manifest_failed" -ne 0 ]; then

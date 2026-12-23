@@ -1,0 +1,164 @@
+//! Leaves in a picture only the picture: no position, date, camera, preview,
+//! comment, nor anything after its end.
+//!
+//! Whoever receives a file rebuilds it from its pixels, but a modified
+//! application could read all that arrives: what the other person must not
+//! know has to stay on this side.
+//!
+//! Only the parts named here are kept. What is in the pixels themselves (a
+//! face, a street, a watermark) is out of reach, and so is the way they were
+//! compressed, which can hint at the program or at the camera model.
+
+use zeroize::Zeroizing;
+
+use crate::cdr::{CdrError, CdrKind};
+
+/// The parts of `picture` needed to draw it. When its structure is not clear
+/// this is an error: better not to send it than to send too much.
+pub fn strip_metadata(picture: &[u8], kind: CdrKind) -> Result<Zeroizing<Vec<u8>>, CdrError> {
+    // It never grows, which would leave a copy behind: at most there is the
+    // last padding of a WebP, if it was missing.
+    let mut out = Zeroizing::new(Vec::with_capacity(picture.len() + 1));
+    let complete = match kind {
+        CdrKind::Jpeg => strip_jpeg(picture, &mut out),
+        CdrKind::Png => strip_png(picture, &mut out),
+        CdrKind::WebP => strip_webp(picture, &mut out),
+        // The sandbox makes a new text by itself.
+        CdrKind::Text => None,
+    };
+    complete.ok_or(CdrError::Malformed(kind.label()))?;
+    Ok(out)
+}
+
+/// Goes on only if `condition` holds.
+fn check(condition: bool) -> Option<()> {
+    condition.then_some(())
+}
+
+fn strip_jpeg(mut input: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    const START: [u8; 2] = [0xFF, 0xD8];
+    const END: [u8; 2] = [0xFF, 0xD9];
+    /// How the colours are stored, as Adobe writes it. Only the last byte
+    /// says something.
+    const ADOBE: &[u8; 15] = b"\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00";
+
+    check(input.split_off(..2)? == START)?;
+    out.extend(START);
+    loop {
+        // A marker is 0xFF, also repeated, and a code.
+        check(*input.split_off_first()? == 0xFF)?;
+        let mut code = *input.split_off_first()?;
+        while code == 0xFF {
+            code = *input.split_off_first()?;
+        }
+        if [0xFF, code] == END {
+            out.extend(END);
+            // Here some phones put a video, or a bigger copy of the picture.
+            return Some(());
+        }
+        // The length counts itself too.
+        let length = u16::from_be_bytes(*input.first_chunk()?);
+        let segment = input.split_off(..usize::from(length))?;
+        let contents = segment.get(2..)?;
+        match code {
+            // Frame, tables, distance between restarts, start of a scan.
+            0xC0..=0xC2 | 0xC4 | 0xDB | 0xDD | 0xDA => {
+                out.extend([0xFF, code]);
+                out.extend(segment);
+            }
+            0xEE if contents.starts_with(b"Adobe") => {
+                out.extend(ADOBE);
+                out.push(*contents.get(11)?);
+            }
+            // Data of the applications (EXIF, XMP, previews…) and comments.
+            0xE0..=0xEF | 0xFE => {}
+            _ => return None,
+        }
+        if code == 0xDA {
+            let length = scan_length(input)?;
+            out.extend(input.split_off(..length)?);
+        }
+    }
+}
+
+/// Length of the compressed data of a scan: up to the first marker that is not
+/// a part of them.
+fn scan_length(data: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += data.get(at..)?.iter().position(|byte| *byte == 0xFF)?;
+        match data.get(at + 1)? {
+            0x00 | 0xD0..=0xD7 => at += 2,
+            0xFF => at += 1,
+            _ => return Some(at),
+        }
+    }
+}
+
+fn strip_png(mut input: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    const START: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const END: &[u8; 12] = b"\0\0\0\0IEND\xAE\x42\x60\x82";
+
+    check(input.split_off(..START.len())? == START)?;
+    out.extend(START);
+    loop {
+        // Length of the contents, name, contents, checksum.
+        let length = usize::try_from(u32::from_be_bytes(*input.first_chunk()?)).ok()?;
+        let chunk = input.split_off(..length.checked_add(12)?)?;
+        match &chunk[4..8] {
+            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" => out.extend(chunk),
+            b"IEND" => {
+                out.extend(END);
+                return Some(());
+            }
+            // A small first letter means that the picture can be drawn without.
+            name => check(name[0].is_ascii_lowercase())?,
+        }
+    }
+}
+
+fn strip_webp(mut input: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    const HEADER: usize = 12;
+    /// The only flag of the extended format that is kept.
+    const HAS_ALPHA: u8 = 0x10;
+    const IS_ANIMATED: u8 = 0x02;
+
+    check(input.split_off(..4)? == b"RIFF")?;
+    let size = usize::try_from(u32::from_le_bytes(*input.first_chunk()?)).ok()?;
+    // What comes after is not a part of the picture.
+    let mut chunks = input.split_off(4..)?.split_off(..size)?;
+    check(chunks.split_off(..4)? == b"WEBP")?;
+    out.extend(b"RIFF\0\0\0\0WEBP");
+    while !chunks.is_empty() {
+        let name = chunks.split_off(..4)?;
+        let length = chunks.split_off(..4)?;
+        let size = usize::try_from(u32::from_le_bytes(*length.first_chunk()?)).ok()?;
+        let contents = chunks.split_off(..size)?;
+        let padding = size % 2;
+        // Some programs forget the last one.
+        chunks.split_off(..padding.min(chunks.len()))?;
+        match name {
+            b"VP8X" => {
+                // Flags, three empty bytes, width and height.
+                let mut contents: [u8; 10] = contents.try_into().ok()?;
+                check(contents[0] & IS_ANIMATED == 0)?;
+                contents[0] &= HAS_ALPHA;
+                contents[1..4].fill(0);
+                out.extend(name);
+                out.extend(length);
+                out.extend(contents);
+            }
+            b"VP8 " | b"VP8L" | b"ALPH" => {
+                out.extend(name);
+                out.extend(length);
+                out.extend(contents);
+                out.extend(std::iter::repeat_n(0, padding));
+            }
+            b"ANIM" | b"ANMF" => return None,
+            _ => {}
+        }
+    }
+    let size = u32::try_from(out.len() - HEADER + 4).ok()?;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    Some(())
+}

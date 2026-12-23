@@ -1,0 +1,87 @@
+[package]
+name = "phantom-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Fuzzing of everything PHANTOMROOM receives from outside (see TESTING.md)"
+publish = false
+
+# Its own workspace: it needs a nightly compiler and is never released.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+phantom-app = { path = "../crates/phantom-app" }
+phantom-crypto = { path = "../crates/phantom-crypto" }
+phantom-net = { path = "../crates/phantom-net" }
+phantom-text = { path = "../crates/phantom-text" }
+phantom-wasm-cdr = { path = "../crates/phantom-wasm-cdr" }
+cdr-guest = { path = "../wasm-guests/cdr-guest" }
+async-trait = "0.1"
+blake3 = "1"
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "rt", "test-util", "time"] }
+
+# Checks stay on; no debug information beyond line numbers, or the seven
+# binaries would fill the disk of a CI machine.
+[profile.release]
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+panic = "abort"
+lto = false
+codegen-units = 16
+incremental = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ratchet"
+path = "fuzz_targets/ratchet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strangers"
+path = "fuzz_targets/strangers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "files"
+path = "fuzz_targets/files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "images"
+path = "fuzz_targets/images.rs"
+test = false
+doc = false
+bench = false

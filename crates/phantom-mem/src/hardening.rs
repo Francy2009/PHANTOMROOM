@@ -1,50 +1,37 @@
 //! Early process hardening and shared kernel-confinement errors.
 //!
 //! [`apply_early_hardening`] is called before any secret is allocated. On Linux
-//! it clears `PR_SET_DUMPABLE` and `RLIMIT_CORE`; on macOS it uses
-//! `PT_DENY_ATTACH`; on Windows it suppresses the fault dialog and WER heap
-//! collection. Plaintext secret mappings are separately excluded from WER
-//! reports, but independently configured OS crash dumps remain outside this
-//! guarantee.
+//! it clears `PR_SET_DUMPABLE` and `RLIMIT_CORE`, and closes what the program
+//! that started this one left open; on macOS it uses `PT_DENY_ATTACH`; on
+//! Windows it suppresses the fault dialog and WER heap collection. Plaintext
+//! secret mappings are separately excluded from WER reports, but independently
+//! configured OS crash dumps remain outside this guarantee.
 
-/// Kernel hardening/confinement failures.
+/// Kernel hardening/confinement failures. The messages are shown to the person.
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
-    #[error("operation is not supported on this platform")]
+    #[error("non disponibile su questo sistema")]
     UnsupportedPlatform,
-    #[error("{call} failed with errno {errno}")]
+    #[error("{call}: errore {errno} del sistema")]
     Syscall { call: &'static str, errno: i32 },
-    #[error("kernel facility unavailable: {0}")]
+    #[error("{0}")]
     Unavailable(&'static str),
-    #[error("kernel cage rejected: {0}")]
+    #[error("il sistema ha rifiutato una regola ({0})")]
     Rejected(&'static str),
     #[cfg(windows)]
-    #[error("Windows Error Reporting failed with HRESULT 0x{code:08x}")]
+    #[error("errore 0x{code:08x} di Windows Error Reporting")]
     Wer { code: i32 },
 }
 
 /// Result alias used by the kernel hardening API.
 pub type KernelResult<T> = Result<T, KernelError>;
 
-/// Applies the Windows capture-exclusion flag to a raw window handle.
-///
-/// Returns `false` on non-Windows targets or when the OS rejects the call.
-#[cfg(windows)]
-pub fn set_window_display_affinity(hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    };
-    // SAFETY: `hwnd` is a live window handle supplied by the GUI runtime.
-    unsafe { SetWindowDisplayAffinity(hwnd as *mut _, WDA_EXCLUDEFROMCAPTURE) != 0 }
-}
-
-/// Applies the Windows capture-exclusion flag to a raw window handle.
-#[cfg(not(windows))]
-pub fn set_window_display_affinity(_hwnd: isize) -> bool {
-    false
-}
-
 /// Applies the platform's early hardening before any secret is allocated.
+///
+/// On Linux every descriptor other than the standard ones is closed: to be
+/// called before the program opens any that it wants to keep. Terminals and
+/// launchers sometimes leave theirs open, and the kernel cage does not cover
+/// what is already open: a file or a socket would be a way out of it.
 pub fn apply_early_hardening() -> KernelResult<()> {
     platform::apply_early_hardening()
 }
@@ -77,7 +64,23 @@ fn set_core_limit_zero() -> KernelResult<()> {
 mod platform {
     use super::{last_errno, set_core_limit_zero, KernelResult};
 
+    /// The first after standard input, output and error.
+    const FIRST_INHERITED: libc::c_uint = 3;
+
     pub(super) fn apply_early_hardening() -> KernelResult<()> {
+        // SAFETY: scalar arguments only. The caller has not opened anything
+        // yet, so no value of this program owns what is closed.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                FIRST_INHERITED,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            return Err(last_errno("close_range"));
+        }
         // SAFETY: `prctl` is called with the documented PR_SET_DUMPABLE option
         // and zeroed scalar arguments.
         let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
@@ -159,5 +162,38 @@ mod tests {
             .status()
             .expect("spawn hardening child");
         assert!(status.success(), "hardening child failed: {status}");
+    }
+
+    /// A terminal may leave open a file, or its connection to the desktop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_the_parent_left_open_is_closed() {
+        use std::os::fd::AsRawFd;
+
+        const LEFT_OPEN: &str = "PHANTOM_LEFT_OPEN";
+        // SAFETY: `F_GETFD` only reads the flags of a number, valid or not.
+        let is_open = |fd: i32| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+        if let Ok(fd) = std::env::var(LEFT_OPEN) {
+            let fd = fd.parse().expect("number");
+            assert!(is_open(fd), "inherited");
+            apply_early_hardening().expect("early hardening");
+            assert!(!is_open(fd), "still open");
+            assert!((0..3).all(is_open), "standard ones");
+            return;
+        }
+
+        let file = std::fs::File::open("/dev/null").expect("open");
+        // SAFETY: clears the close-on-exec flag of a descriptor we own.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
+        assert_eq!(rc, 0);
+        let module = module_path!();
+        let module = module.strip_prefix("phantom_mem::").unwrap_or(module);
+        let status = std::process::Command::new(std::env::current_exe().expect("binary"))
+            .arg("--exact")
+            .arg(format!("{module}::what_the_parent_left_open_is_closed"))
+            .env(LEFT_OPEN, file.as_raw_fd().to_string())
+            .status()
+            .expect("child");
+        assert!(status.success(), "{status}");
     }
 }

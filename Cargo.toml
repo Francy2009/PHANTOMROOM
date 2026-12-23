@@ -1,4 +1,4 @@
-# PHANTOMROOM (APEX v3.0) — hardened, zero-disk, zero-GPU, zero-JIT workspace.
+# PHANTOMROOM (APEX v3.0) — hardened, zero-disk, zero-JIT workspace.
 #
 # Security invariant: `unsafe_code` is forbidden workspace-wide. The single
 # exception is `phantom-mem`, which opts out in its own Cargo.toml because it is
@@ -9,14 +9,14 @@ resolver = "2"
 members = [
     "crates/phantom-mem",
     "crates/phantom-crypto",
+    "crates/phantom-text",
     "crates/phantom-wasm-cdr",
     "crates/phantom-net",
     "crates/phantom-tripwire",
     "crates/phantom-app",
-    "relay/phantom-mailboxd",
 ]
-# The CDR guest is a freestanding `no_std` wasm32 module with its own workspace.
-exclude = ["wasm-guests/cdr-guest"]
+# The CDR guest is a wasm32 module with its own workspace.
+exclude = ["wasm-guests/cdr-guest", "fuzz"]
 
 [workspace.package]
 version = "3.0.5"
@@ -36,6 +36,7 @@ tokio = { version = "1.54", features = [
     "rt",
     "rt-multi-thread",
     "macros",
+    "signal",
     "sync",
     "time",
     "net",
@@ -46,46 +47,64 @@ async-trait = "0.1"
 thiserror = "2"
 
 # ---- Tor / Arti ----------------------------------------------------------------
-arti-client = { version = "0.48", default-features = false, features = [
+arti-client = { version = "0.49", default-features = false, features = [
     "onion-service-client",
     "onion-service-service",
     "onion-service-cli-extra",
     "experimental-api",
     "ephemeral-keystore",
     "restricted-discovery",
+    "bridge-client",
+    "pt-client",
+    "vanguards",
     "tokio",
     "rustls",
+    # SQLite (list of the Tor relays) inside the program, in the version of
+    # Cargo.lock, instead of whatever the computer of the user has, if any.
+    "static-sqlite",
 ] }
-tor-rtcompat = { version = "0.48", features = ["tokio", "rustls"] }
-tor-hsservice = "0.48"
-tor-hscrypto = "0.48"
-tor-hsclient = "0.48"
-tor-keymgr = "0.48"
-tor-llcrypto = "0.48"
-tor-config = "0.48"
-tor-cell = "0.48"
-rustls = { version = "0.23", features = ["ring"] }
+tor-proto = "0.49"
+tor-rtcompat = { version = "0.49", features = ["tokio", "rustls"] }
+tor-hsservice = "0.49"
+tor-hscrypto = "0.49"
+tor-hsclient = "0.49"
+tor-keymgr = "0.49"
+tor-llcrypto = "0.49"
+tor-config = "0.49"
+tor-cell = "0.49"
+# What encrypts the connection to the first Tor relay. AWS-LC, as Arti advises,
+# because it agrees on keys that also resist quantum computers: who records the
+# traffic today must not find the circuits in it one day. `ring` cannot.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
 
 # ---- Cryptography --------------------------------------------------------------
-spake2 = "0.4"
 x25519-dalek = { version = "3.0", features = ["zeroize", "static_secrets", "getrandom"] }
 ml-kem = { version = "0.3", features = ["zeroize", "getrandom"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 blake3 = { version = "1.8", features = ["zeroize"] }
 rand = { version = "0.10", features = ["std", "std_rng", "sys_rng"] }
 subtle = "2.6"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 # ---- Wasm sandbox --------------------------------------------------------------
 # wasmi 2.0.2 was yanked; 2.0.3 is the non-yanked patch with the same API.
+# `auto-dispatch`: without optimisations the default way of running
+# instructions grows the stack at each one, and a received picture would crash
+# the application; with this feature such builds use a loop instead.
 wasmi = { version = "=2.0.3", default-features = false, features = [
+    "auto-dispatch",
     "std",
     "deterministic",
     "validate",
 ] }
 
 # ---- Hardware / OS -------------------------------------------------------------
-nusb = { version = "0.2", default-features = false }
 libc = "0.2"
 landlock = "0.4"
 seccompiler = "0.5"
@@ -99,15 +118,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
-# ---- GUI (CPU-only tiny-skia renderer, never wgpu/webview) ----------------------
-iced = { version = "0.14", default-features = false, features = [
-    "tiny-skia",
-    "tokio",
-    "advanced",
-] }
+# ---- Terminal UI (`phantom`) ----------------------------------------------------
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+# Letters with their accents, the way ratatui splits them.
+unicode-segmentation = "1.13"
 
 # ---- Serialization -------------------------------------------------------------
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
@@ -119,8 +136,8 @@ serde = { version = "1.0", default-features = false, features = [
 # ---- Internal crates (version is required for `cargo publish`) ------------------
 phantom-mem = { path = "crates/phantom-mem", version = "3.0.5" }
 phantom-crypto = { path = "crates/phantom-crypto", version = "3.0.5" }
+phantom-text = { path = "crates/phantom-text", version = "0.1.0" }
 phantom-wasm-cdr = { path = "crates/phantom-wasm-cdr", version = "3.0.5" }
-phantom-mailboxd = { path = "relay/phantom-mailboxd", version = "3.0.5" }
 phantom-net = { path = "crates/phantom-net", version = "3.0.5" }
 phantom-tripwire = { path = "crates/phantom-tripwire", version = "3.0.5" }
 
@@ -136,3 +153,25 @@ incremental = false
 
 [profile.dev]
 overflow-checks = true
+
+# Argon2id code stretching (64 MiB, 3 passes) and the interpreter of the sandbox
+# take minutes when unoptimised; optimise just them so debug builds and tests
+# stay usable.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+
+[profile.dev.package.wasmi_collections]
+opt-level = 3
+

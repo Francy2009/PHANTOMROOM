@@ -2,6 +2,184 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [Unreleased]
+
+A different program from 3.0.5: it runs in the terminal, only through Tor, and
+does not talk to older versions. The number of the next release has still to be
+chosen.
+
+No professional has audited this version. Where this file speaks of reviews and
+audits, here and further down, it means work done by the author of the project
+with the help of an artificial intelligence.
+
+### Added
+- `phantom`: a full-screen terminal app (ratatui/crossterm) with a linear flow
+  — go online, connect with a code, verify six words and digits, chat and
+  files. Italian interface, keyboard-only, focus-locked file previews,
+  `F12` panic wipe, `--demo` practice room without network.
+- Code-only Tor rendezvous: the host's onion identity is derived from the room
+  code (`RoomCode::stretch`), so peers meet on Tor with nothing but
+  the words — no IP addresses, mailboxes or join strings
+  (`SessionHandle::go_online` / `SessionHandle::connect_with_code`).
+- `RoomCode::parse_lenient` and `words_with_prefix` for typing codes by hand.
+- Covert confirmation under duress, rotating verification words and a
+  fingerprint of the whole conversation.
+- Detection of terminal recorders, tracers, X11 and remote sessions.
+- `--ponti` / `--trasporto`: Tor bridges with pluggable transports, failing
+  closed. `--rumore`: constant background traffic through Tor.
+- `--percorsi`: conversations over three Tor circuits. Each encrypted cell is
+  shared 2-of-3 (Shamir over GF(256)) with a MAC per path and direction, so one
+  circuit alone carries nothing readable and any one of them may fail. Paths
+  are authenticated with the handshake's root key and opened before the tunnel
+  starts; fewer than two is an error, never a silent fallback. Design, review
+  of the original plan and measurements in `docs/MULTIPATH.md`.
+- Delivery ticks next to every message and file: `✓` on its way, `✓✓` it has
+  appeared in the other person's app, `✗` not arrived. Leaving a conversation
+  says how many do not appear to have arrived. One new cell type
+  (`0x05 CHAT_RECEIPT`), sent in place of a noise cell. Messages are numbered: a
+  missing one raises an alarm.
+- A much tighter kernel cage (Landlock and Seccomp). Whoever took control of the
+  program could still read every file of the user, type commands into the
+  terminal, talk to local services such as the session bus or the SSH agent, stop
+  other programs, use UDP, wait for connections and turn data into code. The tests
+  now try 35 ways out, and all are closed. System calls that newer versions of Linux
+  add, such as `fchroot`, are refused too. With `--ponti` the program only reaches
+  the ports of the bridges, and with `--demo` none. **Hidden files and folders can
+  no longer be sent**, nor files outside the personal folder, `/tmp`, connected
+  disks and the folder where the app was started.
+- `phantom --licenze`: the licence of the program and those of everything inside it,
+  which releases carry too. They ask for that, and it was not done. A library that
+  does not go together with the AGPL is refused by the checks.
+- Clear warnings at the top of the README, on the home page, in `--help` and in the
+  releases: as is and without warranty, no professional audit, a scientific project,
+  its authors are against any illegal use.
+- `scripts/build-release.sh`: the program no longer contains the names of the folders of
+  whoever builds it.
+- `scripts/tor-testnet.sh` and `crates/phantom-app/tests/tor_network.rs`: a
+  private Tor network on localhost and end-to-end sessions over it, relays
+  killed and frozen and an obfs4 bridge included (`test-network` feature, never
+  in releases).
+- Continuous checks on every branch and once a week (`ci.yml`, `TESTING.md`):
+  seven fuzz targets on everything that arrives from outside, known-answer
+  vectors computed by an independent Python program, AddressSanitizer and
+  Valgrind on the `unsafe` code, the private Tor network, a coverage report.
+- `formal/phantom_handshake.spthy`: Tamarin model of the handshake. Work in
+  progress: no lemma is proven yet.
+
+### Removed
+- The graphical program (`phantomroom`) with its toolkit, 153 libraries in all,
+  and every way to connect without Tor: sessions over local TCP
+  (`--listen` / `--connect`), mailbox sessions (`--tor-host` / `--tor-join`) and
+  `PHANTOM1|...` strings. The only program is now `phantom`, and tagged releases
+  publish it.
+- The mailboxes, which the code-only rendezvous had replaced: `phantom-mailboxd`,
+  its client and its proof of work, and SPAKE2, which only they used. With SPAKE2
+  goes the last vulnerable copy of `curve25519-dalek` (RUSTSEC-2026-0620).
+- What nothing used any more: the watcher of the clipboard, the enumeration of the USB
+  devices through `nusb`, the rotation of the key of the vault.
+
+### Security fixes
+
+What can be read, now or later:
+- The verification words had no commitment: a man in the middle who knew the
+  room code could search offline for a response giving both people the same
+  words (about 2^42 attempts). The initiator now commits to a nonce before
+  seeing the responder's.
+- Room codes are stretched with Argon2id, expire after 15 minutes and serve
+  one connection; the onion key is then removed from memory.
+- Whoever had stolen keys from one of the two people could sit in the middle and make
+  both see the same rotating words, or the same words of `/impronta`: 33 seconds on a
+  common computer for the latter. They now cost an Argon2id for each attempt, and
+  `/impronta` has six words instead of four.
+- The keys that open a conversation stayed in memory as long as it lasted, in 34 copies,
+  and so did the messages. Keys now live in one place and go as soon as they have been
+  used, and whatever the program gives back to the system is wiped first.
+- After the end of the program the last keys pressed and the last screen stayed in the
+  RAM. Every end, with `F12` too, now wipes all the memory of the program.
+- The most protected memory that Linux has (`memfd_secret`) was asked for in a way that
+  the system always refuses, and a weaker one was used without a word. Keys and opened
+  files now use it, up to the limit that the system sets (often 8 MiB): encrypted files
+  do not take it from them.
+- With a swap area on the disk the system could copy messages and keys there, while the
+  app said that they were only in RAM. It now says when this can happen, and
+  `--require-locked-secrets` refuses to start.
+- The key that finds the onion service of the other person stayed in memory for as long
+  as Tor was in use.
+- The connection to the first Tor relay used keys that a quantum computer could one day
+  find. It now offers X25519MLKEM768 first.
+
+What somebody can do to the program or to who uses it:
+- The name of a received file could contain invisible characters that reverse
+  the text: `photo…gnp.exe` was shown as `photoexe.png`. Found by fuzzing. The same rule
+  now holds for messages and documents, and a message cannot show a row that looks like
+  the beginning of another one.
+- Photos left with their position, date, camera and previews, which only the app of the
+  other person removed. They are now removed before sending.
+- Six ways out of the kernel cage through `fcntl` and `inotify`, among them sending any
+  signal to any program of the user.
+- What a launcher had left open stayed open inside the cage.
+- An internal error printed on the terminal what the program was handling.
+- With `--rumore`, going online too early started a second Tor client: the noise stopped
+  exactly when the conversation started.
+- Tor's vanguards are enabled. `arti-client` leaves them out unless asked, and
+  without them onion-service circuits resist less to someone looking for the
+  entry guard.
+- Arti state directories are created with mode 0700; with 0755 Arti refused
+  to start, so real Tor mode did not work.
+- `serde_json` 1.0.157 and `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620, -0649,
+  -0650, -0659); arti 0.49 with SQLite 3.54.1 (RUSTSEC-2026-0459).
+
+### Fixed
+- On a computer with no USB device plugged in no conversation could start.
+- Almost every real photo was refused: the sandbox had too little time for it.
+- Two files one after the other could be confused, and then one that had arrived was
+  reported as lost and the two fingerprints of the conversation differed.
+- `Enter` confirmed the words of the verification. Only `S` does now.
+- Keys that could not be renewed in time were reported as a flood of forged data.
+- A bridge program that did not answer blocked the start for ever.
+- In builds without optimisations, receiving an ordinary picture overflowed the
+  stack of the sandbox and closed the whole application. Releases were not
+  affected. Found by fuzzing.
+- Pressing Tab after pasting a code with a non-breaking space, which some chat
+  programs insert, closed the application. Found by fuzzing.
+- The last piece of every cell stayed in Arti's buffer until the next one:
+  messages, and the emergency wipe, arrived one metronome tick late.
+- A code-only host ignored connections until Tor reported its service as
+  published, up to three minutes; it now accepts them from the start.
+- The program needed the SQLite library of the system and did not start without
+  it. It is now inside the program, in the version fixed by `Cargo.lock`.
+- `/velocita` had no effect: the new speed lasted for one cell.
+- Messages longer than a cell (4049 bytes; about 2000 letters if all accented)
+  disappeared without a word. The app now stops at the limit and says so.
+- Messages written while a file was travelling waited behind it, up to a minute
+  at the lowest speed, were shown only at its end, and more than 64 of them made
+  it fail.
+- At the lowest speed a file over about 500 KB was reported as failed although it
+  had arrived; one refused after its last piece was reported after 30 seconds, as
+  a timeout.
+- A connection that stopped without closing was never reported, and messages
+  looked sent. After 20 seconds without a cell the app now says so, and again
+  when the connection is back.
+- After `F12`, or after closing the window of the terminal, the state of Tor
+  (which relays were used; no messages and no keys) stayed in `/dev/shm` until the
+  computer was turned off.
+- The practice room (`--demo`) raised a false security alarm at the first
+  message, because the simulated person spoke before the words were confirmed.
+- When the whole network stopped for more than about 30 seconds and then went on,
+  the conversation could close, a file on its way fail and one of the three paths
+  be given up. The time that the other person has to answer now runs only while
+  cells arrive. A connection that is really lost, for example by changing Wi-Fi
+  network, still ends the conversation.
+- Two checks of the CI could not fail, whatever they found.
+
+### Changed
+- Background noise now has the rhythm of a real session, one cell per path at
+  each tick, and fills what a session does not send.
+- Shamir sharing no longer draws a quadratic amount of randomness and its
+  multiplication has no data-dependent branches.
+- What the app says is in Italian everywhere, errors included, and says why a
+  conversation ended.
+
 ## [3.0.5] — 2026-11-25
 
 Follow-up security audit and hardening release. Both peers must run this version
@@ -34,6 +212,9 @@ when upgrading from an older release.
   publishes the prebuilt artifact with Cosign.
 
 ## [3.0.4] — 2026-11-21
+
+*Note added later: no professional has ever audited this program. The “external
+audit” named here was not one.*
 
 Security release from an external audit plus a UI rewrite. Protocol changes:
 Shamir shares now use an in-crate GF(256) dealer, and a mailbox refuses to

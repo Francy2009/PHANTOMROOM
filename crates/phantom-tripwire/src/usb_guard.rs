@@ -1,8 +1,8 @@
 //! USB bus physical tripwire.
 //!
-//! The baseline is the BLAKE3 digest of the lexicographically sorted list of
-//! `(bus_id, device_address, vendor_id, product_id, serial_number)` tuples.
-//! Any change to the set — insertion or removal — is a panic event.
+//! The baseline is the set of `(bus_id, device_address, vendor_id, product_id,
+//! serial_number)` of the devices, root hubs included. Any change to it, an
+//! insertion or a removal, is a panic event.
 
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use blake3::Hasher;
 use tokio::sync::Notify;
 
 /// Polling interval for the USB bus watcher.
@@ -33,7 +32,7 @@ pub struct UsbDeviceKey {
 }
 
 impl UsbDeviceKey {
-    /// Builds a fingerprint from the fields exposed by `nusb`.
+    /// Builds a fingerprint from the fields exposed by the system.
     #[must_use]
     pub fn new(
         bus_id: impl Into<String>,
@@ -129,42 +128,23 @@ pub trait UsbDeviceSource: Send + Sync {
     fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, UsbGuardError>;
 }
 
-/// Real USB device source.
+/// The USB bus of this computer.
 ///
-/// Linux reads sysfs strictly so an entry that `nusb` would silently omit is an
-/// enumeration error rather than an unchanged bus. Other platforms use `nusb`.
-pub struct NusbDeviceSource;
+/// On Linux it is read from sysfs, strictly: an entry that cannot be understood
+/// is an error, not an unchanged bus. No other system is supported, here and
+/// for Tor.
+pub struct UsbBus;
 
-impl UsbDeviceSource for NusbDeviceSource {
+impl UsbDeviceSource for UsbBus {
     #[cfg(target_os = "linux")]
     fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
-        linux_sysfs_snapshot()
+        linux_sysfs_snapshot_at(Path::new("/sys/bus/usb/devices"))
     }
 
     #[cfg(not(target_os = "linux"))]
     fn snapshot(&self) -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
-        use nusb::MaybeFuture;
-
-        let devices = nusb::list_devices()
-            .wait()
-            .map_err(|error| UsbGuardError::BusUnavailable(error.to_string()))?;
-        Ok(devices
-            .map(|device| {
-                UsbDeviceKey::new(
-                    device.bus_id(),
-                    device.device_address(),
-                    device.vendor_id(),
-                    device.product_id(),
-                    device.serial_number().map(str::to_owned),
-                )
-            })
-            .collect())
+        Err(UsbGuardError::BusUnavailable("solo su Linux".to_owned()))
     }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_sysfs_snapshot() -> Result<Vec<UsbDeviceKey>, UsbGuardError> {
-    linux_sysfs_snapshot_at(Path::new("/sys/bus/usb/devices"))
 }
 
 #[cfg(target_os = "linux")]
@@ -177,13 +157,14 @@ fn linux_sysfs_snapshot_at(root: &Path) -> Result<Vec<UsbDeviceKey>, UsbGuardErr
         let name = entry
             .file_name()
             .into_string()
-            .map_err(|_| UsbGuardError::Enumeration("non-UTF-8 sysfs device name".to_owned()))?;
-        if name.starts_with("usb") || name.contains(':') {
+            .map_err(|_| UsbGuardError::Enumeration("nome illeggibile".to_owned()))?;
+        // The functions of a device, like `1-2:1.0`.
+        if name.contains(':') {
             continue;
         }
         if !is_device_entry(&name) {
             return Err(UsbGuardError::Enumeration(format!(
-                "unexpected sysfs entry {name}"
+                "voce sconosciuta {name}"
             )));
         }
 
@@ -196,9 +177,10 @@ fn linux_sysfs_snapshot_at(root: &Path) -> Result<Vec<UsbDeviceKey>, UsbGuardErr
             Ok(true) => Some(read_attribute(&path, "serial")?),
             Ok(false) => None,
             Err(error) => {
+                let serial = path.join("serial");
                 return Err(UsbGuardError::Enumeration(format!(
-                    "cannot inspect {}: {error}",
-                    path.join("serial").display()
+                    "{}: {error}",
+                    serial.display()
                 )));
             }
         };
@@ -214,10 +196,13 @@ fn linux_sysfs_snapshot_at(root: &Path) -> Result<Vec<UsbDeviceKey>, UsbGuardErr
     Ok(devices)
 }
 
+/// A device, like `1-2.3`, or the root hub of a bus, like `usb1`: that is there
+/// also when nothing is plugged in.
 #[cfg(target_os = "linux")]
 fn is_device_entry(name: &str) -> bool {
-    !name.is_empty()
-        && name
+    let place = name.strip_prefix("usb").unwrap_or(name);
+    !place.is_empty()
+        && place
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
 }
@@ -234,7 +219,7 @@ fn read_attribute(path: &Path, attribute: &str) -> Result<String, UsbGuardError>
 #[cfg(target_os = "linux")]
 fn read_decimal<T: std::str::FromStr>(path: &Path, attribute: &str) -> Result<T, UsbGuardError> {
     read_attribute(path, attribute)?.parse().map_err(|_| {
-        UsbGuardError::Enumeration(format!("invalid {}", path.join(attribute).display()))
+        UsbGuardError::Enumeration(format!("{} non valido", path.join(attribute).display()))
     })
 }
 
@@ -242,14 +227,13 @@ fn read_decimal<T: std::str::FromStr>(path: &Path, attribute: &str) -> Result<T,
 fn read_hex_u16(path: &Path, attribute: &str) -> Result<u16, UsbGuardError> {
     let value = read_attribute(path, attribute)?;
     u16::from_str_radix(value.strip_prefix("0x").unwrap_or(&value), 16).map_err(|_| {
-        UsbGuardError::Enumeration(format!("invalid {}", path.join(attribute).display()))
+        UsbGuardError::Enumeration(format!("{} non valido", path.join(attribute).display()))
     })
 }
 
 /// Armed USB tripwire.
 pub struct UsbGuard {
-    baseline: Vec<UsbDeviceKey>,
-    baseline_digest: [u8; 32],
+    baseline: BTreeSet<UsbDeviceKey>,
     trigger: Arc<PanicTrigger>,
 }
 
@@ -266,10 +250,8 @@ impl UsbGuard {
             trigger.fire();
             return Err(UsbGuardError::EmptyBaseline);
         }
-        let digest = baseline_digest(&devices);
         Ok(Self {
-            baseline: devices,
-            baseline_digest: digest,
+            baseline: devices.into_iter().collect(),
             trigger,
         })
     }
@@ -292,27 +274,15 @@ impl UsbGuard {
         Self::arm(devices, trigger)
     }
 
-    /// Baseline digest captured at arming time.
-    #[must_use]
-    pub const fn baseline_digest(&self) -> [u8; 32] {
-        self.baseline_digest
-    }
-
     /// Compares the current bus with the baseline and fires the trigger on any
     /// insertion or removal.
     #[must_use]
     pub fn check(&self, current: &[UsbDeviceKey]) -> UsbDiff {
-        let baseline: BTreeSet<&UsbDeviceKey> = self.baseline.iter().collect();
-        let current_set: BTreeSet<&UsbDeviceKey> = current.iter().collect();
-        let inserted = current_set
-            .difference(&baseline)
-            .map(|key| (*key).clone())
-            .collect();
-        let removed = baseline
-            .difference(&current_set)
-            .map(|key| (*key).clone())
-            .collect();
-        let diff = UsbDiff { inserted, removed };
+        let current: BTreeSet<UsbDeviceKey> = current.iter().cloned().collect();
+        let diff = UsbDiff {
+            inserted: current.difference(&self.baseline).cloned().collect(),
+            removed: self.baseline.difference(&current).cloned().collect(),
+        };
         if !diff.is_empty() {
             self.trigger.fire();
         }
@@ -351,46 +321,17 @@ impl UsbGuard {
     }
 }
 
-/// Computes the order-independent BLAKE3 baseline digest of a device set.
-#[must_use]
-pub fn baseline_digest(devices: &[UsbDeviceKey]) -> [u8; 32] {
-    let mut sorted = devices.to_vec();
-    sorted.sort();
-    let mut hasher = Hasher::new();
-    hasher.update(b"phantomroom-usb-baseline-v2");
-    hasher.update(&(sorted.len() as u64).to_le_bytes());
-    for device in &sorted {
-        hasher.update(&(device.bus_id.len() as u64).to_le_bytes());
-        hasher.update(device.bus_id.as_bytes());
-        hasher.update(&[device.device_address]);
-        hasher.update(&device.vendor_id.to_le_bytes());
-        hasher.update(&device.product_id.to_le_bytes());
-        match &device.serial_number {
-            Some(serial) => {
-                hasher.update(&[1]);
-                hasher.update(&(serial.len() as u64).to_le_bytes());
-                hasher.update(serial.as_bytes());
-            }
-            None => {
-                hasher.update(&[0]);
-                hasher.update(&0u64.to_le_bytes());
-            }
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
-
 /// USB tripwire failures.
 #[derive(Debug, thiserror::Error)]
 pub enum UsbGuardError {
     /// The USB bus is not accessible in this environment.
-    #[error("USB bus is not accessible: {0}")]
+    #[error("il bus USB non si può leggere: {0}")]
     BusUnavailable(String),
     /// Device enumeration failed.
-    #[error("USB device enumeration failed: {0}")]
+    #[error("l'elenco dei dispositivi USB non si può leggere: {0}")]
     Enumeration(String),
-    /// Enumeration returned no devices, so no trustworthy baseline exists.
-    #[error("USB baseline is empty; refusing to arm")]
+    /// Not even a root hub: the bus is hidden, so what happens there is too.
+    #[error("nessun bus USB visibile")]
     EmptyBaseline,
 }
 

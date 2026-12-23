@@ -1,0 +1,3 @@
+#c ommento
+Bridge obfs4 192.0.2.3:44AA A3AAAAAAAAAAAAAAAAAAA
+Bridge obfs2 192.AAle.com/ ,front=a.b

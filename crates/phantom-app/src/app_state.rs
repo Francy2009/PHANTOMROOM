@@ -1,30 +1,75 @@
 //! Testable UI state machine.
 //!
-//! The state machine is deliberately independent from `iced` widgets so that
-//! focus-loss wiping, keypad scrambling and panic wipes can be verified in
-//! unit tests.
+//! The state machine is deliberately independent from the terminal, so that
+//! focus-loss wiping and panic wipes can be verified in unit tests.
 
 use std::sync::Arc;
 
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::RoomCode;
-use phantom_mem::{
-    active_memory_tier, CageReport, MemorySecurityTier, RamVault, SecretVec,
-    DEFAULT_VAULT_QUOTA_BYTES,
-};
+use phantom_mem::{RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES};
 use phantom_net::MetronomeGear;
 use phantom_wasm_cdr::CdrKind;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::session::MAX_CHAT_BYTES;
+
 /// Maximum number of retained chat lines.
 pub const MAX_CHAT_LINES: usize = 512;
 
-/// Screens of the linear flow: boot → home → room → verify → chat.
+/// Longest code that can be typed, in bytes: twice what is needed.
+pub const MAX_CODE_INPUT_BYTES: usize = 256;
+
+/// Text being typed. It has its place in memory from the beginning: growing
+/// would leave a copy of it behind, and nobody would wipe that one.
+pub struct Typed {
+    text: Zeroizing<String>,
+    limit: usize,
+}
+
+impl Typed {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: Zeroizing::new(String::with_capacity(limit)),
+            limit,
+        }
+    }
+
+    /// Adds `text` at the end, if all of it fits. Returns whether it did.
+    pub fn push(&mut self, text: &str) -> bool {
+        let fits = text.len() <= self.limit - self.text.len();
+        if fits {
+            self.text.push_str(text);
+        }
+        fits
+    }
+
+    /// Removes the last character.
+    pub fn pop(&mut self) {
+        self.text.pop();
+    }
+
+    /// Puts `text` in place of what was there, if it fits. Returns whether it
+    /// did.
+    pub fn replace(&mut self, text: &str) -> bool {
+        let fits = text.len() <= self.limit;
+        if fits {
+            self.clear();
+            self.text.push_str(text);
+        }
+        fits
+    }
+
+    /// Wipes it.
+    pub fn clear(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// Screens of the linear flow: home → room → verify → chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
-    /// Boot / transport initialisation.
-    Boot,
-    /// Choose "create" or "join".
+    /// Choose "go online" or "connect".
     Home,
     /// Host waiting with its room code, or joiner typing it.
     Room,
@@ -39,8 +84,6 @@ pub enum Screen {
 pub enum AppEvent {
     /// The main window lost focus.
     WindowUnfocused,
-    /// The main window was minimised.
-    WindowMinimised,
     /// The local user confirmed the SAS.
     SasConfirmed,
     /// The remote peer confirmed the SAS.
@@ -49,17 +92,6 @@ pub enum AppEvent {
     PanicRequested,
     /// Metronome heartbeat.
     Tick,
-}
-
-/// Boot progress reported by the async bootstrap task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BootReport {
-    /// Arti bootstrapped successfully.
-    pub tor_ready: bool,
-    /// Full kernel-cage report, absent until the cage probe completes.
-    pub cage: Option<CageReport>,
-    /// Windows capture exclusion applied.
-    pub anti_screenshot: bool,
 }
 
 /// Chat author.
@@ -73,15 +105,38 @@ pub enum ChatParty {
     System,
 }
 
-impl ChatParty {
-    /// Display label.
+/// What is known of something sent to the other person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Delivery {
+    /// Sent, not confirmed yet.
+    Travelling,
+    /// The other person's app has shown (a message) or stored (a file) it.
+    Delivered,
+    /// It did not leave, or was refused, or nobody confirmed it in time.
+    Failed,
+}
+
+/// Something sent to the other person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outgoing {
+    /// Number given by the session.
+    pub id: u64,
+    /// What became of it.
+    pub delivery: Delivery,
+}
+
+impl Outgoing {
+    /// Just sent.
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Local => "you",
-            Self::Peer => "peer",
-            Self::System => "system",
+    pub const fn new(id: u64) -> Self {
+        Self {
+            id,
+            delivery: Delivery::Travelling,
         }
+    }
+
+    fn is_travelling(&self) -> bool {
+        self.delivery == Delivery::Travelling
     }
 }
 
@@ -92,6 +147,8 @@ pub struct ChatLine {
     pub from: ChatParty,
     /// Zeroizing text.
     pub text: Zeroizing<String>,
+    /// Present on what this side sent.
+    pub outgoing: Option<Outgoing>,
 }
 
 impl ChatLine {
@@ -101,6 +158,7 @@ impl ChatLine {
         Self {
             from,
             text: Zeroizing::new(text.into()),
+            outgoing: None,
         }
     }
 
@@ -124,6 +182,8 @@ pub struct FileEntry {
     pub width: u32,
     /// Image height (0 for text).
     pub height: u32,
+    /// Present on what this side sent.
+    pub outgoing: Option<Outgoing>,
 }
 
 /// Decrypted, focus-locked preview buffer.
@@ -193,23 +253,15 @@ impl Drop for PreviewBuffer {
 /// UI state machine.
 pub struct AppState {
     screen: Screen,
-    memory_tier: MemorySecurityTier,
-    boot_report: BootReport,
     room_code: Option<RoomCode>,
-    decoy_code: Option<RoomCode>,
-    join_input: String,
-    pairing_error: Option<String>,
-    /// Use Tor instead of the local TCP demo.
-    use_tor: bool,
-    /// Show the advanced (Tor mailboxes, addresses, decoy) options.
-    advanced: bool,
+    join_input: Typed,
     /// The current room is a join (true) or a host (false).
     joining: bool,
     sas: Option<SasCode>,
     local_sas_confirmed: bool,
     peer_sas_confirmed: bool,
     chat: Vec<ChatLine>,
-    chat_input: String,
+    chat_input: Typed,
     files: Vec<FileEntry>,
     next_file_id: u64,
     vault: RamVault,
@@ -219,33 +271,22 @@ pub struct AppState {
     heartbeat: u64,
     tripwire_armed: bool,
     panic_triggered: bool,
-    listen_addr: String,
-    connect_addr: String,
-    session_status: String,
     session_active: bool,
-    mailboxes_input: String,
-    tor_join_string: String,
 }
 
 impl AppState {
     /// Creates the UI state and its in-RAM vault.
     pub fn new() -> Result<Self, phantom_mem::VaultError> {
         Ok(Self {
-            screen: Screen::Boot,
-            memory_tier: active_memory_tier(),
-            boot_report: BootReport::default(),
+            screen: Screen::Home,
             room_code: None,
-            decoy_code: None,
-            join_input: String::new(),
-            pairing_error: None,
-            use_tor: false,
-            advanced: false,
+            join_input: Typed::new(MAX_CODE_INPUT_BYTES),
             joining: false,
             sas: None,
             local_sas_confirmed: false,
             peer_sas_confirmed: false,
             chat: Vec::new(),
-            chat_input: String::new(),
+            chat_input: Typed::new(MAX_CHAT_BYTES),
             files: Vec::new(),
             next_file_id: 1,
             vault: RamVault::new(DEFAULT_VAULT_QUOTA_BYTES)?,
@@ -255,19 +296,14 @@ impl AppState {
             heartbeat: 0,
             tripwire_armed: false,
             panic_triggered: false,
-            listen_addr: "127.0.0.1:9000".to_owned(),
-            connect_addr: "127.0.0.1:9000".to_owned(),
-            session_status: "no session".to_owned(),
             session_active: false,
-            mailboxes_input: "127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003".to_owned(),
-            tor_join_string: String::new(),
         })
     }
 
     /// Applies an event.
     pub fn update(&mut self, event: AppEvent) {
         match event {
-            AppEvent::WindowUnfocused | AppEvent::WindowMinimised => self.close_preview(),
+            AppEvent::WindowUnfocused => self.close_preview(),
             AppEvent::SasConfirmed => self.confirm_sas(),
             AppEvent::PeerSasConfirmed => self.peer_confirm_sas(),
             AppEvent::PanicRequested => self.panic(),
@@ -286,101 +322,26 @@ impl AppState {
         self.screen = screen;
     }
 
-    /// Active memory tier.
-    #[must_use]
-    pub const fn memory_tier(&self) -> MemorySecurityTier {
-        self.memory_tier
-    }
-
-    /// Boot report.
-    #[must_use]
-    pub const fn boot_report(&self) -> BootReport {
-        self.boot_report
-    }
-
-    /// Updates the boot report.
-    pub fn set_boot_report(&mut self, report: BootReport) {
-        self.boot_report = report;
-    }
-
     /// Generated room code.
     #[must_use]
     pub fn room_code(&self) -> Option<&RoomCode> {
         self.room_code.as_ref()
     }
 
-    /// Optional decoy code.
-    #[must_use]
-    pub fn decoy_code(&self) -> Option<&RoomCode> {
-        self.decoy_code.as_ref()
-    }
-
     /// Generates a fresh room code.
     pub fn generate_code(&mut self) {
         self.room_code = Some(RoomCode::generate());
-        self.pairing_error = None;
     }
 
-    /// Generates a fresh decoy code.
-    pub fn generate_decoy_code(&mut self) {
-        self.decoy_code = Some(RoomCode::generate());
-    }
-
-    /// Text typed in the single "join" field: a room code or a PHANTOM1 bundle.
+    /// Code being typed on the "connect" page.
     #[must_use]
     pub fn join_input(&self) -> &str {
-        &self.join_input
+        &self.join_input.text
     }
 
-    /// Updates the join field.
-    pub fn set_join_input(&mut self, value: String) {
-        self.join_input = value;
-    }
-
-    /// Parses the join field.
-    ///
-    /// Returns `None` when the input is invalid (the error is stored for the
-    /// UI), `Some(None)` for a plain room code and `Some(Some(mailboxes))` when
-    /// a `PHANTOM1|...` bundle was pasted, so the caller can pick the transport
-    /// from the same single field.
-    pub fn submit_join(&mut self) -> Option<Option<[phantom_net::MailboxEndpoint; 3]>> {
-        let input = self.join_input.trim().to_owned();
-        if input.starts_with(crate::session::TOR_JOIN_PREFIX) {
-            match input.parse::<crate::session::TorJoinInfo>() {
-                Ok(join) => {
-                    self.room_code = Some(join.code);
-                    self.pairing_error = None;
-                    Some(Some(join.mailboxes))
-                }
-                Err(error) => {
-                    self.pairing_error = Some(error.to_string());
-                    None
-                }
-            }
-        } else {
-            match RoomCode::parse(&input) {
-                Ok(code) => {
-                    self.room_code = Some(code);
-                    self.pairing_error = None;
-                    Some(None)
-                }
-                Err(error) => {
-                    self.pairing_error = Some(error.to_string());
-                    None
-                }
-            }
-        }
-    }
-
-    /// Whether the next room uses Tor.
-    #[must_use]
-    pub const fn use_tor(&self) -> bool {
-        self.use_tor
-    }
-
-    /// Enables or disables Tor for the next room.
-    pub fn set_use_tor(&mut self, use_tor: bool) {
-        self.use_tor = use_tor;
+    /// Changes the code being typed.
+    pub const fn join_input_mut(&mut self) -> &mut Typed {
+        &mut self.join_input
     }
 
     /// Whether the current room is a join rather than a host.
@@ -394,29 +355,15 @@ impl AppState {
         self.joining = joining;
     }
 
-    /// Whether the advanced options are visible.
-    #[must_use]
-    pub const fn advanced(&self) -> bool {
-        self.advanced
-    }
-
-    /// Shows or hides the advanced options.
-    pub fn set_advanced(&mut self, advanced: bool) {
-        self.advanced = advanced;
-    }
-
-    /// Installs the SAS produced by the real handshake and opens the gate.
+    /// Installs the SAS produced by the real handshake and opens the gate. The
+    /// code is of no use any more.
     pub fn set_sas(&mut self, sas: SasCode) {
+        self.room_code = None;
+        self.join_input.clear();
         self.sas = Some(sas);
         self.local_sas_confirmed = false;
         self.peer_sas_confirmed = false;
         self.screen = Screen::Verify;
-    }
-
-    /// Pairing error, if any.
-    #[must_use]
-    pub fn pairing_error(&self) -> Option<&str> {
-        self.pairing_error.as_deref()
     }
 
     /// SAS code.
@@ -464,25 +411,65 @@ impl AppState {
     /// Chat input.
     #[must_use]
     pub fn chat_input(&self) -> &str {
-        &self.chat_input
+        &self.chat_input.text
     }
 
-    /// Updates the chat input.
-    pub fn set_chat_input(&mut self, value: String) {
-        self.chat_input = value;
+    /// Changes the chat input.
+    pub const fn chat_input_mut(&mut self) -> &mut Typed {
+        &mut self.chat_input
     }
 
-    /// Sends the local chat input.
-    pub fn send_chat(&mut self) {
+    /// Moves the chat input, sent by the session with number `id`, to the
+    /// conversation.
+    pub fn send_chat(&mut self, id: u64) {
         if !self.session_active {
             return;
         }
-        let text = self.chat_input.trim().to_owned();
+        let text = self.chat_input().trim().to_owned();
         if text.is_empty() {
             return;
         }
         self.add_chat(ChatParty::Local, text);
+        if let Some(line) = self.chat.last_mut() {
+            line.outgoing = Some(Outgoing::new(id));
+        }
         self.chat_input.clear();
+    }
+
+    /// The other person has every message up to number `last`, included.
+    pub fn chat_delivered(&mut self, last: u64) {
+        for sent in self.chat.iter_mut().filter_map(|l| l.outgoing.as_mut()) {
+            if sent.id <= last && sent.is_travelling() {
+                sent.delivery = Delivery::Delivered;
+            }
+        }
+    }
+
+    /// Message number `id` never left.
+    pub fn chat_not_sent(&mut self, id: u64) {
+        for sent in self.chat.iter_mut().filter_map(|l| l.outgoing.as_mut()) {
+            if sent.id == id {
+                sent.delivery = Delivery::Failed;
+            }
+        }
+    }
+
+    /// What became of file number `id`. Returns its name, if it was kept.
+    pub fn file_outcome(&mut self, id: u64, delivery: Delivery) -> Option<&str> {
+        let file = self
+            .files
+            .iter_mut()
+            .find(|file| file.outgoing.is_some_and(|sent| sent.id == id))?;
+        file.outgoing = Some(Outgoing { id, delivery });
+        Some(&file.name)
+    }
+
+    /// Messages and files sent and not confirmed yet.
+    #[must_use]
+    pub fn travelling(&self) -> usize {
+        let chat = self.chat.iter().filter_map(|line| line.outgoing);
+        let files = self.files.iter().filter_map(|file| file.outgoing);
+        chat.chain(files).filter(Outgoing::is_travelling).count()
     }
 
     /// Appends a chat line.
@@ -517,27 +504,36 @@ impl AppState {
             kind,
             width,
             height,
+            outgoing: None,
         });
         Ok(id)
     }
 
+    /// Forgets a file just stored.
+    pub fn discard_file(&mut self, id: u64) {
+        let _ = self.vault.delete(id);
+        self.files.retain(|file| file.id != id);
+    }
+
+    /// Marks a stored file as sent by the session with number `sent`.
+    pub fn mark_file_sent(&mut self, id: u64, sent: u64) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.id == id) {
+            file.outgoing = Some(Outgoing::new(sent));
+        }
+    }
+
     /// Opens a focus-locked preview for a stored file.
     pub fn open_file_preview(&mut self, id: u64) {
-        let Some(entry) = self.files.iter().find(|file| file.id == id).cloned() else {
+        let Some(entry) = self.files.iter().find(|file| file.id == id) else {
             return;
         };
+        let (kind, width, height) = (entry.kind, entry.width, entry.height);
         match self.vault.checkout_ephemeral_view(id) {
             Ok(view) => {
-                self.preview = Some(PreviewBuffer::new(
-                    id,
-                    entry.kind,
-                    entry.width,
-                    entry.height,
-                    view,
-                ));
+                self.preview = Some(PreviewBuffer::new(id, kind, width, height, view));
                 self.preview_wiped = false;
             }
-            Err(_) => self.add_chat(ChatParty::System, "preview failed"),
+            Err(_) => self.add_chat(ChatParty::System, "Non riesco ad aprire il file."),
         }
     }
 
@@ -589,39 +585,6 @@ impl AppState {
         self.tripwire_armed = armed;
     }
 
-    /// Local listen address.
-    #[must_use]
-    pub fn listen_addr(&self) -> &str {
-        &self.listen_addr
-    }
-
-    /// Updates the local listen address.
-    pub fn set_listen_addr(&mut self, value: String) {
-        self.listen_addr = value;
-    }
-
-    /// Local connect address.
-    #[must_use]
-    pub fn connect_addr(&self) -> &str {
-        &self.connect_addr
-    }
-
-    /// Updates the local connect address.
-    pub fn set_connect_addr(&mut self, value: String) {
-        self.connect_addr = value;
-    }
-
-    /// Human-readable session status.
-    #[must_use]
-    pub fn session_status(&self) -> &str {
-        &self.session_status
-    }
-
-    /// Updates the session status.
-    pub fn set_session_status(&mut self, value: impl Into<String>) {
-        self.session_status = value.into();
-    }
-
     /// Whether a real peer session is active.
     #[must_use]
     pub const fn session_active(&self) -> bool {
@@ -633,33 +596,10 @@ impl AppState {
         self.session_active = active;
     }
 
-    /// Comma-separated mailbox endpoints for the Tor host.
-    #[must_use]
-    pub fn mailboxes_input(&self) -> &str {
-        &self.mailboxes_input
-    }
-
-    /// Updates the mailbox endpoints input.
-    pub fn set_mailboxes_input(&mut self, value: String) {
-        self.mailboxes_input = value;
-    }
-
-    /// Join string produced by a Tor host.
-    #[must_use]
-    pub fn tor_join_string(&self) -> &str {
-        &self.tor_join_string
-    }
-
-    /// Updates the host join string.
-    pub fn set_tor_join_string(&mut self, value: String) {
-        self.tor_join_string = value;
-    }
-
-    /// Installs a room code received from a Tor host.
+    /// Installs the code that was typed.
     pub fn set_room_code(&mut self, code: RoomCode) {
+        self.join_input.replace(&code.as_string());
         self.room_code = Some(code);
-        self.join_input = code.as_string();
-        self.pairing_error = None;
     }
 
     /// Returns `true` after a panic wipe.
@@ -688,23 +628,14 @@ impl AppState {
         self.screen = Screen::Home;
         self.session_active = false;
         self.joining = false;
-        self.set_session_status("no session");
     }
 
     /// Zeroizes every secret-bearing field except the vault (handled by the
     /// caller) so both panic and normal process exit leave no plaintext behind.
     fn wipe_sensitive(&mut self) {
         self.room_code = None;
-        self.decoy_code = None;
-        self.join_input.zeroize();
-        if let Some(error) = self.pairing_error.as_mut() {
-            error.zeroize();
-        }
-        self.pairing_error = None;
-        self.chat_input.zeroize();
-        self.session_status.zeroize();
-        self.mailboxes_input.zeroize();
-        self.tor_join_string.zeroize();
+        self.join_input.clear();
+        self.chat_input.clear();
         self.chat.clear();
         for file in &mut self.files {
             file.name.zeroize();
@@ -717,7 +648,7 @@ impl AppState {
         self.peer_sas_confirmed = false;
     }
 
-    /// Vault accessor (used by the workspace view and tests).
+    /// Vault accessor (used by the tests).
     #[must_use]
     pub const fn vault(&self) -> &RamVault {
         &self.vault
@@ -750,30 +681,10 @@ mod tests {
     }
 
     #[test]
-    fn join_accepts_a_plain_code_and_rejects_garbage() {
-        let mut state = AppState::new().expect("state");
-        let code = RoomCode::generate();
-
-        state.set_join_input("not a code".to_owned());
-        assert!(state.submit_join().is_none());
-        assert!(state.pairing_error().is_some());
-        assert!(state.room_code().is_none());
-
-        state.set_join_input(code.as_string());
-        let transport = state.submit_join().expect("valid code");
-        assert!(transport.is_none(), "a plain code is a local room");
-        assert_eq!(
-            state.room_code().map(RoomCode::as_string),
-            Some(code.as_string())
-        );
-        assert!(state.pairing_error().is_none());
-    }
-
-    #[test]
     fn leaving_a_room_wipes_its_state() {
         let mut state = AppState::new().expect("state");
         state.generate_code();
-        state.set_join_input("leftover".to_owned());
+        assert!(state.join_input_mut().push("leftover"));
         state
             .set_sas(SasCode::new([0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6]).expect("valid test SAS"));
         state.add_chat(ChatParty::Local, "secret line");
@@ -788,26 +699,100 @@ mod tests {
         assert!(!state.session_active());
     }
 
+    /// What is typed never moves in memory, and nothing of it stays behind.
+    #[test]
+    fn typed_text_keeps_its_place_and_is_wiped() {
+        let mut typed = Typed::new(16);
+        let place = typed.text.as_ptr();
+        assert!(typed.push("volpe panda "));
+        assert!(!typed.push("gufo!"), "one byte too many");
+        assert!(typed.push("gufo"));
+        typed.pop();
+        assert_eq!(*typed.text, "volpe panda guf");
+        assert!(!typed.replace(&"a".repeat(17)));
+        assert!(typed.replace("rana"));
+        assert_eq!(*typed.text, "rana");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::memory_search::bytes_at(place, 16),
+            *b"rana\0\0\0\0\0\0\0\0\0\0\0\0"
+        );
+        typed.clear();
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::memory_search::bytes_at(place, 16), [0; 16]);
+        assert!(typed.push("sedici caratteri"), "the same room as before");
+        assert_eq!(typed.text.as_ptr(), place);
+    }
+
+    #[test]
+    fn a_discarded_file_leaves_nothing() {
+        let mut state = AppState::new().expect("state");
+        let mut store = |name: &str| {
+            let data = SecretVec::from_slice(name.as_bytes()).expect("secret");
+            state
+                .store_file(name.to_owned(), CdrKind::Text, 0, 0, Arc::new(data))
+                .expect("store")
+        };
+        let (first, second) = (store("a.txt"), store("b.txt"));
+        state.discard_file(second);
+        assert_eq!(state.files().len(), 1);
+        assert_eq!(state.files()[0].id, first);
+        assert_eq!(state.vault().len(), 1);
+    }
+
     #[test]
     fn chat_is_not_marked_sent_without_a_live_session() {
         let mut state = AppState::new().expect("state");
-        state.set_chat_input("not sent".to_owned());
+        assert!(state.chat_input_mut().push("not sent"));
 
-        state.send_chat();
+        state.send_chat(0);
 
         assert!(state.chat().is_empty());
         assert_eq!(state.chat_input(), "not sent");
         state.set_session_active(true);
-        state.send_chat();
+        state.send_chat(0);
         assert_eq!(state.chat().len(), 1);
         assert!(state.chat_input().is_empty());
     }
 
     #[test]
-    fn leaving_a_room_clears_and_rekeys_the_vault() {
+    fn ticks_follow_what_the_session_reports() {
+        let mut state = AppState::new().expect("state");
+        state.set_session_active(true);
+        for id in [3, 4, 6] {
+            assert!(state.chat_input_mut().push(&format!("message {id}")));
+            state.send_chat(id);
+            state.add_chat(ChatParty::Peer, "answer");
+        }
+        let data = Arc::new(SecretVec::from_slice(b"file").expect("secret"));
+        let file = state
+            .store_file("a.txt".to_owned(), CdrKind::Text, 0, 0, data)
+            .expect("store");
+        assert_eq!(state.travelling(), 3, "a received file is not travelling");
+        state.mark_file_sent(file, 5);
+        assert_eq!(state.travelling(), 4);
+
+        let ticks = |state: &AppState| -> Vec<Delivery> {
+            let lines = state.chat().iter();
+            lines.filter_map(|l| Some(l.outgoing?.delivery)).collect()
+        };
+        state.chat_not_sent(3);
+        state.chat_delivered(4);
+        assert_eq!(
+            ticks(&state),
+            [Delivery::Failed, Delivery::Delivered, Delivery::Travelling],
+            "what never left cannot be delivered"
+        );
+        assert_eq!(state.travelling(), 2);
+        assert_eq!(state.file_outcome(9, Delivery::Delivered), None);
+        assert_eq!(state.file_outcome(5, Delivery::Delivered), Some("a.txt"));
+        assert_eq!(state.travelling(), 1);
+    }
+
+    #[test]
+    fn leaving_a_room_empties_the_vault() {
         let mut state = AppState::new().expect("state");
         let payload = SecretVec::from_slice(b"room file").expect("secret");
-        let generation = state.vault().generation();
         let id = state
             .store_file(
                 "room.txt".to_owned(),
@@ -823,7 +808,6 @@ mod tests {
 
         assert!(state.vault().is_empty());
         assert!(!state.vault().is_sealed());
-        assert!(state.vault().generation() > generation);
         assert!(state.files().is_empty());
         assert!(matches!(
             state.vault().checkout_ephemeral_view(id),

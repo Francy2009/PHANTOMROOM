@@ -26,6 +26,7 @@ version = "0.1.0"
 dependencies = [
  "image-webp",
  "phantom-abi",
+ "phantom-text",
  "png",
  "zeroize",
  "zune-jpeg",
@@ -98,6 +99,10 @@ dependencies = [
 
 [[package]]
 name = "phantom-abi"
+version = "0.1.0"
+
+[[package]]
+name = "phantom-text"
 version = "0.1.0"
 
 [[package]]

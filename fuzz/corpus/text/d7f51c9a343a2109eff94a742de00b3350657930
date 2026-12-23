@@ -1,0 +1,2 @@
+# commento
+Bridge obfs4 192.0.2.3:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=abc iat-moœyanking.0.2.4:9001 AAAAAAAAAAAAAAAAAAAAAAAAA AAAAAurl=https://example.com/ ,front=a.b

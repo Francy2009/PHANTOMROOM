@@ -4,11 +4,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use phantom_crypto::pq_ratchet::{RatchetCell, CELL_CHAT_MSG, CELL_FILE_CHUNK, CELL_SAS_CONFIRM};
+use phantom_crypto::pq_ratchet::{
+    RatchetCell, CELL_CHAT_MSG, CELL_FILE_CHUNK, CELL_SAS_CONFIRM, CELL_WIRE_LEN,
+};
 use phantom_mem::RamVault;
 use phantom_net::{
     DecoyPeerActor, FileTransfer, IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelRole,
-    CELL_WIRE_LEN, FILE_CHUNK_BYTES,
+    FILE_CHUNK_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
 use tokio::sync::mpsc;
@@ -71,7 +73,7 @@ async fn traffic_is_always_4096_and_never_stops() {
 
     let (host_connection, host_tasks) = IsochronousTunnel::spawn(
         host_stream,
-        root,
+        &root,
         TunnelRole::Initiator,
         TunnelConfig {
             gear: MetronomeGear::Burst,
@@ -80,7 +82,7 @@ async fn traffic_is_always_4096_and_never_stops() {
     );
     let (joiner_connection, joiner_tasks) = IsochronousTunnel::spawn(
         joiner_stream,
-        root,
+        &root,
         TunnelRole::Responder,
         TunnelConfig {
             gear: MetronomeGear::Burst,
@@ -152,7 +154,7 @@ async fn file_transfer_cdr_and_vault() {
     let root = [0x77u8; 32];
     let (host_connection, host_tasks) = IsochronousTunnel::spawn(
         host_stream,
-        root,
+        &root,
         TunnelRole::Initiator,
         TunnelConfig {
             gear: MetronomeGear::Burst,
@@ -161,7 +163,7 @@ async fn file_transfer_cdr_and_vault() {
     );
     let (joiner_connection, joiner_tasks) = IsochronousTunnel::spawn(
         joiner_stream,
-        root,
+        &root,
         TunnelRole::Responder,
         TunnelConfig {
             gear: MetronomeGear::Burst,
@@ -177,18 +179,11 @@ async fn file_transfer_cdr_and_vault() {
             FileTransfer::send(
                 &host_sender,
                 &mut host_receiver,
-                TunnelRole::Initiator,
                 "image.png",
                 CdrKind::Png,
                 &png,
             ),
-            FileTransfer::receive(
-                &joiner_sender,
-                &mut joiner_receiver,
-                TunnelRole::Responder,
-                &vault,
-                42,
-            ),
+            FileTransfer::receive(&joiner_sender, &mut joiner_receiver, &vault, 42,),
         )
     })
     .await
@@ -222,10 +217,10 @@ async fn decoy_session_is_protocol_indistinguishable() {
     let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
     let root = [0x55u8; 32];
 
-    let decoy = DecoyPeerActor::spawn(decoy_stream, root, MetronomeGear::Burst);
+    let decoy = DecoyPeerActor::spawn(decoy_stream, &root, MetronomeGear::Burst);
     let (client_connection, client_tasks) = IsochronousTunnel::spawn(
         client_stream,
-        root,
+        &root,
         TunnelRole::Initiator,
         TunnelConfig {
             gear: MetronomeGear::Burst,
@@ -239,6 +234,13 @@ async fn decoy_session_is_protocol_indistinguishable() {
         .expect("sas timeout")
         .expect("sas cell");
     assert_eq!(sas.cell_type, CELL_SAS_CONFIRM);
+    tokio::time::timeout(Duration::from_millis(100), client_receiver.recv())
+        .await
+        .expect_err("nothing is said before both have confirmed");
+    client_sender
+        .send(RatchetCell::new(CELL_SAS_CONFIRM, 0, vec![0]).expect("confirmation"))
+        .await
+        .expect("send confirmation");
 
     let chat = tokio::time::timeout(Duration::from_secs(3), client_receiver.recv())
         .await
@@ -249,26 +251,14 @@ async fn decoy_session_is_protocol_indistinguishable() {
     let vault = Arc::new(Mutex::new(RamVault::new(1 << 20).expect("vault")));
     let first = tokio::time::timeout(
         Duration::from_secs(5),
-        FileTransfer::receive(
-            &client_sender,
-            &mut client_receiver,
-            TunnelRole::Initiator,
-            &vault,
-            1,
-        ),
+        FileTransfer::receive(&client_sender, &mut client_receiver, &vault, 1),
     )
     .await
     .expect("doc1 timeout")
     .expect("doc1");
     let second = tokio::time::timeout(
         Duration::from_secs(5),
-        FileTransfer::receive(
-            &client_sender,
-            &mut client_receiver,
-            TunnelRole::Initiator,
-            &vault,
-            2,
-        ),
+        FileTransfer::receive(&client_sender, &mut client_receiver, &vault, 2),
     )
     .await
     .expect("doc2 timeout")

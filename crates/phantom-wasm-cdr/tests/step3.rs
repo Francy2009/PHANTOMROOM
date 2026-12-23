@@ -1,7 +1,7 @@
 //! Step 3 acceptance tests: CDR metadata removal, text sanitisation and
 //! anti-DoS fuel/memory containment.
 
-use phantom_wasm_cdr::{CdrEngine, CdrError, CdrKind};
+use phantom_wasm_cdr::{CdrEngine, CdrError, CdrKind, MAX_INPUT_BYTES};
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(
@@ -119,4 +119,56 @@ fn cdr_bomb_is_stopped_within_budget() {
         elapsed < std::time::Duration::from_secs(5),
         "bomb containment took {elapsed:?}"
     );
+}
+
+/// The first frame says 6 by 1 pixels and has 6 by 6: `image-webp` 0.2.4 looks
+/// for what is not there and panics. Found by fuzzing.
+#[test]
+fn a_picture_that_stops_the_decoder_is_refused() {
+    let hostile = include_bytes!("pictures/mismatched.webp");
+    assert!(CdrEngine::sanitize(hostile, CdrKind::WebP).is_err());
+    // The next file is not affected.
+    let good = include_bytes!("pictures/animated.webp");
+    assert!(CdrEngine::sanitize(good, CdrKind::WebP).is_ok());
+}
+
+/// The interpreter runs each instruction as a call that must not leave
+/// anything on the stack. Optimised builds do it in another way than the
+/// others: run this with `--release` too. If the stack grows, the whole
+/// process ends here, as it would for a person who receives a picture.
+#[test]
+fn a_long_decoding_does_not_consume_the_stack() {
+    let scale = if cfg!(debug_assertions) { 1 } else { 4 };
+    let (width, height) = (160_u32 * scale, 120_u32 * scale);
+    // Noise: nothing to compress, every pixel goes through the decoder.
+    let mut state = 0x9E37_79B9_u32;
+    let rgba: Vec<u8> = (0..width * height * 4)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state.to_le_bytes()[0]
+        })
+        .collect();
+    let png = encode_png(&rgba, width, height);
+    let output = CdrEngine::sanitize(&png, CdrKind::Png).expect("a real picture");
+    assert_eq!((output.width, output.height), (width, height));
+    assert_eq!(output.payload.as_slice(), rgba);
+}
+
+/// The longest text and the largest pictures that the application says it can
+/// send. The whole sizes only with optimisations, or it takes minutes.
+#[test]
+fn the_largest_files_are_accepted() {
+    let scale = if cfg!(debug_assertions) { 4 } else { 1 };
+    let text = "perché no?\n".repeat(MAX_INPUT_BYTES / 12 / scale);
+    let output = CdrEngine::sanitize(text.as_bytes(), CdrKind::Text).expect("a long text");
+    assert!(output.payload.as_slice() == text.as_bytes());
+
+    // 4 million pixels.
+    let side = 2_000 / scale;
+    let rgba: Vec<u8> = (0..side * side * 4).map(|at| (at / 97) as u8).collect();
+    let side = u32::try_from(side).expect("side");
+    let output = CdrEngine::sanitize(&encode_png(&rgba, side, side), CdrKind::Png);
+    assert!(output.expect("a large picture").payload.as_slice() == rgba);
 }

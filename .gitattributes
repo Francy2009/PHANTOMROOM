@@ -1,0 +1,2 @@
+# Inputs of the fuzzing: bytes, not text to compare line by line.
+fuzz/corpus/** binary linguist-generated

@@ -1,0 +1,86 @@
+//! The decoders that rebuild received files. In the application they run
+//! inside the WebAssembly sandbox; here they run natively, which is much
+//! faster, and one in 32 of the quick inputs also goes through the sandbox: it
+//! must give the same result or refuse.
+//!
+//! Before that, the filter that takes position, camera and the rest off the
+//! pictures that are sent: it must leave the same picture or refuse.
+#![no_main]
+
+use std::time::{Duration, Instant};
+
+use libfuzzer_sys::fuzz_target;
+use phantom_text::is_deceptive;
+use phantom_wasm_cdr::{strip_metadata, CdrEngine, CdrKind};
+
+const HEADER: usize = 13;
+
+/// What takes longer does not go through the sandbox, which here has the checks
+/// of the fuzzer inside and is about thirty times slower: two kilobytes that
+/// draw sixteen million pixels would take minutes.
+const QUICK: Duration = Duration::from_millis(100);
+
+/// An animation with transparency. `image-webp` 0.2.4 and 0.2.5 panic when a
+/// frame has not the size that it declares, and here a panic ends everything.
+/// In the application it ends the sandbox and the file is refused, as the test
+/// `a_picture_that_stops_the_decoder_is_refused` checks. To be removed when the
+/// library is corrected.
+fn known_to_panic(kind: CdrKind, data: &[u8]) -> bool {
+    let has = |name: &[u8; 4]| data.windows(4).any(|bytes| bytes == name);
+    matches!(kind, CdrKind::WebP) && has(b"ANMF") && has(b"ALPH")
+}
+
+fn check(kind: CdrKind, output: &[u8]) {
+    assert_eq!(&output[..4], b"CDR1");
+    let word = |at: usize| u32::from_le_bytes(output[at..at + 4].try_into().expect("word"));
+    let (width, height) = (word(5) as usize, word(9) as usize);
+    let payload = &output[HEADER..];
+    if matches!(kind, CdrKind::Text) {
+        assert_eq!((output[4], width, height), (0, 0, 0));
+        let text = std::str::from_utf8(payload).expect("UTF-8");
+        assert!(!text.contains(|c: char| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_deceptive(c)
+        }));
+    } else {
+        assert_eq!(output[4], 1);
+        assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
+        assert_eq!(payload.len(), width * height * 4);
+    }
+}
+
+fn check_filter(kind: CdrKind, picture: &[u8], native: Option<&[u8]>) {
+    let Ok(sent) = strip_metadata(picture, kind) else {
+        return;
+    };
+    assert!(sent.len() <= picture.len() + 1);
+    let again = strip_metadata(&sent, kind).expect("the filter refuses what it made");
+    assert!(*again == *sent, "something was left");
+    if let Some(native) = native {
+        let sent = cdr_guest::process(&sent, kind.code()).expect("the filter broke a picture");
+        assert!(sent[..] == *native, "the filter changed a picture");
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some((kind, data)) = data.split_first() else {
+        return;
+    };
+    let code = u32::from(kind % 4);
+    let kind = CdrKind::from_code(code).expect("kind");
+    if known_to_panic(kind, data) {
+        return check_filter(kind, data, None);
+    }
+    let started = Instant::now();
+    let native = cdr_guest::process(data, code);
+    let quick = started.elapsed() < QUICK;
+    if let Some(output) = &native {
+        check(kind, output);
+    }
+    check_filter(kind, data, native.as_ref().map(|output| &output[..]));
+    if quick && blake3::hash(data).as_bytes()[0] < 8 {
+        if let Ok(output) = CdrEngine::sanitize(data, kind) {
+            let native = native.expect("the sandbox accepts what the decoder refuses");
+            assert_eq!(output.payload.as_slice(), &native[HEADER..]);
+        }
+    }
+});

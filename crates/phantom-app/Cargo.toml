@@ -6,30 +6,36 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "CPU-only iced GUI (tiny-skia), scrambled keypad, focus-locked preview"
+description = "Terminal app (phantom) of PHANTOMROOM: conversations over Tor with nothing but a code"
 
 [lints]
 workspace = true
 
+[features]
+# Tests only, see phantom-net.
+test-network = ["phantom-net/test-network"]
+
 [dependencies]
 phantom-mem.workspace = true
 phantom-crypto.workspace = true
+phantom-text.workspace = true
 phantom-wasm-cdr.workspace = true
 phantom-net.workspace = true
 phantom-tripwire.workspace = true
-iced.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
 rand.workspace = true
 postcard.workspace = true
-
-# iced's CPU-only renderer still needs a windowing backend on Linux. These
-# features select winit's X11/Wayland surfaces and the matching softbuffer
-# backends; they never enable wgpu or a webview.
-[target.'cfg(target_os = "linux")'.dependencies]
-iced = { workspace = true, features = ["x11", "wayland"] }
+ratatui.workspace = true
+crossterm.workspace = true
+unicode-segmentation.workspace = true
+futures.workspace = true
 
 [[bin]]
-name = "phantomroom"
-path = "src/main.rs"
+name = "phantom"
+path = "src/bin/phantom.rs"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+async-trait.workspace = true
