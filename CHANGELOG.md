@@ -2,6 +2,14 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [Unreleased]
+
+### Changed
+- A new README, with pictures of the real program: how to use it, how it works, how it
+  is made, what has been checked and what has not. The badge with the tag is drawn by
+  `scripts/badges.py`. The checks fail if it is left behind, or if the tag of a release
+  is not the version in `Cargo.toml`.
+
 ## [4.0.0] — 2026-12-23
 
 A different program from 3.0.5: it runs in the terminal, only through Tor, and
