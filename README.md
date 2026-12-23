@@ -50,8 +50,8 @@ conversation from the memory.
   <img src="docs/images/conversation.gif" width="860" alt="Two computers in turn. The first goes online and gets a code, the second types it, both show the same six words, then they exchange messages, a text file and a picture: a bar fills up while the picture arrives, and what has arrived has a green label. At the end F12 empties both screens.">
 </p>
 
-*A real conversation between two copies of the program, built from the code that
-came after version 4.0.0 and recorded inside one computer. Here they use the
+*A real conversation between two copies of the program, built from the code of
+version 4.1.0 and recorded inside one computer. Here they use the
 private Tor network of the tests instead of the public one, and a simulated USB
 bus. The waits are cut. The app speaks Italian: the bar above it says in English
 what is happening.*
@@ -67,7 +67,7 @@ what is happening.*
 | **System** | Linux 6.2 or newer on an x86-64 processor (Intel or AMD), with Landlock enabled (the file `/sys/kernel/security/lsm` names it). Ubuntu 24.04, Debian 13 and what came after them are fine. Ubuntu 22.04 only with the HWE kernel, Debian 12 not. `uname -rm` tells you what you have. |
 | **Other systems** | There is no version for Windows, macOS or ARM. On an older Linux the program refuses to start: it never runs without its cage. |
 | **USB** | A USB bus that the system can see, because each conversation is guarded by a watch on it. Many virtual machines and containers have none. |
-| **The other person** | The same version of `phantom`. Different versions do not talk to each other. |
+| **The other person** | The same version of `phantom`, on both sides. 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
 
 ### Get it
 
@@ -155,7 +155,7 @@ sent and received, but not looked at.
 What else to know about files:
 
 - While a file arrives, a bar shows how much is missing. Then it has a green label, `NUOVO FILE`, until
-  you open it, or a red one that says why it did not arrive. Version 4.0.0 only shows a grey line.
+  you open it, or a red one that says why it did not arrive.
 - Before a picture leaves, its position, date, camera and other hidden data are taken out. The name of
   the file is sent.
 - Pictures can have about 4 million pixels at most (2 million for a progressive JPEG), and 4096 on
@@ -329,7 +329,7 @@ other ways to connect. Version 4 is only for the terminal, and only for Tor. Wha
 | Not checked | How things are |
 | --- | --- |
 | By a professional | never |
-| On the public Tor network, between two real computers | version 4.0.0 not yet. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| On the public Tor network, between two real computers | version 4 not yet. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
 | With a real USB bus, with `snowflake` or `webtunnel` bridges, with hibernation | not yet |
 | With a mathematical proof | the model in [`formal/`](formal) is begun, and proves nothing yet |
 | That two computers build exactly the same program | not verified |
