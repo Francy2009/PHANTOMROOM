@@ -77,4 +77,8 @@ done | rule "the fuzzed image decoders are the released ones"
 grep -nE '^default[[:space:]]*=.*test-network' crates/*/Cargo.toml \
   | rule "the test network is never a default feature"
 
+# The README shows the version: a badge left behind would name an older tag.
+python3 scripts/badges.py --check 2>&1 \
+  | rule "the badges of the README are up to date"
+
 exit "$status"

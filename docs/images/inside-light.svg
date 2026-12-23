@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 464" width="860" height="464" role="img" aria-labelledby="t d">
+<title id="t">How the program is made</title>
+<desc id="d">Seven crates inside a cage of the Linux kernel. The cage allows outgoing TCP, one folder in RAM and reading files that are not hidden. It refuses writing on the disk, starting programs, reading hidden files and talking to local services.</desc>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#59636e"/></marker><marker id="v" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#6b4fd8"/></marker></defs>
+<style>text{font:14px -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif;fill:#1f2328}.m{fill:#59636e}.s{font-size:12.5px}.b{font-weight:600}.k{font-family:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;font-size:13px}.c{text-anchor:middle}.e{text-anchor:end}</style>
+<rect x="1" y="17" width="596" height="434" rx="12" fill="none" stroke="#6b4fd8" stroke-dasharray="6 5"/>
+<rect x="20" y="4" width="270" height="26" rx="13" fill="#efeafe" stroke="#6b4fd8" />
+<text x="155" y="21.5" class="c s b" style="fill:#6b4fd8">kernel cage: Landlock and seccomp</text>
+<rect x="18" y="46" width="562" height="62" rx="8" fill="#e0f5fa" stroke="#0e7490" />
+<text x="32" y="71" class="k b">phantom-app</text>
+<text x="32" y="92" class="s m">the screens, the conversation, the check of who else may see the terminal</text>
+<rect x="18" y="122" width="562" height="62" rx="8" fill="#f6f8fa" stroke="#d1d9e0" />
+<text x="32" y="147" class="k b">phantom-net</text>
+<text x="32" y="168" class="s m">Tor (Arti, all in RAM), the fixed rhythm, one or three paths, files, bridges</text>
+<rect x="18" y="198" width="178" height="142" rx="8" fill="#f6f8fa" stroke="#d1d9e0" />
+<text x="32" y="223" class="k b">phantom-crypto</text>
+<text x="32" y="244" class="s m">the code, Argon2id,</text>
+<text x="32" y="262" class="s m">X25519 + ML-KEM-768,</text>
+<text x="32" y="280" class="s m">one key for each cell,</text>
+<text x="32" y="298" class="s m">Shamir 2 of 3</text>
+<rect x="210" y="198" width="178" height="142" rx="8" fill="#f6f8fa" stroke="#d1d9e0" />
+<text x="224" y="223" class="k b">phantom-wasm-cdr</text>
+<text x="224" y="244" class="s m">sandbox (WebAssembly)</text>
+<text x="224" y="262" class="s m">where files are opened:</text>
+<text x="224" y="280" class="s m">pictures rebuilt from</text>
+<text x="224" y="298" class="s m">pixels, text cleaned</text>
+<rect x="402" y="198" width="178" height="64" rx="8" fill="#f6f8fa" stroke="#d1d9e0" />
+<text x="416" y="223" class="k b">phantom-tripwire</text>
+<text x="416" y="244" class="s m">watch on the USB bus</text>
+<rect x="402" y="276" width="178" height="64" rx="8" fill="#f6f8fa" stroke="#d1d9e0" />
+<text x="416" y="301" class="k b">phantom-text</text>
+<text x="416" y="322" class="s m">what may be shown</text>
+<rect x="18" y="354" width="562" height="80" rx="8" fill="#efeafe" stroke="#6b4fd8" />
+<text x="32" y="379" class="k b">phantom-mem</text>
+<text x="32" y="400" class="s m">the only one with unsafe code and direct system calls:</text>
+<text x="32" y="418" class="s m">protected memory, the wiping at the end, the cage itself</text>
+<text x="630" y="62" class="b" style="fill:#1a7f37">The kernel allows</text>
+<path d="M630 83l4 4 7-8" fill="none" stroke="#1a7f37" stroke-width="2"/>
+<text x="650" y="88" class="s">outgoing TCP, for Tor</text>
+<path d="M630 107l4 4 7-8" fill="none" stroke="#1a7f37" stroke-width="2"/>
+<text x="650" y="112" class="s">one folder in /dev/shm (RAM)</text>
+<path d="M630 131l4 4 7-8" fill="none" stroke="#1a7f37" stroke-width="2"/>
+<text x="650" y="136" class="s">reading files, not hidden ones</text>
+<text x="630" y="196" class="b" style="fill:#cf222e">The kernel refuses</text>
+<path d="M630 217m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="222" class="s">writing on the disk</text>
+<path d="M630 241m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="246" class="s">starting other programs</text>
+<path d="M630 265m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="270" class="s">hidden files: keys, passwords</text>
+<path d="M630 289m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="294" class="s">local services: SSH agent, Docker</text>
+<path d="M630 313m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="318" class="s">UDP, and incoming connections</text>
+<path d="M630 337m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="342" class="s">typing commands in the terminal</text>
+<path d="M630 361m1-4l8 8m0-8l-8 8" fill="none" stroke="#cf222e" stroke-width="2"/>
+<text x="650" y="366" class="s">turning data into code</text>
+</svg>

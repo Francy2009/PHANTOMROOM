@@ -23,7 +23,7 @@ if the repository becomes public.
 
 | Job | On every push | Once a week | What it proves |
 | --- | --- | --- | --- |
-| Advisories, format, lints, source rules | yes | yes | No known vulnerability in the three lockfiles; `unsafe` only in `phantom-mem`; no disk writes; every action pinned to a commit; keys, words and shares equal to those of the Python reference; every library under a licence that goes together with the AGPL, and listed in `NOTICES.txt` |
+| Advisories, format, lints, source rules | yes | yes | No known vulnerability in the three lockfiles; `unsafe` only in `phantom-mem`; no disk writes; every action pinned to a commit; the badges of the README, and the tag of a release, equal to the version in `Cargo.toml`; keys, words and shares equal to those of the Python reference; every library under a licence that goes together with the AGPL, and listed in `NOTICES.txt` |
 | Tests | yes | yes | The whole workspace; the sandbox, the cryptography and the wiping of the memory also with the optimisations of the releases |
 | Fuzzing | saved inputs + 30 s per target | saved inputs + 10 min per target | Nothing that arrives from outside crashes the application or breaks a rule |
 | Memory errors | yes | yes | The `unsafe` code under AddressSanitizer and Valgrind |
