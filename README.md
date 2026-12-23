@@ -312,8 +312,7 @@ everything on your own computer.
 A tag `v*` publishes a program for x86-64 Linux, signed with Cosign, on the
 [releases page](https://github.com/Francy2009/PHANTOMROOM/releases). **The releases up to
 v3.0.4 contain an older program**, with a graphical interface and other ways to connect. It is
-not supported any more, and none of what is written here is about it. Until a newer release
-appears, build from source as above.
+not supported any more, and none of what is written here is about it.
 
 With the number of that release in place of `X.Y.Z`:
 
