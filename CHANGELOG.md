@@ -4,6 +4,13 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+## [4.1.0] — 2026-12-23
+
+It talks to 4.0.0: nothing has changed in what travels between the two people.
+Only who has 4.1.0 sees the files that arrive in the new way.
+
+As for 4.0.0, no professional has audited this version.
+
 ### Changed
 - A file that arrives is easy to see. While it travels, a bar under the conversation
   shows its name and how much is missing. Then it is a card in the conversation, green
@@ -15,6 +22,8 @@ All notable changes to PHANTOMROOM are documented here.
   is made, what has been checked and what has not. The badge with the tag is drawn by
   `scripts/badges.py`. The checks fail if it is left behind, or if the tag of a release
   is not the version in `Cargo.toml`.
+- The actions that make a release are the current ones. A release made while the
+  repository is public will need Cosign 3 or newer to check its signature.
 
 ## [4.0.0] — 2026-12-23
 
