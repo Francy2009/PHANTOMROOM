@@ -2,11 +2,10 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
-## [Unreleased]
+## [4.0.0] — 2026-12-23
 
 A different program from 3.0.5: it runs in the terminal, only through Tor, and
-does not talk to older versions. The number of the next release has still to be
-chosen.
+does not talk to older versions.
 
 No professional has audited this version. Where this file speaks of reviews and
 audits, here and further down, it means work done by the author of the project
@@ -179,6 +178,8 @@ What somebody can do to the program or to who uses it:
   multiplication has no data-dependent branches.
 - What the app says is in Italian everywhere, errors included, and says why a
   conversation ended.
+- Releases are signed with Cosign only while the repository is public: a signature
+  writes its name in a public register for ever.
 
 ## [3.0.5] — 2026-11-25
 

@@ -31,7 +31,7 @@ if the repository becomes public.
 | Coverage and complete vectors | no | yes | A report of the lines run by the tests; also the 64 MiB Argon2id computed in Python |
 
 Tags go through `reproducible-release.yml`, which repeats the checks on the
-commit that gets signed.
+commit that gets released.
 
 ## Attack → test
 
