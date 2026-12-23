@@ -11,6 +11,10 @@ All notable changes to PHANTOMROOM are documented here.
   did not arrive. Before, there was one grey line at the end, and nothing until then.
 - Whoever is reading older messages stays there when a file arrives, as for messages,
   and is told that there is a new file below.
+- A new README, with pictures of the real program: how to use it, how it works, how it
+  is made, what has been checked and what has not. The badge with the tag is drawn by
+  `scripts/badges.py`. The checks fail if it is left behind, or if the tag of a release
+  is not the version in `Cargo.toml`.
 
 ## [4.0.0] — 2026-12-23
 

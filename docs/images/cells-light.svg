@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 318" width="860" height="318" role="img" aria-labelledby="t d">
+<title id="t">Messages and noise in cells of the same size</title>
+<desc id="d">What is written in the program is irregular. What leaves the computer is a steady line of cells of 4096 bytes, full or empty.</desc>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#59636e"/></marker><marker id="v" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 8 4 0 8z" fill="#6b4fd8"/></marker></defs>
+<style>text{font:14px -apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif;fill:#1f2328}.m{fill:#59636e}.s{font-size:12.5px}.b{font-weight:600}.k{font-family:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace;font-size:13px}.c{text-anchor:middle}.e{text-anchor:end}</style>
+<text x="0" y="30" class="b">What you do</text>
+<text x="0" y="48" class="s m">irregular</text>
+<rect x="212.5" y="14" width="77.0" height="36" rx="6" fill="#e0f5fa" stroke="#0e7490" />
+<text x="251.0" y="37" class="c s" style="fill:#0e7490">a message</text>
+<rect x="382.5" y="14" width="77.0" height="36" rx="6" fill="#e0f5fa" stroke="#0e7490" />
+<text x="421.0" y="37" class="c s" style="fill:#0e7490">an answer</text>
+<rect x="552.5" y="14" width="204.5" height="36" rx="6" fill="#dafbe1" stroke="#1a7f37" />
+<text x="654.75" y="37" class="c s" style="fill:#1a7f37">a file</text>
+<text x="0" y="98" class="b">Inside the cells</text>
+<text x="0" y="116" class="s m">message, file or noise</text>
+<rect x="170.0" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="212.5" y="84" width="34" height="34" rx="5" fill="#e0f5fa" stroke="#0e7490" />
+<rect x="255.0" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="297.5" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="340.0" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="382.5" y="84" width="34" height="34" rx="5" fill="#e0f5fa" stroke="#0e7490" />
+<rect x="425.0" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="467.5" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="510.0" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="552.5" y="84" width="34" height="34" rx="5" fill="#dafbe1" stroke="#1a7f37" />
+<rect x="595.0" y="84" width="34" height="34" rx="5" fill="#dafbe1" stroke="#1a7f37" />
+<rect x="637.5" y="84" width="34" height="34" rx="5" fill="#dafbe1" stroke="#1a7f37" />
+<rect x="680.0" y="84" width="34" height="34" rx="5" fill="#dafbe1" stroke="#1a7f37" />
+<rect x="722.5" y="84" width="34" height="34" rx="5" fill="#dafbe1" stroke="#1a7f37" />
+<rect x="765.0" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<rect x="807.5" y="84" width="34" height="34" rx="5" fill="none" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<path d="M187 126L187 146" stroke="#59636e" stroke-width="1.5" fill="none" marker-end="url(#a)" />
+<path d="M824.5 126L824.5 146" stroke="#59636e" stroke-width="1.5" fill="none" marker-end="url(#a)" />
+<text x="505.75" y="141" class="c s m">encrypted, one key for each cell</text>
+<text x="0" y="174" class="b">What leaves</text>
+<text x="0" y="192" class="s m">4096 bytes, fixed rhythm</text>
+<rect x="170.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="212.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="255.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="297.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="340.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="382.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="425.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="467.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="510.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="552.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="595.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="637.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="680.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="722.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="765.0" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<rect x="807.5" y="160" width="34" height="34" rx="5" fill="#8f7fe0" stroke="#8f7fe0" />
+<path d="M467.5 198L170 236M501.5 198L841.5 236" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="0" y="258" class="b">One cell</text>
+<text x="0" y="276" class="s m">4096 bytes</text>
+<rect x="170" y="238" width="671.5" height="44" rx="6" fill="#efeafe" stroke="#6b4fd8" />
+<path d="M262 238V282M749.5 238V282M416 238V282" stroke="#6b4fd8" stroke-opacity=".6"/>
+<text x="216" y="265" class="c s">nonce</text>
+<text x="339" y="265" class="c s">kind, length, number</text>
+<text x="582.75" y="265" class="c s">data, then zeros up to the end</text>
+<text x="795.5" y="265" class="c s">tag</text>
+<text x="216" y="300" class="c k m">24</text>
+<text x="339" y="300" class="c k m">7</text>
+<text x="582.75" y="300" class="c k m">4049</text>
+<text x="795.5" y="300" class="c k m">16</text>
+</svg>

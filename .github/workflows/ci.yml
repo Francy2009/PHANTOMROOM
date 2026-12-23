@@ -7,8 +7,9 @@ name: CI
 on:
   push:
     branches: ["**"]
-    # Text only: nothing to compile. The weekly run looks at everything anyway.
-    paths-ignore: ["**.md", LICENSE]
+    # Text and pictures of the README: nothing to compile. The weekly run looks
+    # at everything anyway.
+    paths-ignore: ["**.md", LICENSE, "docs/images/**"]
   # No `pull_request`: in a private repository each one comes from a branch that
   # `push` has already checked, and the minutes would be paid twice. Add it if
   # the repository becomes public, for the pull requests that come from forks.
