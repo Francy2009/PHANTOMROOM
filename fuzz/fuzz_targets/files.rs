@@ -116,6 +116,7 @@ async fn run(script: Script<'_>) {
     let (sender, mut receiver) = connection.split();
     let mut deferred = VecDeque::new();
     let mut asked = None;
+    let mut told = Vec::new();
     let outcome = FileTransfer::receive_with(
         &sender,
         &mut receiver,
@@ -124,10 +125,21 @@ async fn run(script: Script<'_>) {
             asked = Some(size);
             script.can_fit
         },
+        |incoming| {
+            assert_eq!(clean_name(&incoming.name), incoming.name);
+            assert!(incoming.received <= incoming.size && incoming.percent() <= 100);
+            told.push(incoming.percent());
+        },
         &mut deferred,
     )
     .await;
     tasks.abort();
+
+    // Never the same twice: whoever sends could keep the screen busy.
+    assert!(
+        told.is_sorted_by(|before, after| before < after),
+        "{told:?}"
+    );
 
     // One more than the limit only for an emergency wipe.
     assert!(deferred.len() <= MAX_DEFERRED_CELLS + 1);

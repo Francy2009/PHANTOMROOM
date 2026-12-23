@@ -2,6 +2,16 @@
 
 All notable changes to PHANTOMROOM are documented here.
 
+## [Unreleased]
+
+### Changed
+- A file that arrives is easy to see. While it travels, a bar under the conversation
+  shows its name and how much is missing. Then it is a card in the conversation, green
+  until the file is opened, that says what it is and how to look at it, or in red why it
+  did not arrive. Before, there was one grey line at the end, and nothing until then.
+- Whoever is reading older messages stays there when a file arrives, as for messages,
+  and is told that there is a new file below.
+
 ## [4.0.0] — 2026-12-23
 
 A different program from 3.0.5: it runs in the terminal, only through Tor, and

@@ -15,6 +15,7 @@
 //! The state machine lives in [`TuiApp`] and has no terminal dependency, so
 //! it is unit-tested without a TTY; [`run`] wires it to `crossterm`.
 
+mod cards;
 mod rows;
 mod view;
 
@@ -32,7 +33,7 @@ use phantom_crypto::multipath::{PathPolicy, PATHS, PATH_THRESHOLD};
 use phantom_crypto::transcript::TranscriptFingerprint;
 use phantom_crypto::RoomCode;
 use phantom_mem::CageReport;
-use phantom_net::{MetronomeGear, PathStatus, SILENCE_ALERT};
+use phantom_net::{MetronomeGear, NetError, PathStatus, SILENCE_ALERT};
 use phantom_tripwire::{PanicTrigger, UsbBus, UsbDeviceSource, UsbGuard, USB_POLL_INTERVAL};
 use phantom_wasm_cdr::CdrKind;
 use tokio::sync::mpsc;
@@ -41,7 +42,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use rows::RowIndex;
 
-use crate::app_state::{AppEvent, AppState, ChatParty, Delivery, Screen};
+use crate::app_state::{AppEvent, AppState, ChatParty, Delivery, FileCard, Screen};
 use crate::cover::CoverTraffic;
 use crate::observers::{Finding, Severity, DISK_KEY};
 use crate::outgoing_file::{load_file, LoadedFile};
@@ -847,6 +848,13 @@ impl TuiApp {
         self.show_newest();
     }
 
+    /// Shows what became of a file of the other person. As for the messages,
+    /// whoever is reading above stays there: see `draw_chat`.
+    fn show_card(&mut self, name: String, card: FileCard) {
+        self.state.add_file_card(name, card);
+        self.chat_below = self.chat_below.saturating_add(1);
+    }
+
     fn set_gear(&mut self, argument: &str) {
         let gear = match argument {
             "lenta" | "stealth" | "1" => MetronomeGear::Stealth,
@@ -1235,6 +1243,16 @@ impl TuiApp {
                     .map_or_else(String::new, |name| format!(" {}", quoted(name)));
                 self.system(format!("✗ File{name} non consegnato: {}.", why(reason)));
             }
+            SessionEvent::FileIncoming(file) => {
+                self.state.set_incoming(Some(file));
+            }
+            SessionEvent::FileNotReceived(error) => {
+                let name = self
+                    .state
+                    .set_incoming(None)
+                    .map_or_else(|| "(nome sconosciuto)".to_owned(), |file| file.name);
+                self.show_card(name, FileCard::Missed(why_missed(&error)));
+            }
             SessionEvent::File {
                 name,
                 kind,
@@ -1242,29 +1260,23 @@ impl TuiApp {
                 height,
                 payload,
                 persisted,
-            } => match self
-                .state
-                .store_file(name.clone(), kind, width, height, payload)
-            {
-                // The session stopped waiting: the other person has already
-                // been told that the file did not arrive.
-                Ok(id) if persisted.send(()).is_err() => {
-                    self.state.discard_file(id);
-                    self.system(format!(
-                        "File {} arrivato troppo tardi e scartato: fattelo rimandare.",
-                        quoted(&name)
-                    ));
-                }
-                Ok(id) => {
-                    let number = self.file_number(id);
-                    self.system(format!(
-                        "File ricevuto e ripulito: {} ({}). /apri {number} per vederlo.",
-                        quoted(&name),
-                        kind_label(kind, width, height)
-                    ));
-                }
-                Err(_) => self.system("File rifiutato: memoria esaurita."),
-            },
+            } => {
+                self.state.set_incoming(None);
+                let stored = self
+                    .state
+                    .store_file(name.clone(), kind, width, height, payload);
+                let card = match stored {
+                    // The session stopped waiting: the other person has already
+                    // been told that the file did not arrive.
+                    Ok(id) if persisted.send(()).is_err() => {
+                        self.state.discard_file(id);
+                        FileCard::Missed("troppo tardi: fattelo rimandare")
+                    }
+                    Ok(id) => FileCard::Kept(id),
+                    Err(_) => FileCard::Missed("memoria piena: non l'ho tenuto"),
+                };
+                self.show_card(name, card);
+            }
             SessionEvent::PeerPanic => {
                 self.state.panic();
                 return Flow::Abort;
@@ -1416,6 +1428,17 @@ fn why(reason: FileFailure) -> &'static str {
              persona"
         }
         FileFailure::Failed => "trasferimento interrotto",
+    }
+}
+
+/// Explains in a few words, for the card of the file, why it did not arrive.
+fn why_missed(error: &NetError) -> &'static str {
+    match error {
+        NetError::QuotaExhausted => "troppo grande (massimo 8 MiB)",
+        NetError::Timeout => "interrotto: fattelo rimandare",
+        NetError::HashMismatch => "danneggiato: fattelo rimandare",
+        NetError::CdrRejected => "rifiutato: contenuto non valido",
+        _ => "non riuscito: fattelo rimandare",
     }
 }
 

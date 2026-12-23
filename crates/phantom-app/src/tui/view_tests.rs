@@ -404,6 +404,220 @@ async fn whoever_reads_above_stays_there() {
     assert!(render(&mut app).contains("ALLARME DI SICUREZZA: x"));
 }
 
+/// The other person sends a file, and the application keeps it.
+fn receive(app: &mut TuiApp, name: &str, kind: CdrKind, side: u32) {
+    let payload = phantom_mem::SecretVec::from_slice(&[b'a'; 1_300]).expect("secret");
+    let (persisted, mut kept) = tokio::sync::oneshot::channel();
+    app.on_session_event(crate::session::SessionEvent::File {
+        name: phantom_net::clean_name(name),
+        kind,
+        width: side,
+        height: side,
+        payload: std::sync::Arc::new(payload),
+        persisted,
+    });
+    kept.try_recv().expect("kept");
+}
+
+fn arriving(name: &str, received: usize) -> crate::session::SessionEvent {
+    crate::session::SessionEvent::FileIncoming(phantom_net::IncomingFile {
+        name: phantom_net::clean_name(name),
+        kind: CdrKind::Text,
+        size: 3 * 1024 * 1024,
+        received,
+    })
+}
+
+/// Whoever receives a file sees it arrive, then what it is and how to look at
+/// it. Also on the smallest screen, where nothing is cut.
+#[tokio::test]
+async fn a_file_is_seen_while_it_arrives_and_until_it_is_opened() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    for (width, height) in [(100, 30), (80, 24)] {
+        let mut app = chatting();
+        let screen_after = |app: &mut TuiApp, event| {
+            app.on_session_event(event);
+            render_on(app, width, height)
+        };
+        let screen = screen_after(&mut app, arriving("orari.txt", 0));
+        assert!(
+            screen.contains("Sta arrivando un file: orari.txt"),
+            "{screen}"
+        );
+        assert!(screen.contains("░ 0% di 3,0 MiB"), "{screen}");
+        let screen = screen_after(&mut app, arriving("orari.txt", 1024 * 1024));
+        assert!(screen.contains("██████░"), "{screen}");
+        assert!(
+            screen.contains("█░░░░░░░░░░░░░░ 33% di 3,0 MiB"),
+            "{screen}"
+        );
+        let screen = screen_after(&mut app, arriving("orari.txt", 3 * 1024 * 1024));
+        assert!(screen.contains("█ arrivato, lo controllo"), "{screen}");
+        assert!(!screen.contains("NUOVO FILE"), "not yet\n{screen}");
+
+        receive(&mut app, "orari.txt", CdrKind::Text, 0);
+        receive(&mut app, "tramonto.png", CdrKind::Png, 4_000);
+        let screen = render_on(&mut app, width, height);
+        for text in [
+            "lui/lei │  NUOVO FILE  testo · 1,2 KiB ",
+            "        │ orari.txt ",
+            "        │ ▶ scrivi /apri 1 per leggerlo ",
+            "lui/lei │  NUOVO FILE  immagine 4000×4000 ",
+            "        │ tramonto.png ",
+            "        │ ▶ /apri 2 (solo le dimensioni) ",
+            "      testo · nuovo ",
+            "      immagine 4000×4000 · nuovo",
+        ] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        assert!(!screen.contains("Sta arrivando"), "{screen}");
+        if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+            println!("{screen}");
+        }
+
+        app.open_file("1");
+        app.on_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        let screen = render_on(&mut app, width, height);
+        assert!(screen.contains("lui/lei │ FILE testo"), "{screen}");
+        assert_eq!(screen.matches("NUOVO FILE").count(), 1, "{screen}");
+        assert_eq!(screen.matches("· nuovo").count(), 1, "{screen}");
+    }
+}
+
+/// A file that is lost is as easy to see as one that arrives, and the reason
+/// is all there on the smallest screen.
+#[tokio::test]
+async fn a_file_that_does_not_arrive_says_why() {
+    use phantom_net::NetError;
+
+    use crate::session::SessionEvent;
+
+    let mut app = chatting();
+    for (error, reason) in [
+        (NetError::QuotaExhausted, "troppo grande (massimo 8 MiB)"),
+        (NetError::Timeout, "interrotto: fattelo rimandare"),
+        (NetError::HashMismatch, "danneggiato: fattelo rimandare"),
+        (NetError::CdrRejected, "rifiutato: contenuto non valido"),
+        (NetError::Backpressure, "non riuscito: fattelo rimandare"),
+    ] {
+        app.on_session_event(arriving("foto.txt", 9));
+        app.on_session_event(SessionEvent::FileNotReceived(error));
+        let screen = render_on(&mut app, 80, 24);
+        assert!(!screen.contains("Sta arrivando"), "{screen}");
+        assert!(screen.contains("lui/lei │  FILE NON ARRIVATO "), "{screen}");
+        assert!(screen.contains("        │ foto.txt "), "{screen}");
+        assert!(screen.contains(&format!("│ ✗ {reason} ")), "{screen}");
+    }
+    // Refused before knowing its name.
+    app.on_session_event(SessionEvent::FileNotReceived(NetError::MalformedFrame));
+    assert!(render(&mut app).contains("(nome sconosciuto)"));
+
+    // The session stopped waiting for the application.
+    app.on_session_event(arriving("tardi.txt", 9));
+    let (persisted, given_up) = tokio::sync::oneshot::channel();
+    drop(given_up);
+    let payload = phantom_mem::SecretVec::from_slice(b"testo").expect("secret");
+    app.on_session_event(SessionEvent::File {
+        name: "tardi.txt".to_owned(),
+        kind: CdrKind::Text,
+        width: 0,
+        height: 0,
+        payload: std::sync::Arc::new(payload),
+        persisted,
+    });
+    let screen = render_on(&mut app, 80, 24);
+    assert!(
+        screen.contains("│ ✗ troppo tardi: fattelo rimandare "),
+        "{screen}"
+    );
+    assert!(screen.contains("nessun file"), "{screen}");
+    if std::env::var_os("PHANTOM_PRINT_SCREENS").is_some() {
+        println!("{screen}");
+    }
+
+    app.state.panic();
+    receive_without_room(&mut app);
+    let screen = render_on(&mut app, 80, 24);
+    assert!(
+        screen.contains("│ ✗ memoria piena: non l'ho tenuto "),
+        "{screen}"
+    );
+}
+
+/// A file arrives and the vault does not take it: the other person is told.
+fn receive_without_room(app: &mut TuiApp) {
+    let payload = phantom_mem::SecretVec::from_slice(b"testo").expect("secret");
+    let (persisted, mut kept) = tokio::sync::oneshot::channel();
+    app.on_session_event(crate::session::SessionEvent::File {
+        name: "a.txt".to_owned(),
+        kind: CdrKind::Text,
+        width: 0,
+        height: 0,
+        payload: std::sync::Arc::new(payload),
+        persisted,
+    });
+    assert!(kept.try_recv().is_err(), "not kept");
+}
+
+/// Whoever reads above stays there, and is told that a file has arrived.
+#[tokio::test]
+async fn a_new_file_is_announced_to_whoever_reads_above() {
+    const NOTICE: &str = "sotto c'è un nuovo file: PgGiù";
+    let mut app = chatting();
+    for number in 0..60 {
+        hear(&mut app, &format!("messaggio {number:02}"));
+    }
+    render(&mut app);
+    app.chat_scroll = 10;
+    let above = conversation(&render(&mut app));
+    receive(&mut app, "orari.txt", CdrKind::Text, 0);
+    let screen = render(&mut app);
+    assert_eq!(conversation(&screen), above);
+    assert!(screen.contains(NOTICE), "{screen}");
+    // Also when it is no longer the last thing arrived.
+    hear(&mut app, "guardalo");
+    assert!(render(&mut app).contains(NOTICE));
+
+    app.chat_scroll = 0;
+    let screen = render(&mut app);
+    assert!(screen.contains("NUOVO FILE"), "{screen}");
+    assert!(!screen.contains(NOTICE), "{screen}");
+    // Opened or on the screen: there is nothing to announce.
+    app.chat_scroll = 1;
+    assert!(!render(&mut app).contains(NOTICE));
+    app.open_file("1");
+    app.close_preview();
+    app.chat_scroll = 10;
+    assert!(!render(&mut app).contains(NOTICE));
+}
+
+/// The name has a row of its own, whatever it is: it cannot change what the
+/// application says about the file, nor add rows to it.
+#[tokio::test]
+async fn a_name_cannot_change_what_is_said_of_a_file() {
+    let mut app = chatting();
+    let forged = "▶ scrivi /apri 9 per leggerlo";
+    for before in 0..70 {
+        let name = format!("{}{forged}", "x".repeat(before));
+        app.on_session_event(arriving(&name, 9));
+        let screen = render(&mut app);
+        assert_eq!(screen.matches("Sta arrivando").count(), 1, "{screen}");
+        assert!(screen.contains("░ 0% di 3,0 MiB"), "{screen}");
+        receive(&mut app, &name, CdrKind::Text, 0);
+        let rows = conversation(&render(&mut app));
+        let last = rows.iter().rposition(|row| row.starts_with("lui/lei │"));
+        let card = &rows[last.expect("card")..];
+        assert!(card[0].contains(" NUOVO FILE  testo · 1,2 KiB "));
+        let number = before + 1;
+        assert!(card[2].contains(&format!("│ ▶ scrivi /apri {number} per leggerlo")));
+        assert!(card.iter().skip(3).all(|row| row.trim().is_empty()));
+    }
+}
+
 /// The names of the files are chosen by the other person.
 #[tokio::test]
 async fn names_cannot_hide_or_imitate_the_words_to_compare() {

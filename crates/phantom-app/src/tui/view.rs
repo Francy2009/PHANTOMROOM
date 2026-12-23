@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear as ClearWidget, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
+use super::cards::{card_rows, incoming_rows, is_new, CARD_ROWS, INCOMING_ROWS};
 use super::rows::{drawn, end_of, one_row, RowIndex, Rows};
 use super::{
     gear_label, kind_label, CodeHint, Flow, MenuItem, Overlay, TuiApp, CODE_FIELDS, MENU,
@@ -28,11 +29,11 @@ use crate::observers::Severity;
 use phantom_crypto::multipath::PATHS;
 use phantom_wasm_cdr::CdrKind;
 
-const ACCENT: Color = Color::Cyan;
-const OK: Color = Color::Green;
+pub(super) const ACCENT: Color = Color::Cyan;
+pub(super) const OK: Color = Color::Green;
 const WARN: Color = Color::Yellow;
-const DANGER: Color = Color::Red;
-const DIM: Color = Color::DarkGray;
+pub(super) const DANGER: Color = Color::Red;
+pub(super) const DIM: Color = Color::DarkGray;
 
 /// Restores the terminal and clears the screen (also used before aborts).
 pub fn restore_terminal() {
@@ -835,11 +836,35 @@ fn chat_margin(line: &ChatLine, row: usize) -> Vec<Span<'static>> {
     }
 }
 
+/// Rows that a line of the conversation takes, `width` columns wide.
+fn rows_of(line: &ChatLine, width: usize) -> usize {
+    match line.file {
+        Some(_) => CARD_ROWS,
+        None => Rows::new(line.text(), width).count(),
+    }
+}
+
+/// The rows of a line of the conversation, `width` columns wide, without what
+/// is before them.
+fn line_rows(line: &ChatLine, files: &[FileEntry], width: usize) -> Vec<Line<'static>> {
+    if let Some(card) = line.file {
+        return card_rows(card, line.text(), files, width).into();
+    }
+    let style = match line.from {
+        ChatParty::System => Style::new().fg(DIM),
+        ChatParty::Local | ChatParty::Peer => Style::new(),
+    };
+    Rows::new(line.text(), width)
+        .map(|row| Line::from(Span::styled(drawn(&line.text()[row], width), style)))
+        .collect()
+}
+
 /// The rows of the conversation on a screen of `height` rows, with `below` of
 /// them left out at the bottom. Returns also how many are really left out: at
 /// the top there is nothing more to show.
 fn chat_rows(
     chat: &[ChatLine],
+    files: &[FileEntry],
     width: usize,
     height: usize,
     below: usize,
@@ -849,18 +874,21 @@ fn chat_rows(
     let mut to_skip = below;
     // From the newest: the older ones do not have to be split at all.
     for line in chat.iter().rev() {
-        let rows: Vec<_> = Rows::new(line.text(), width).collect();
+        if to_skip > 0 {
+            let rows = rows_of(line, width);
+            if rows <= to_skip {
+                to_skip -= rows;
+                continue;
+            }
+        }
+        let rows = line_rows(line, files, width);
         for (number, row) in rows.into_iter().enumerate().rev() {
             if to_skip > 0 {
                 to_skip -= 1;
                 continue;
             }
-            let style = match line.from {
-                ChatParty::System => Style::new().fg(DIM),
-                ChatParty::Local | ChatParty::Peer => Style::new(),
-            };
             let mut spans = chat_margin(line, number);
-            spans.push(Span::styled(drawn(&line.text()[row], width), style));
+            spans.extend(row.spans);
             lines.push(Line::from(spans));
             if lines.len() == height {
                 lines.reverse();
@@ -872,6 +900,7 @@ fn chat_rows(
         let total = below - to_skip + lines.len();
         return chat_rows(
             chat,
+            files,
             width + CHAT_MARGIN,
             height,
             total.saturating_sub(height),
@@ -885,19 +914,35 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
     let width = usize::from(area.width.saturating_sub(2));
     let height = usize::from(area.height.saturating_sub(2)).max(1);
     let chat = app.state.chat();
+    let files = app.state.files();
     // Whoever is reading above goes on reading there while messages arrive.
     let new = std::mem::take(&mut app.chat_below).min(chat.len());
     let mut below = app.chat_scroll;
+    let rows = |line: &ChatLine| rows_of(line, width.saturating_sub(CHAT_MARGIN).max(1));
     if below > 0 {
-        let width = width.saturating_sub(CHAT_MARGIN);
-        let rows = |line: &ChatLine| Rows::new(line.text(), width).count();
         below += chat[chat.len() - new..].iter().map(rows).sum::<usize>();
     }
-    let (lines, below) = chat_rows(chat, width, height, below);
+    let (lines, below) = chat_rows(chat, files, width, height, below);
     app.chat_scroll = below;
+    let mut left = below;
+    let new_file_below = files.iter().any(FileEntry::is_new)
+        && chat
+            .iter()
+            .rev()
+            .take_while(|line| {
+                let is_below = left > 0;
+                left = left.saturating_sub(rows(line));
+                is_below
+            })
+            .any(|line| line.file.is_some_and(|card| is_new(card, files)));
 
     let mut block = panel("Conversazione cifrata");
-    if below > 0 {
+    if new_file_below {
+        block = block.title_bottom(Line::from(Span::styled(
+            " ▼ sotto c'è un nuovo file: PgGiù ",
+            Style::new().fg(Color::Black).bg(OK).bold(),
+        )));
+    } else if below > 0 {
         block = block.title_bottom(Line::from(Span::styled(
             " ▼ sotto c'è altro: PgGiù ",
             Style::new().fg(WARN),
@@ -914,9 +959,18 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
 fn draw_chat(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
     let [main, side] =
         Layout::horizontal([Constraint::Min(30), Constraint::Length(34)]).areas(area);
-    let [messages, input] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(main);
+    let arriving = app.state().incoming().map_or(0, |_| INCOMING_ROWS);
+    let [messages, incoming, input] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(arriving as u16),
+        Constraint::Length(3),
+    ])
+    .areas(main);
     draw_conversation(frame, messages, app);
+    if let Some(file) = app.state().incoming() {
+        let rows = incoming_rows(file, spinner(app), incoming.width.into());
+        frame.render_widget(Paragraph::new(rows.to_vec()), incoming);
+    }
 
     let typed = app.state().chat_input();
     let content = if typed.is_empty() {
@@ -1004,7 +1058,11 @@ fn file_lines(files: &[FileEntry], width: usize, height: usize) -> Vec<Line<'sta
         spans.push(Span::raw(one_row(&file.name, width.saturating_sub(used))));
         lines.push(Line::from(spans));
         let kind = kind_label(file.kind, file.width, file.height);
-        lines.push(Line::from(Span::styled(format!("      {kind}"), dim)));
+        let mut about = vec![Span::styled(format!("      {kind}"), dim)];
+        if file.is_new() {
+            about.push(Span::styled(" · nuovo", Style::new().fg(OK).bold()));
+        }
+        lines.push(Line::from(about));
     }
     lines
 }

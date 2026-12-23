@@ -8,7 +8,7 @@ use std::sync::Arc;
 use phantom_crypto::handshake::SasCode;
 use phantom_crypto::RoomCode;
 use phantom_mem::{RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES};
-use phantom_net::MetronomeGear;
+use phantom_net::{IncomingFile, MetronomeGear};
 use phantom_wasm_cdr::CdrKind;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -140,15 +140,26 @@ impl Outgoing {
     }
 }
 
+/// What became of a file of the other person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCard {
+    /// It is among the files, with this vault identifier.
+    Kept(u64),
+    /// It did not arrive, for this reason.
+    Missed(&'static str),
+}
+
 /// Ephemeral chat line.
 #[derive(Debug)]
 pub struct ChatLine {
     /// Author.
     pub from: ChatParty,
-    /// Zeroizing text.
+    /// Zeroizing text. For a file of the other person, its name.
     pub text: Zeroizing<String>,
     /// Present on what this side sent.
     pub outgoing: Option<Outgoing>,
+    /// Present on a file of the other person.
+    pub file: Option<FileCard>,
 }
 
 impl ChatLine {
@@ -159,6 +170,7 @@ impl ChatLine {
             from,
             text: Zeroizing::new(text.into()),
             outgoing: None,
+            file: None,
         }
     }
 
@@ -182,8 +194,20 @@ pub struct FileEntry {
     pub width: u32,
     /// Image height (0 for text).
     pub height: u32,
+    /// Bytes kept: the text, or the pixels of an image.
+    pub size: usize,
     /// Present on what this side sent.
     pub outgoing: Option<Outgoing>,
+    /// It has been looked at.
+    pub opened: bool,
+}
+
+impl FileEntry {
+    /// It comes from the other person, and nobody has looked at it yet.
+    #[must_use]
+    pub const fn is_new(&self) -> bool {
+        self.outgoing.is_none() && !self.opened
+    }
 }
 
 /// Decrypted, focus-locked preview buffer.
@@ -263,6 +287,7 @@ pub struct AppState {
     chat: Vec<ChatLine>,
     chat_input: Typed,
     files: Vec<FileEntry>,
+    incoming: Option<IncomingFile>,
     next_file_id: u64,
     vault: RamVault,
     preview: Option<PreviewBuffer>,
@@ -288,6 +313,7 @@ impl AppState {
             chat: Vec::new(),
             chat_input: Typed::new(MAX_CHAT_BYTES),
             files: Vec::new(),
+            incoming: None,
             next_file_id: 1,
             vault: RamVault::new(DEFAULT_VAULT_QUOTA_BYTES)?,
             preview: None,
@@ -480,6 +506,25 @@ impl AppState {
         self.chat.push(ChatLine::new(from, text));
     }
 
+    /// Appends what became of the other person's file called `name`.
+    pub fn add_file_card(&mut self, name: String, card: FileCard) {
+        self.add_chat(ChatParty::Peer, name);
+        if let Some(line) = self.chat.last_mut() {
+            line.file = Some(card);
+        }
+    }
+
+    /// The file of the other person that is arriving.
+    #[must_use]
+    pub const fn incoming(&self) -> Option<&IncomingFile> {
+        self.incoming.as_ref()
+    }
+
+    /// Changes the file that is arriving. Returns what was known of it before.
+    pub fn set_incoming(&mut self, file: Option<IncomingFile>) -> Option<IncomingFile> {
+        std::mem::replace(&mut self.incoming, file)
+    }
+
     /// Stored files.
     #[must_use]
     pub fn files(&self) -> &[FileEntry] {
@@ -504,7 +549,9 @@ impl AppState {
             kind,
             width,
             height,
+            size: payload.len(),
             outgoing: None,
+            opened: false,
         });
         Ok(id)
     }
@@ -524,7 +571,7 @@ impl AppState {
 
     /// Opens a focus-locked preview for a stored file.
     pub fn open_file_preview(&mut self, id: u64) {
-        let Some(entry) = self.files.iter().find(|file| file.id == id) else {
+        let Some(entry) = self.files.iter_mut().find(|file| file.id == id) else {
             return;
         };
         let (kind, width, height) = (entry.kind, entry.width, entry.height);
@@ -532,6 +579,7 @@ impl AppState {
             Ok(view) => {
                 self.preview = Some(PreviewBuffer::new(id, kind, width, height, view));
                 self.preview_wiped = false;
+                entry.opened = true;
             }
             Err(_) => self.add_chat(ChatParty::System, "Non riesco ad aprire il file."),
         }
@@ -641,6 +689,9 @@ impl AppState {
             file.name.zeroize();
         }
         self.files.clear();
+        if let Some(mut file) = self.incoming.take() {
+            file.name.zeroize();
+        }
         self.preview = None;
         self.preview_wiped = true;
         self.sas = None;
@@ -688,6 +739,12 @@ mod tests {
         state
             .set_sas(SasCode::new([0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6]).expect("valid test SAS"));
         state.add_chat(ChatParty::Local, "secret line");
+        state.set_incoming(Some(IncomingFile {
+            name: "secret.txt".to_owned(),
+            kind: CdrKind::Text,
+            size: 2,
+            received: 1,
+        }));
 
         state.reset_room();
 
@@ -695,6 +752,7 @@ mod tests {
         assert!(state.room_code().is_none());
         assert!(state.sas().is_none());
         assert!(state.chat().is_empty());
+        assert!(state.incoming().is_none());
         assert!(state.join_input().is_empty());
         assert!(!state.session_active());
     }
