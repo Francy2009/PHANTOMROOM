@@ -6,3 +6,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # One pull request for all of them: each one runs every check again.
+    groups:
+      actions:
+        patterns: ["*"]
