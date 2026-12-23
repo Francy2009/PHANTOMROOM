@@ -150,6 +150,32 @@ pub struct ReceivedFile {
     pub hash: [u8; 32],
 }
 
+/// A file that is arriving, as the other person describes it: nothing of this
+/// has been checked yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingFile {
+    /// Sanitised base name.
+    pub name: String,
+    /// Content class.
+    pub kind: CdrKind,
+    /// Size of all of it, in bytes.
+    pub size: usize,
+    /// What has already arrived, in bytes.
+    pub received: usize,
+}
+
+impl IncomingFile {
+    /// How much has arrived, out of a hundred. Only a file that is all here
+    /// has a hundred.
+    #[must_use]
+    pub fn percent(&self) -> u8 {
+        (self.received as u64 * 100)
+            .checked_div(self.size as u64)
+            .and_then(|percent| u8::try_from(percent).ok())
+            .map_or(100, |percent| percent.min(100))
+    }
+}
+
 /// File transfer manager.
 pub struct FileTransfer;
 
@@ -281,6 +307,7 @@ impl FileTransfer {
                     .map(|vault| vault.can_fit(size))
                     .unwrap_or(false)
             },
+            |_| {},
             &mut deferred,
         )
         .await?;
@@ -317,6 +344,8 @@ impl FileTransfer {
     /// Receives a file and returns its sanitised payload instead of storing it.
     ///
     /// `first` may carry a `FILE_OFFER` cell already read by the caller.
+    /// `progress` is told about the file when it is offered, and then each time
+    /// that another hundredth of it has arrived.
     /// Non-file cells are pushed to `deferred` for later dispatch. The caller
     /// must send the completion acknowledgement after persisting the payload.
     /// If this fails, the other person has already been told.
@@ -325,6 +354,7 @@ impl FileTransfer {
         receiver: &mut TunnelReceiver,
         first: Option<RatchetCell>,
         can_fit: F,
+        progress: impl FnMut(&IncomingFile),
         deferred: &mut VecDeque<RatchetCell>,
     ) -> Result<(ReceivedFile, SecretVec), NetError>
     where
@@ -332,7 +362,8 @@ impl FileTransfer {
     {
         let offer = read_offer(sender, receiver, first, deferred).await?;
         let transfer = offer.stream_id;
-        let received = Self::receive_contents(sender, receiver, &offer, can_fit, deferred).await;
+        let received =
+            Self::receive_contents(sender, receiver, &offer, can_fit, progress, deferred).await;
         match &received {
             Ok(_) | Err(NetError::Closed) => {}
             Err(_) => Self::reject(sender, transfer).await?,
@@ -345,10 +376,18 @@ impl FileTransfer {
         receiver: &mut TunnelReceiver,
         offer: &RatchetCell,
         can_fit: impl FnOnce(usize) -> bool,
+        mut progress: impl FnMut(&IncomingFile),
         deferred: &mut VecDeque<RatchetCell>,
     ) -> Result<(ReceivedFile, SecretVec), NetError> {
         let transfer = offer.stream_id;
         let (offer, kind, size) = FileOffer::decode(&offer.payload)?;
+        let mut incoming = IncomingFile {
+            name: clean_name(&offer.name),
+            kind,
+            size,
+            received: 0,
+        };
+        progress(&incoming);
         if size > MAX_FILE_BYTES || !can_fit(size) {
             return Err(NetError::QuotaExhausted);
         }
@@ -364,6 +403,11 @@ impl FileTransfer {
                         return Err(NetError::MalformedFrame);
                     }
                     data.extend_from_slice(&cell.payload);
+                    let before = incoming.percent();
+                    incoming.received = data.len();
+                    if incoming.percent() != before {
+                        progress(&incoming);
+                    }
                 }
                 CELL_FILE_COMPLETE if is_current && cell.payload.is_empty() => break,
                 CELL_FILE_ACCEPT | CELL_FILE_REJECT | CELL_FILE_COMPLETE if is_current => {
@@ -388,7 +432,7 @@ impl FileTransfer {
             ReceivedFile {
                 transfer,
                 id: 0,
-                name: clean_name(&offer.name),
+                name: incoming.name,
                 kind,
                 width: output.width,
                 height: output.height,
@@ -607,6 +651,7 @@ mod tests {
                 &mut responder_receiver,
                 None,
                 |_| true,
+                |_| {},
                 &mut deferred,
             )
         );
@@ -776,6 +821,7 @@ mod tests {
                 &mut remote_receiver,
                 None,
                 |_| true,
+                |_| {},
                 &mut deferred,
             );
             received.await.expect("received")
@@ -840,6 +886,7 @@ mod tests {
                 &mut remote_receiver,
                 None,
                 |_| true,
+                |_| {},
                 &mut VecDeque::new(),
             )
             .await;
@@ -1063,6 +1110,7 @@ mod tests {
                 &mut remote_receiver,
                 None,
                 |_| true,
+                |_| {},
                 &mut deferred,
             )
         );

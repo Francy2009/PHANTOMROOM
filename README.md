@@ -47,13 +47,14 @@ exchange. The app writes nothing on the disk, and at the end it wipes the
 conversation from the memory.
 
 <p align="center">
-  <img src="docs/images/conversation.gif" width="860" alt="Two computers in turn. The first goes online and gets a code, the second types it, both show the same six words, then they exchange messages, a text file and a picture. At the end F12 empties both screens.">
+  <img src="docs/images/conversation.gif" width="860" alt="Two computers in turn. The first goes online and gets a code, the second types it, both show the same six words, then they exchange messages, a text file and a picture: a bar fills up while the picture arrives, and what has arrived has a green label. At the end F12 empties both screens.">
 </p>
 
-*A real conversation between two copies of version 4.0.0, recorded inside one
-computer. Here they use the private Tor network of the tests instead of the public
-one, and a simulated USB bus. The waits are cut. The app speaks Italian: the bar
-above it says in English what is happening.*
+*A real conversation between two copies of the program, built from the code that
+came after version 4.0.0 and recorded inside one computer. Here they use the
+private Tor network of the tests instead of the public one, and a simulated USB
+bus. The waits are cut. The app speaks Italian: the bar above it says in English
+what is happening.*
 
 ---
 
@@ -114,7 +115,7 @@ do not do it through the chat that you are about to open.
 
 **4. Write.** Type and press Enter.
 
-<p align="center"><img src="docs/images/chat.png" width="860" alt="The conversation on computer A: messages with two ticks, a received text file, a picture that was sent, the fingerprint of the conversation, and on the right the room with the list of the files."></p>
+<p align="center"><img src="docs/images/chat.png" width="860" alt="The conversation on computer A: messages with two ticks, a text file that was received and opened, a picture that was sent, the fingerprint of the conversation, and on the right the room with the list of the files."></p>
 
 | Write or press | What happens |
 | --- | --- |
@@ -153,6 +154,8 @@ sent and received, but not looked at.
 
 What else to know about files:
 
+- While a file arrives, a bar shows how much is missing. Then it has a green label, `NUOVO FILE`, until
+  you open it, or a red one that says why it did not arrive. Version 4.0.0 only shows a grey line.
 - Before a picture leaves, its position, date, camera and other hidden data are taken out. The name of
   the file is sent.
 - Pictures can have about 4 million pixels at most (2 million for a progressive JPEG), and 4096 on

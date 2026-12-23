@@ -31,8 +31,8 @@ use phantom_mem::SecretVec;
 use phantom_net::multipath::{negotiate, open_as_host, open_as_joiner, OPEN_TIMEOUT};
 use phantom_net::{
     onion_address_from_seed, ArtiTorProvider, BoxedPath, DecoyPeerActor, FileTransfer,
-    IsochronousTunnel, MetronomeGear, MultipathTunnel, NetError, PathAcceptor, PathDialer,
-    PathStatus, TunnelConfig, TunnelEnd, TunnelReceiver, TunnelRole, TunnelSender,
+    IncomingFile, IsochronousTunnel, MetronomeGear, MultipathTunnel, NetError, PathAcceptor,
+    PathDialer, PathStatus, TunnelConfig, TunnelEnd, TunnelReceiver, TunnelRole, TunnelSender,
     FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
 };
 use phantom_wasm_cdr::CdrKind;
@@ -94,6 +94,12 @@ pub enum SessionEvent {
         /// Why.
         reason: FileFailure,
     },
+    /// A file of the other person is arriving: told when it is offered, and
+    /// again as it goes on. The end is [`SessionEvent::File`] or
+    /// [`SessionEvent::FileNotReceived`].
+    FileIncoming(IncomingFile),
+    /// The file that was arriving is lost, or was refused by this side.
+    FileNotReceived(NetError),
     /// Remote file received, verified and CDR-sanitised.
     File {
         /// Sanitised base name.
@@ -1417,6 +1423,10 @@ async fn handle_file_offer(
         receiver,
         Some(cell),
         |size| size <= MAX_FILE_BYTES,
+        |incoming| {
+            // One step less is not seen, and the file must not wait.
+            let _ = event_tx.try_send(SessionEvent::FileIncoming(incoming.clone()));
+        },
         deferred,
     )
     .await;
@@ -1424,9 +1434,7 @@ async fn handle_file_offer(
         Ok(received) => received,
         Err(NetError::Closed) => return,
         Err(error) => {
-            let _ = event_tx
-                .send(SessionEvent::Notice(format!("File non ricevuto: {error}.")))
-                .await;
+            let _ = event_tx.send(SessionEvent::FileNotReceived(error)).await;
             return;
         }
     };

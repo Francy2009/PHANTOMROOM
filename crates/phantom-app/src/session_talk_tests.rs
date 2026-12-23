@@ -29,6 +29,9 @@ struct Peer {
     stores: bool,
     silent: bool,
     files: Vec<(String, CdrKind, Arc<SecretVec>)>,
+    /// What was said of each file while it was arriving.
+    incoming: Vec<(String, u8)>,
+    not_received: Vec<NetError>,
     panicked: bool,
     /// Order of the SAS-related events (`duress` / `confirm`).
     sas_events: Vec<&'static str>,
@@ -52,6 +55,8 @@ impl Peer {
             stores: true,
             silent: false,
             files: Vec::new(),
+            incoming: Vec::new(),
+            not_received: Vec::new(),
             panicked: false,
             sas_events: Vec::new(),
         }
@@ -86,6 +91,11 @@ impl Peer {
             SessionEvent::FileDelivered(id) => self.file_delivered.push(id),
             SessionEvent::FileNotDelivered { id, reason } => self.file_failed.push((id, reason)),
             SessionEvent::Silence(now) => self.silent = now,
+            SessionEvent::FileIncoming(file) => {
+                let percent = file.percent();
+                self.incoming.push((file.name, percent));
+            }
+            SessionEvent::FileNotReceived(error) => self.not_received.push(error),
             SessionEvent::File {
                 name,
                 kind,
@@ -419,6 +429,16 @@ async fn talking_goes_on_while_a_file_travels() {
     );
     assert_eq!(host_events.file_delivered, [file]);
     assert_eq!(joiner_events.files[0].2.as_slice(), text.as_bytes());
+    // Who receives has seen it arrive, without a word more than needed.
+    let steps: Vec<u8> = joiner_events.incoming.iter().map(|step| step.1).collect();
+    assert_eq!((steps.first(), steps.last()), (Some(&0), Some(&100)));
+    assert!(steps.is_sorted_by(|before, after| before < after));
+    assert!(steps.len() > 10, "{steps:?}");
+    assert!(joiner_events.incoming.iter().all(|s| s.0 == "lungo.txt"));
+    assert!(
+        host_events.incoming.is_empty(),
+        "nothing arrives to who sends"
+    );
     assert_eq!(host_events.fingerprint, joiner_events.fingerprint);
 }
 
@@ -442,6 +462,11 @@ async fn a_file_that_is_not_kept_is_not_delivered() {
     let refused = FileFailure::Refused;
     assert_eq!(host_events.file_failed, [(full, refused), (fake, refused)]);
     assert!(started.elapsed() < Duration::from_secs(10), "said at once");
+    // Of the first one the app itself knows that there is no room.
+    assert!(matches!(
+        joiner_events.not_received[..],
+        [NetError::CdrRejected]
+    ));
 
     joiner_events.stores = true;
     let kept = send("c.txt", CdrKind::Text, b"testo");
