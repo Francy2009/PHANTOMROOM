@@ -178,6 +178,8 @@ What somebody can do to the program or to who uses it:
   multiplication has no data-dependent branches.
 - What the app says is in Italian everywhere, errors included, and says why a
   conversation ended.
+- Releases are signed with Cosign only while the repository is public: a signature
+  writes its name in a public register for ever.
 
 ## [3.0.5] — 2026-11-25
 

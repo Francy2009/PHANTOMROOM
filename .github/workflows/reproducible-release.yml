@@ -129,11 +129,16 @@ jobs:
       - name: Verify release checksum
         run: sha256sum --check target/release/phantom.sha256
 
+      # A signature writes the names of the account and of the repository, and
+      # the commit, in a public register, for ever. A private repository must
+      # not end up there: its releases carry only the checksum.
       # sigstore/cosign-installer v3
       - name: Install Cosign
+        if: ${{ !github.event.repository.private }}
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac
 
       - name: Sign release binary
+        if: ${{ !github.event.repository.private }}
         run: |
           cosign sign-blob --yes \
             --bundle target/release/phantom.sigstore.json \
@@ -141,17 +146,21 @@ jobs:
 
       # Release assets do not consume the Actions artifact quota, so the
       # release is the primary delivery channel: pushing a `v*` tag publishes
-      # a downloadable, Cosign-signed binary.
+      # a downloadable binary, signed if the repository is public.
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           asset="phantom-${GITHUB_REF_NAME#v}-x86_64-linux"
           cp target/release/phantom "$asset"
-          cp target/release/phantom.sigstore.json "$asset.sigstore.json"
           cp target/release/NOTICES.txt "$asset.NOTICES.txt"
           # Keep the checksum file consistent with the renamed asset.
           sha256sum "$asset" > "$asset.sha256"
+          files=("$asset" "$asset.sha256" "$asset.NOTICES.txt")
+          if [ -f target/release/phantom.sigstore.json ]; then
+            cp target/release/phantom.sigstore.json "$asset.sigstore.json"
+            files+=("$asset.sigstore.json")
+          fi
 
           # Whoever downloads reads this first. The list of what changed follows.
           cat > notes.md <<'NOTES'
@@ -168,8 +177,7 @@ jobs:
             || gh release create "$GITHUB_REF_NAME" \
                  --title "PHANTOMROOM ${GITHUB_REF_NAME}" \
                  --notes "$(cat notes.md)" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" \
-            "$asset" "$asset.sha256" "$asset.sigstore.json" "$asset.NOTICES.txt" --clobber
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           # Re-created tags leave the release as a draft; publishing is
           # idempotent, so always assert the release is public.
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
