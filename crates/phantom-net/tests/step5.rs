@@ -248,16 +248,19 @@ async fn decoy_session_is_protocol_indistinguishable() {
         .expect("chat cell");
     assert_eq!(chat.cell_type, CELL_CHAT_MSG);
 
+    // Only against a wait without end. The sandbox that cleans a document is
+    // slow without optimisations: 5 seconds were not always enough on GitHub.
+    let document_limit = Duration::from_secs(30);
     let vault = Arc::new(Mutex::new(RamVault::new(1 << 20).expect("vault")));
     let first = tokio::time::timeout(
-        Duration::from_secs(5),
+        document_limit,
         FileTransfer::receive(&client_sender, &mut client_receiver, &vault, 1),
     )
     .await
     .expect("doc1 timeout")
     .expect("doc1");
     let second = tokio::time::timeout(
-        Duration::from_secs(5),
+        document_limit,
         FileTransfer::receive(&client_sender, &mut client_receiver, &vault, 2),
     )
     .await

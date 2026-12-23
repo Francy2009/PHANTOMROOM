@@ -319,7 +319,7 @@ names of the account and of the repository, and the commit, in a public register
 those made while it is private have only the checksum, and no `.sigstore.json` file: leave out
 that download and `cosign`.
 
-With the number of the release in place of `X.Y.Z`:
+With the number of the release in place of `X.Y.Z`, and Cosign 3 or newer:
 
 ```bash
 version=X.Y.Z
