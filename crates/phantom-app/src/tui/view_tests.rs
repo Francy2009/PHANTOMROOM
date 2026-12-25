@@ -747,3 +747,94 @@ async fn the_help_fits_its_window() {
         println!("{screen}");
     }
 }
+
+/// Runs the test `name` alone, in a process of its own that may lock at most
+/// `kib` KiB of memory: the others use some of it too.
+#[cfg(target_os = "linux")]
+fn alone(name: &str, kib: &str) {
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, inner)| inner);
+    let output = std::process::Command::new("sh")
+        .args(["-c", "ulimit -l \"$ALONE\"; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().expect("test program"))
+        .args(["--exact", "--test-threads=1", "--nocapture"])
+        .arg(format!("{module}::{name}"))
+        .env("ALONE", kib)
+        .output()
+        .expect("child");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}{errors}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// Whoever copies the memory of the computer finds at most what is on the
+/// screen, not what was said before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_left_the_screen_is_only_in_secret_memory() {
+    use crate::memory_search::{copies, Wanted};
+    use phantom_mem::{MemorySecurityTier, SecretVec};
+
+    if std::env::var_os("ALONE").is_none() {
+        alone("what_left_the_screen_is_only_in_secret_memory", "8192");
+        return;
+    }
+    let mut app = chatting();
+    let best = SecretVec::new(1).expect("memory").tier();
+    assert_eq!(
+        app.state().text_is_protected(),
+        best == MemorySecurityTier::SecretMemfd
+    );
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let mut wanted = Vec::new();
+    let secret = || zeroize::Zeroizing::new(format!("ci vediamo {:032x}", rand::random::<u128>()));
+
+    let heard = secret();
+    wanted.push(Wanted::new(
+        "a message of the other person",
+        heard.as_bytes(),
+    ));
+    hear(&mut app, &heard);
+    drop(heard);
+    let sent = secret();
+    wanted.push(Wanted::new("a message of mine", sent.as_bytes()));
+    assert!(app.state.chat_input_mut().push(&sent));
+    drop(sent);
+    terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+    app.state.send_chat(1);
+    terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+    for number in 0..40 {
+        hear(&mut app, &format!("riga {number}"));
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+    }
+    // It is still there for who scrolls up.
+    assert_eq!(app.state().chat().len(), 42);
+    let found = copies(&wanted);
+    if app.state().text_is_protected() {
+        assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");
+    } else {
+        // Nothing to hide them in: this also shows that the search works.
+        assert!(found.iter().all(|(_, copies)| *copies == 1), "{found:?}");
+    }
+    app.state.panic();
+    let found = copies(&wanted);
+    assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");
+}
+
+/// Without that memory everything works, and the home page says it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn weaker_memory_is_said_and_works() {
+    if std::env::var_os("ALONE").is_none() {
+        alone("weaker_memory_is_said_and_works", "0");
+        return;
+    }
+    let mut app = TuiApp::new(None, false).expect("app");
+    // The administrator may lock memory whatever the limit is.
+    let is_said = render_on(&mut app, 80, 24).contains("Manca la memoria protetta");
+    assert_eq!(is_said, !app.state().text_is_protected());
+    let mut app = chatting();
+    hear(&mut app, "ciao");
+    assert!(render(&mut app).contains("ciao"));
+}

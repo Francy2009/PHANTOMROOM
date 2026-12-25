@@ -352,8 +352,11 @@ async fn hidden_duress_key_confirms_like_a_normal_key() {
     let before = app.state().chat().len();
     type_text(&mut app, "/ok");
     app.on_event(&key(KeyCode::Enter));
-    let added: Vec<_> = app.state().chat()[before..]
+    let added: Vec<_> = app
+        .state()
+        .chat()
         .iter()
+        .skip(before)
         .map(|line| line.text().to_owned())
         .collect();
     assert_eq!(added, ["✓"]);
@@ -529,7 +532,7 @@ fn said(app: &TuiApp, text: &str) -> usize {
     app.state()
         .chat()
         .iter()
-        .filter(|line| line.text.contains(text))
+        .filter(|line| line.text().contains(text))
         .count()
 }
 
@@ -744,6 +747,7 @@ async fn a_message_that_does_not_fit_is_never_lost() {
 
     app.on_event(&key(KeyCode::Enter));
     assert_eq!(app.state().chat_input(), "");
-    assert_eq!(app.state().chat()[0].text().len(), MAX_CHAT_BYTES);
+    let first = app.state().chat().iter().next().expect("a line");
+    assert_eq!(first.text().len(), MAX_CHAT_BYTES);
     assert_eq!(deliveries(&app), [Delivery::Travelling]);
 }

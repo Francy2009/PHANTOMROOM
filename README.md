@@ -439,14 +439,16 @@ For serious dangers use **Tails, Qubes OS or Whonix**, and tools that profession
 - **What the terminal keeps.** It is another program: it draws what you read, may use the graphics card, and may keep
   a history of its own. What you select and copy goes through it and through the clipboard of the system. The app
   never touches the clipboard.
-- **The RAM, while the program is open.** Received files are kept encrypted there. On Linux 6.5 or newer their key is
-  in memory that not even a debugger can read (`memfd_secret`). The keys of the conversation, what is on the
-  screen, the last things typed and the last text pasted are in ordinary memory until something takes their place or
-  the program ends. If the system stops the program at once (`kill -9`, no memory left, an access to memory that is
+- **The RAM, while the program is open.** On Linux 6.5 or newer the messages, what you are typing and the key of the
+  received files, which are encrypted, are in memory that the usual tools cannot copy, not even for the
+  administrator (`memfd_secret`); if the system does not grant it, the home page says so. It is no obstacle for an
+  administrator who takes control of the program. The keys of the conversation, the names of the files, what is on
+  the screen, the last keys pressed and the last text pasted are in ordinary memory until something takes their
+  place or the program ends. If the system stops the program at once (`kill -9`, no memory left, an access to memory that is
   not its own), that memory stays as it is, and the Tor data stays in `/dev/shm` until the computer is turned off.
   That data says which relays were used. It holds no messages and no keys.
-- **A swap area on the disk.** When the system runs short of memory it may copy there what is in RAM, messages
-  included, and it stays there after the program has closed. The home page says when this can happen, and
+- **A swap area on the disk.** When the system runs short of memory it may copy there what is in ordinary RAM, such as
+  the keys and what is on the screen, and it stays there after the program has closed. The home page says when this can happen, and
   `--require-locked-secrets` then refuses to start. One of these should prevent it:
   - `sudo swapoff -a` before starting the program (until the next reboot);
   - `sudo setcap cap_ipc_lock=ep phantom`, once: the program then locks everything it uses in RAM;
