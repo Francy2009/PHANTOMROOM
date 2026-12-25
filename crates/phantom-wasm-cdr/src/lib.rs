@@ -11,6 +11,9 @@
 //! guest wire buffers, the host output wire copy and the final payload; it is
 //! not a process RSS limit.
 //!
+//! The documents that a person sends (PDF, DOCX) go through the same sandbox,
+//! which takes out their text: see [`CdrEngine::document_text`].
+//!
 //! Sensitive guest wire buffers and host-owned CDR byte buffers are zeroizing.
 //! All accessible guest linear memory is wiped before the `Store` and
 //! `Instance` are dropped, including on error paths. The sanitised output is
@@ -26,8 +29,9 @@ pub mod engine;
 mod metadata;
 
 pub use cdr::{
-    CdrError, CdrKind, FUEL_BUDGET, MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES,
-    MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
+    CdrError, CdrKind, DocumentKind, DOCUMENT_FUEL_BUDGET, FUEL_BUDGET,
+    MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_HOST_WORKING_SET_BYTES, MAX_IMAGE_DIMENSION,
+    MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
 pub use engine::{CdrEngine, CdrOutput};
 pub use metadata::strip_metadata;

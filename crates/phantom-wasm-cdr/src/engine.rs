@@ -9,8 +9,8 @@ use wasmi::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cdr::{
-    CdrError, CdrKind, FUEL_BUDGET, MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_IMAGE_DIMENSION,
-    MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
+    CdrError, CdrKind, DocumentKind, DOCUMENT_FUEL_BUDGET, FUEL_BUDGET,
+    MAX_GUEST_LINEAR_MEMORY_BYTES, MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
 };
 use crate::limits::{HostBuffer, HostWorkingSet, WorkingSetReservation, GUEST_RESULT_HEADER_LEN};
 
@@ -62,15 +62,56 @@ impl CdrEngine {
     /// The interpreter runs on a dedicated large-stack thread so the host's
     /// test/runtime stack cannot be exhausted by deeply nested decoders.
     pub fn sanitize(input: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(HOST_STACK_BYTES)
-                .spawn_scoped(scope, || sanitize_inner(input, kind))
-                .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?
-                .join()
-                .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?
+        on_a_large_stack(|| {
+            let run = Run {
+                code: kind.code(),
+                label: kind.label(),
+                output: kind,
+                fuel: FUEL_BUDGET,
+            };
+            sanitize_inner(input, run)
         })
     }
+
+    /// Takes the text out of a document, in a sandbox like that of
+    /// [`Self::sanitize`]. The text is empty if the document has none.
+    pub fn document_text(input: &[u8], kind: DocumentKind) -> Result<CdrOutput, CdrError> {
+        on_a_large_stack(|| {
+            let run = Run {
+                code: kind.code(),
+                label: kind.label(),
+                output: CdrKind::Text,
+                fuel: DOCUMENT_FUEL_BUDGET,
+            };
+            sanitize_inner(input, run)
+        })
+    }
+}
+
+/// What the guest is asked for.
+#[derive(Clone, Copy)]
+struct Run {
+    /// Guest ABI discriminator.
+    code: u32,
+    /// Name of what goes in, for the errors.
+    label: &'static str,
+    /// Class of what comes out.
+    output: CdrKind,
+    /// How long it may take.
+    fuel: u64,
+}
+
+fn on_a_large_stack(
+    run: impl FnOnce() -> Result<CdrOutput, CdrError> + Send,
+) -> Result<CdrOutput, CdrError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(HOST_STACK_BYTES)
+            .spawn_scoped(scope, run)
+            .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?
+            .join()
+            .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?
+    })
 }
 
 /// Host-owned input copy tied to its working-set reservation.
@@ -184,9 +225,9 @@ fn verify_guest_memory(memory: Memory, store: &Store<StoreLimits>) -> Result<(),
     Ok(())
 }
 
-fn sanitize_inner(input: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
+fn sanitize_inner(input: &[u8], run: Run) -> Result<CdrOutput, CdrError> {
     if input.is_empty() {
-        return Err(CdrError::Malformed(kind.label()));
+        return Err(CdrError::Malformed(run.label));
     }
     if input.len() > MAX_INPUT_BYTES {
         return Err(CdrError::InputTooLarge);
@@ -194,13 +235,13 @@ fn sanitize_inner(input: &[u8], kind: CdrKind) -> Result<CdrOutput, CdrError> {
 
     let working_set = HostWorkingSet::new();
     let input = HostInput::new(input, &working_set)?;
-    let output = run_guest(input, kind, &working_set)?;
-    parse_output(&output.bytes, kind, &working_set)
+    let output = run_guest(input, run, &working_set)?;
+    parse_output(&output.bytes, run.output, &working_set)
 }
 
 fn run_guest(
     input: HostInput,
-    kind: CdrKind,
+    run: Run,
     working_set: &HostWorkingSet,
 ) -> Result<HostOutputWire, CdrError> {
     let (engine, module) = interpreter()?;
@@ -211,7 +252,7 @@ fn run_guest(
     let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
     store
-        .set_fuel(FUEL_BUDGET)
+        .set_fuel(run.fuel)
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
 
     let linker = Linker::new(engine);
@@ -274,12 +315,12 @@ fn run_guest(
     drop(input);
 
     let produced = process
-        .call(wipe.store_mut(), kind.code())
+        .call(wipe.store_mut(), run.code)
         .map_err(|_| CdrError::SandboxTrapOrQuotaExceeded)?;
     // A successful guest call consumes and drops its input even on a decode error.
     wipe.input_wire = None;
     if produced == u32::MAX {
-        return Err(CdrError::Malformed(kind.label()));
+        return Err(CdrError::Malformed(run.label));
     }
 
     let pointer = output_ptr

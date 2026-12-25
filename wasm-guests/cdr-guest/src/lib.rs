@@ -13,6 +13,10 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod docx;
+mod pdf;
+mod zip;
+
 use std::sync::{Mutex, MutexGuard};
 
 use zeroize::Zeroizing;
@@ -21,10 +25,14 @@ const KIND_TEXT: u32 = 0;
 const KIND_PNG: u32 = 1;
 const KIND_JPEG: u32 = 2;
 const KIND_WEBP: u32 = 3;
+const KIND_PDF: u32 = 4;
+const KIND_DOCX: u32 = 5;
 
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 4096;
+/// The text of a document has to be sent: no longer than a file can be.
+const MAX_DOCUMENT_TEXT: usize = 8 * 1024 * 1024;
 const HEADER_LEN: usize = 13;
 const MAGIC: &[u8; 4] = b"CDR1";
 
@@ -104,6 +112,8 @@ pub fn process(input: &[u8], kind: u32) -> Option<Zeroizing<Vec<u8>>> {
         KIND_PNG => sanitize_png(input),
         KIND_JPEG => sanitize_jpeg(input),
         KIND_WEBP => sanitize_webp(input),
+        KIND_PDF => document_output(&pdf::text(input)?),
+        KIND_DOCX => document_output(&docx::text(input)?),
         _ => None,
     }
 }
@@ -134,6 +144,41 @@ fn sanitize_text(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(String::with_capacity(text.len()));
     out.extend(phantom_text::visible(text));
     Some(text_output(out.as_bytes()))
+}
+
+/// The text taken out of a document, through the same filter as any other text
+/// and without the blank lines that the layout leaves. It is empty if the
+/// document has none, as a scanned one.
+fn document_output(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut clean = Zeroizing::new(String::with_capacity(text.len()));
+    for character in phantom_text::visible(text) {
+        match character {
+            '\u{FB00}' => clean.push_str("ff"),
+            '\u{FB01}' => clean.push_str("fi"),
+            '\u{FB02}' => clean.push_str("fl"),
+            '\u{FB03}' => clean.push_str("ffi"),
+            '\u{FB04}' => clean.push_str("ffl"),
+            // The bullets of the symbol fonts, which a terminal does not have.
+            '\u{E000}'..='\u{F8FF}' => clean.push('•'),
+            character => clean.push(character),
+        }
+    }
+    // The last line may not have had its end.
+    let mut out = Zeroizing::new(String::with_capacity(clean.len() + 1));
+    let mut blank = 0;
+    for line in clean.lines().map(str::trim_end) {
+        if line.trim_start().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() && blank > 0 {
+            out.push('\n');
+        }
+        blank = 0;
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out.len() <= MAX_DOCUMENT_TEXT).then(|| text_output(out.as_bytes()))
 }
 
 fn sanitize_png(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {

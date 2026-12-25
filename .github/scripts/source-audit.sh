@@ -63,15 +63,16 @@ grep -nE '^[[:space:]]*(- )?uses:' .github/workflows/*.yml \
   | grep -vE 'uses: [A-Za-z0-9_./-]+@[0-9a-f]{40}([[:space:]]|$)' \
   | rule "every action is pinned to a full commit"
 
-# The fuzzing must look at the image decoders that are released.
+# The fuzzing must look at the decoders that are released.
 version_in() { awk -v name="\"$2\"" '$1 == "name" { found = $3 == name } $1 == "version" && found { print $3 }' "$1"; }
-for crate in fdeflate image-webp png zune-core zune-jpeg; do
+for crate in fdeflate image-webp png zune-core zune-jpeg \
+  hayro-cmap hayro-font hayro-interpret hayro-syntax kurbo quick-xml read-fonts skrifa; do
   released=$(version_in wasm-guests/cdr-guest/Cargo.lock "$crate")
   fuzzed=$(version_in fuzz/Cargo.lock "$crate")
   if [ -z "$released" ] || ! grep -qxF -- "$released" <<< "$fuzzed"; then
     echo "$crate: released $released, fuzzed $fuzzed"
   fi
-done | rule "the fuzzed image decoders are the released ones"
+done | rule "the fuzzed decoders are the released ones"
 
 # The network of the tests must never be reachable from what users run.
 grep -nE '^default[[:space:]]*=.*test-network' crates/*/Cargo.toml \

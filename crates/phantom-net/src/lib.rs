@@ -24,6 +24,7 @@ mod vectors;
 pub use decoy_loop::{DecoyPeerActor, DecoyTasks, DECOY_DOCUMENT_COUNT};
 pub use file_transfer::{
     clean_name, FileTransfer, IncomingFile, ReceivedFile, FILE_PERSIST_TIMEOUT, MAX_FILE_BYTES,
+    MAX_NAME_CHARS,
 };
 pub use isochronous::{
     IsochronousTunnel, MetronomeGear, TunnelConfig, TunnelConnection, TunnelEnd, TunnelReceiver,
