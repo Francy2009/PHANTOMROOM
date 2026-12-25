@@ -832,6 +832,59 @@ async fn what_left_the_screen_is_only_in_secret_memory() {
     assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");
 }
 
+/// The text taken out of a document is kept like the messages: neither the
+/// sandbox nor whoever read the document leaves a copy of it around.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_text_of_a_document_is_only_in_secret_memory() {
+    use crate::memory_search::{copies, Wanted};
+    use crate::outgoing_file::load_file;
+    use crossterm::event::Event;
+    use phantom_mem::{MemorySecurityTier, SecretVec};
+
+    if std::env::var_os("ALONE").is_none() {
+        alone("the_text_of_a_document_is_only_in_secret_memory", "8192");
+        return;
+    }
+    let best = SecretVec::new(1).expect("memory").tier();
+    let documents = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../phantom-wasm-cdr/tests/documents/libreoffice"
+    );
+    // Written in the program, where nobody looks: in the documents it is compressed.
+    let text = "Perché l'accelerazione è costante? «Sì», disse l'ufficio; efficiente, flusso.";
+    let wanted = [Wanted::new("the text of a document", text.as_bytes())];
+    for extension in ["pdf", "docx"] {
+        let path = std::path::PathBuf::from(format!("{documents}.{extension}"));
+        let mut file = load_file(path.clone()).await.expect("loaded");
+        // As above, the other tests will give memory back.
+        for _ in 0..300 {
+            if file.payload.tier() == best {
+                break;
+            }
+            drop(file);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            file = load_file(path.clone()).await.expect("loaded");
+        }
+        assert_eq!(file.payload.tier(), best);
+        let shown = String::from_utf8_lossy(file.payload.as_slice()).contains(text);
+        assert!(shown, "{extension}: the text to look for is not there");
+        let expected = usize::from(best != MemorySecurityTier::SecretMemfd);
+        assert_eq!(copies(&wanted)[0].1, expected, "{extension}: loaded");
+
+        // Kept among the files of the conversation, read, and closed.
+        let mut app = chatting();
+        app.state
+            .store_file(file.name.clone(), file.kind, 0, 0, file.payload.clone())
+            .expect("store");
+        drop(file);
+        app.open_file("1");
+        assert!(render(&mut app).contains("Relazione di fisica"));
+        app.on_event(&Event::FocusLost);
+        assert_eq!(copies(&wanted)[0].1, 0, "{extension}: closed");
+    }
+}
+
 /// Without that memory everything works, and the home page says it.
 #[cfg(target_os = "linux")]
 #[tokio::test]

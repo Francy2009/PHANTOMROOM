@@ -1132,7 +1132,7 @@ fn draw_help(frame: &mut Frame<'_>) {
         ),
         (
             "/file <percorso>",
-            "invia un file (Tab completa il percorso)",
+            "invia testo, PDF, DOCX o immagini (Tab completa)",
         ),
         ("/apri <n>", "mostra il file n (sparisce se cambi finestra)"),
         (
@@ -1165,6 +1165,7 @@ fn draw_help(frame: &mut Frame<'_>) {
     lines.push(Line::default());
     for note in [
         "Le foto partono senza posizione, data e altri dati nascosti.",
+        "Dei PDF e DOCX parte solo il testo: impaginazione e immagini no.",
         "I file ricevuti vengono ripuliti e restano solo in RAM.",
         "premi un tasto per chiudere",
     ] {

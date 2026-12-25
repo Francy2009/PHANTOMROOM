@@ -67,6 +67,44 @@ async fn a_text_leaves_as_it_is_seen() {
     assert_eq!(file.sent.as_slice(), file.payload.as_slice());
 }
 
+/// The document stays here: its author, its layout and its pictures too.
+#[tokio::test]
+async fn only_the_text_of_a_document_leaves() {
+    let folder = Folder::new("document");
+    let documents: [(&str, &[u8], DocumentKind); 2] = [
+        (
+            "relazione.pdf",
+            include_bytes!("../../phantom-wasm-cdr/tests/documents/libreoffice.pdf"),
+            DocumentKind::Pdf,
+        ),
+        (
+            "relazione.docx",
+            include_bytes!("../../phantom-wasm-cdr/tests/documents/libreoffice.docx"),
+            DocumentKind::Docx,
+        ),
+    ];
+    for (name, contents, kind) in documents {
+        let file = folder.load(name, contents).await.expect("loaded");
+        assert_eq!((file.kind, file.document), (CdrKind::Text, Some(kind)));
+        assert_eq!(file.name, format!("{name}.txt"));
+        assert_eq!(file.sent.as_slice(), file.payload.as_slice());
+        assert!(contains(file.sent.as_slice(), "costante? «Sì»".as_bytes()));
+        assert!(!contains(file.sent.as_slice(), b"LibreOffice"));
+
+        // The other person receives it as any other text, unchanged.
+        let there = CdrEngine::sanitize(file.sent.as_slice(), file.kind).expect("there");
+        assert_eq!(there.payload.as_slice(), file.payload.as_slice());
+    }
+}
+
+#[test]
+fn the_name_of_a_long_document_still_says_that_it_is_a_text() {
+    let name = name_of_text(&"è".repeat(MAX_NAME_CHARS));
+    assert_eq!(name.chars().count(), MAX_NAME_CHARS);
+    assert!(name.ends_with("è.txt"));
+    assert_eq!(clean_name(&name), name);
+}
+
 #[tokio::test]
 async fn what_cannot_be_sent_is_explained() {
     let folder = Folder::new("refused");
@@ -77,7 +115,9 @@ async fn what_cannot_be_sent_is_explained() {
     };
     refused("empty", b"", "vuoto").await;
     refused("invisible", "\u{200B}".as_bytes(), "vuoto").await;
-    refused("a.pdf", b"%PDF-1.7\n%\xE2\xE3\xCF\xD3", "né un testo").await;
+    refused("a.pdf", b"%PDF-1.7\n%\xE2\xE3\xCF\xD3", "password").await;
+    refused("a.zip", b"PK\x03\x04", "archivio").await;
+    refused("a.exe", b"MZ\x90\0\xFF", "né un testo").await;
     refused("cut.jpg", b"\xFF\xD8\xFF\xE0\0\x10JFIF", "danneggiata").await;
     refused("big.txt", &vec![b'a'; MAX_INPUT_BYTES + 1], "8 MiB").await;
     for (path, why) in [

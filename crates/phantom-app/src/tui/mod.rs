@@ -940,6 +940,13 @@ impl TuiApp {
                 quoted(&file.name)
             )),
         }
+        if let Some(document) = file.document {
+            self.system(format!(
+                "Del {} parte solo il testo, anche quello che nella pagina è coperto o \
+                 non si vede: impaginazione e immagini no.",
+                document.label()
+            ));
+        }
     }
 
     fn file_number(&self, id: u64) -> usize {

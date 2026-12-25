@@ -4,6 +4,18 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+It talks to 4.0.0 and 4.1.0: what travels is a text file, as before.
+
+### Added
+- PDF and DOCX documents can be sent with `/file`. Only their text leaves, as a text file
+  that the other person reads with `/apri`: the layout, the pictures and the scanned pages
+  are lost, and the app says so. The text is taken out on the computer of whoever sends,
+  inside the WebAssembly sandbox: the document itself never leaves, with its author, its
+  comments and its deleted revisions, and nobody has to open a document that comes from
+  somebody else.
+- The README says how long a file takes, and that of what arrives only the text can be read.
+- A fuzz target for the readers of documents.
+
 ### Changed
 - The text of the conversation, and what is being typed, are in the memory that until now
   held only the keys of the received files (`memfd_secret`). The usual tools do not find

@@ -2872,6 +2872,7 @@ name = "phantom-wasm-cdr"
 version = "4.1.0"
 dependencies = [
  "crc32fast",
+ "miniz_oxide 0.9.1",
  "phantom-mem",
  "png",
  "thiserror 2.0.21",

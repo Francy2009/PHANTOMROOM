@@ -499,7 +499,7 @@ async fn send_control(
 }
 
 /// Longest file name shown, in characters.
-const MAX_NAME_CHARS: usize = 128;
+pub const MAX_NAME_CHARS: usize = 128;
 
 /// The name to give to a file: without folders, without what cannot be seen or
 /// moves the text around it, and with single spaces, so that it cannot be

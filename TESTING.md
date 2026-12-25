@@ -55,12 +55,16 @@ commit that gets released.
 | Stops the whole network for a while | The conversation, its paths and the files on their way are still there afterwards | `a_stop_of_the_whole_network_ends_no_conversation` (Tor), `a_stop_of_the_whole_network_costs_no_path`, `a_file_survives_a_stop_of_the_network` |
 | Never answers a renewal of the keys | The conversation ends: old keys are not used forever | `a_rekey_never_answered_expires_while_cells_flow` |
 | Sends a hostile picture or document | Rebuilt from its pixels inside the sandbox, within limits, or refused | `cdr_bomb_is_stopped_within_budget`, `a_picture_that_stops_the_decoder_is_refused`, `a_long_decoding_does_not_consume_the_stack`, `png_exif_metadata_is_removed_and_pixels_survive`, fuzz `images`, fuzz `files` |
+| Sends or is given a hostile PDF or DOCX | The other side does not know documents. On this side their text is taken out in the sandbox, within limits, or they are refused | `documents_are_not_among_the_files_that_are_received`, `an_archive_that_unpacks_without_end_is_refused`, `entities_that_multiply_are_never_expanded`, `a_pdf_that_multiplies_ends`, fuzz `documents` |
+| Receives the text of a document and looks for what the page does not show | Author, comments, deleted text and what is marked as hidden were left out | `only_the_text_of_a_document_leaves`, `what_a_docx_does_not_show_does_not_leave`, `what_is_outside_the_page_does_not_leave` |
+| Trusts the numbers in the text of a document | An exponent or a fraction does not become another number | `numbers_do_not_become_other_numbers` |
 | Receives a photo and looks for where it was taken | Position, date, camera and previews were left out before sending | `a_photo_leaves_without_saying_where_it_was_taken`, `only_the_picture_is_sent`, `what_is_not_clear_is_not_sent` |
 | Hides commands or reversed text in a message or in a file name | Removed before anything is shown | `chat_sanitizer_strips_ansi_and_bidi`, `a_received_name_shows_what_it_is`, `commands_for_the_terminal_disappear`, fuzz `text`, fuzz `files` |
 | Writes a message or a name that looks like something else on the screen | It cannot be confused with another message, with the program or with the words to compare | `a_message_cannot_look_like_another`, `names_cannot_hide_or_imitate_the_words_to_compare`, `a_name_cannot_change_what_is_said_of_a_file` |
 | Reads the memory of the process, or a core dump | Secrets are left out of dumps; guard pages stop reads that run over; the most protected memory of the system is used where there is one | `secrets_are_left_out_of_core_dumps`, `guard_pages_stop_reads_outside_the_secret`, `the_strongest_memory_is_used_where_there_is_one`, AddressSanitizer, Valgrind |
 | Looks in RAM during a conversation for what is no longer needed: old keys, the code, messages already shown and gone | Not there | `keys_and_messages_do_not_stay_in_memory`, `the_code_is_forgotten_once_used`, `what_is_freed_is_wiped_also_when_it_grows` |
 | Looks in RAM for messages that have left the screen, while they can still be scrolled back to, and in a process where the system refuses the protected memory | Only in the protected memory; without it the home page says so | `what_left_the_screen_is_only_in_secret_memory`, `weaker_memory_is_said_and_works` |
+| Looks in RAM for the text taken out of a PDF or DOCX that is being sent, then after reading it here and closing it | Only in the protected memory, then no readable copy | `the_text_of_a_document_is_only_in_secret_memory` |
 | Looks in RAM after the program has ended, in whatever way it ended by itself | Nothing of it, and no trace of Tor | `nothing_stays_in_ram_after_the_end`, `the_emergency_key_ends_the_program_quietly`, `an_internal_error_shows_and_leaves_nothing`, `the_claimed_directory_is_wiped_while_somebody_writes_to_it`, `a_closed_terminal_ends_the_program_in_order`, `a_conversation_inside_the_kernel_cage` (Tor) |
 | Looks on the disk for what the system copied there from the RAM | The app says that it can happen, or refuses to start | `memory_that_may_reach_the_disk_is_reported`, `a_group_around_the_program_may_forbid_swap`, `everything_is_locked_unless_a_limit_counts` |
 | Takes over the process, then tries 35 ways out (other files, programs, local services, the terminal, other processes) and every system call newer than those the app needs | The kernel refuses each one | `a_compromised_program_finds_every_way_out_closed`, `connections_only_reach_the_listed_ports`, `what_the_parent_left_open_is_closed`, source rules |
@@ -141,6 +145,7 @@ RUSTUP_TOOLCHAIN=nightly-2026-12-15 .github/scripts/fuzz.sh 60
 | `strangers` | Whoever connects without being invited |
 | `files` | An authenticated but malicious person who sends a file |
 | `images` | The PNG, JPEG, WebP and text decoders; one in 32 of the quick inputs goes through the sandbox too, which must agree |
+| `documents` | The readers of PDF and DOCX, with what a person might be given to send. A panic inside a library is not reported: in the sandbox it only refuses the document |
 
 When an input breaks something, CI prints it as base64. To try it again:
 
@@ -153,7 +158,7 @@ fuzz/target/x86_64-unknown-linux-gnu/release/TARGET input
 ```
 
 After the fix, add the input to `fuzz/corpus/TARGET/`: CI replays it forever.
-The versions of the image decoders in `fuzz/Cargo.lock` must be those of
+The versions of the decoders in `fuzz/Cargo.lock` must be those of
 `wasm-guests/cdr-guest/Cargo.lock`, or the fuzzing would look at other code than
 the one that is released; `source-audit.sh` compares them.
 
