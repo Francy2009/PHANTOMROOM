@@ -67,7 +67,7 @@ what is happening.*
 | **System** | Linux 6.2 or newer on an x86-64 processor (Intel or AMD), with Landlock enabled (the file `/sys/kernel/security/lsm` names it). Ubuntu 24.04, Debian 13 and what came after them are fine. Ubuntu 22.04 only with the HWE kernel, Debian 12 not. `uname -rm` tells you what you have. |
 | **Other systems** | There is no version for Windows, macOS or ARM. On an older Linux the program refuses to start: it never runs without its cage. |
 | **USB** | A USB bus that the system can see, because each conversation is guarded by a watch on it. Many virtual machines and containers have none. |
-| **The other person** | The same version of `phantom`, on both sides. 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
+| **The other person** | The same version of `phantom`, on both sides. 4.2.0, 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
 
 ### Get it
 
@@ -182,7 +182,10 @@ What else to know about files:
 - Pictures can have about 4 million pixels at most (2 million for a progressive JPEG), and 4096 on
   a side: many photos of a telephone are too big. Animated ones are refused.
 - Files are read from your personal folder, `/tmp`, connected disks and the folder where you started
-  the app. Never hidden files or folders, which hold keys and passwords.
+  the app. Hidden files, and what is in hidden folders, are never sent, wherever they are: they often hold
+  keys and passwords. A link counts for the file that it points to. This is there to stop mistakes. Whoever
+  took control of the program could still read the hidden files inside those places, but not the ones
+  directly in your personal folder, such as `.ssh`: the kernel refuses those.
 - In one conversation you can receive at most 32 files, and about 32 MiB in all.
 
 ### The line at the top
@@ -315,7 +318,7 @@ message or file 4.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/inside-dark.svg">
-  <img src="docs/images/inside-light.svg" width="860" alt="Seven crates inside a cage of the kernel: phantom-app, phantom-net, phantom-crypto, phantom-wasm-cdr, phantom-tripwire, phantom-text and phantom-mem. The kernel allows outgoing TCP, one folder in RAM and reading files that are not hidden. It refuses writing on the disk, starting programs, hidden files, local services, UDP and incoming connections, typing commands in the terminal, and turning data into code.">
+  <img src="docs/images/inside-light.svg" width="860" alt="Seven crates inside a cage of the kernel: phantom-app, phantom-net, phantom-crypto, phantom-wasm-cdr, phantom-tripwire, phantom-text and phantom-mem. The kernel allows outgoing TCP, one folder in RAM and reading the files that can be sent. It refuses writing on the disk, starting programs, the hidden files directly in the personal folder, local services, UDP and incoming connections, typing commands in the terminal, and turning data into code.">
 </picture>
 
 The program is written in Rust and split into seven parts, each with one job. Before it holds any
@@ -352,7 +355,8 @@ other ways to connect. Version 4 is only for the terminal, and only for Tor. Wha
 | Not checked | How things are |
 | --- | --- |
 | By a professional | never |
-| On the public Tor network, between two real computers | version 4 not yet. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| On the public Tor network | this version not yet. With 4.0.0 the author tried it once by hand: the connection, the chat and a picture worked. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| Between two real computers | not confirmed yet |
 | With a real USB bus, with `snowflake` or `webtunnel` bridges, with hibernation | not yet |
 | With a mathematical proof | the model in [`formal/`](formal) is begun, and proves nothing yet |
 | That two computers build exactly the same program | not verified |
@@ -435,7 +439,7 @@ For serious dangers use **Tails, Qubes OS or Whonix**, and tools that profession
 - **The RAM, afterwards.** The keys of the room are forgotten as soon as they are no longer needed, and at
   the end everything is overwritten with zeros.
 - **The computer, from a file or from the other person.** Besides the sandbox for files there is the cage. It
-  refuses to write on the disk, to read hidden files or anything outside the places listed
+  refuses to write on the disk, to read anything outside the places listed
   [above](#files-and-why-you-do-not-see-the-pictures), to start programs, to type commands into the terminal,
   to signal other programs, to talk to local services (session bus, SSH agent, Docker), to use anything but
   outgoing TCP, and to turn data into code. With `--ponti` it can only reach the ports of the bridges.

@@ -1550,8 +1550,8 @@ pub fn complete_path(partial: &str) -> String {
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            (name.starts_with(prefix) && (!name.starts_with('.') || prefix.starts_with('.')))
-                .then_some((name, is_dir))
+            // Hidden files are not sent.
+            (name.starts_with(prefix) && !name.starts_with('.')).then_some((name, is_dir))
         })
         .collect();
     matches.sort();
