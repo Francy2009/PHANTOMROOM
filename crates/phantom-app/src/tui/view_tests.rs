@@ -780,8 +780,18 @@ async fn what_left_the_screen_is_only_in_secret_memory() {
         alone("what_left_the_screen_is_only_in_secret_memory", "8192");
         return;
     }
-    let mut app = chatting();
     let best = SecretVec::new(1).expect("memory").tier();
+    let mut app = chatting();
+    // The limit may count all the programs of the user: the other tests, which
+    // run meanwhile, will give back what they have.
+    for _ in 0..300 {
+        if app.state().text_is_protected() || best != MemorySecurityTier::SecretMemfd {
+            break;
+        }
+        drop(app);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        app = chatting();
+    }
     assert_eq!(
         app.state().text_is_protected(),
         best == MemorySecurityTier::SecretMemfd
