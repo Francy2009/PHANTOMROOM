@@ -104,12 +104,15 @@ impl DocumentKind {
     /// DOCX: the guest refuses the others.
     #[must_use]
     pub fn detect(bytes: &[u8]) -> Option<Self> {
+        if CdrKind::detect(bytes) != CdrKind::Text {
+            return None;
+        }
         if bytes.starts_with(b"PK\x03\x04") {
             return Some(Self::Docx);
         }
         let start = &bytes[..bytes.len().min(Self::PDF_START)];
-        // A text may speak of the marker, but not begin with it after bytes
-        // that are not text.
+        // Something else may come before the marker, but a text that only
+        // mentions it is a text.
         let marker = start.windows(5).position(|five| five == b"%PDF-")?;
         let only_blanks = start[..marker].iter().all(u8::is_ascii_whitespace);
         let is_text = std::str::from_utf8(bytes).is_ok();

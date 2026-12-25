@@ -934,18 +934,18 @@ impl TuiApp {
                     kind_label(file.kind, file.width, file.height),
                     self.file_number(id)
                 ));
-                if let Some(document) = file.document {
-                    self.system(format!(
-                        "Del {} parte solo il testo, anche quello che nella pagina è coperto o \
-                         non si vede: impaginazione e immagini no.",
-                        document.label()
-                    ));
-                }
             }
             Err(_) => self.system(format!(
                 "File in invio: {}. Non ne tengo una copia: spazio esaurito.",
                 quoted(&file.name)
             )),
+        }
+        if let Some(document) = file.document {
+            self.system(format!(
+                "Del {} parte solo il testo, anche quello che nella pagina è coperto o \
+                 non si vede: impaginazione e immagini no.",
+                document.label()
+            ));
         }
     }
 

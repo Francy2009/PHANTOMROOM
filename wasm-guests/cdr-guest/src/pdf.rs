@@ -24,7 +24,10 @@ const SAME_LINE: f64 = 0.5;
 const BACKWARDS: f64 = 0.5;
 const NEXT_PARAGRAPH: f64 = 1.8;
 const WIDE_GAP: f64 = 2.5;
-const SAME_PLACE: f64 = 0.2;
+const SAME_PLACE: f64 = 0.1;
+/// An exponent is smaller than what it follows, and not on the same line.
+const SMALLER: f64 = 0.85;
+const OFF_THE_LINE: f64 = 0.1;
 /// Units of a font in the height of a character.
 const EM: f64 = 1000.0;
 
@@ -60,12 +63,47 @@ struct Letter {
     at: Point,
 }
 
+/// How a character lies on the page.
+#[derive(Clone, Copy)]
+struct Pose {
+    at: Point,
+    /// Where the line goes, and where the character is high: one long.
+    along: Vec2,
+    up: Vec2,
+    height: f64,
+}
+
+impl Pose {
+    fn new(whole: Affine) -> Option<Self> {
+        let at = whole * Point::ORIGIN;
+        let along = whole * Point::new(EM, 0.0) - at;
+        let up = whole * Point::new(0.0, EM) - at;
+        let (length, height) = (along.hypot(), up.hypot());
+        let good = |value: f64| value > 0.0 && value.is_finite();
+        (good(length) && good(height)).then(|| Self {
+            at,
+            along: along / length,
+            up: up / height,
+            height,
+        })
+    }
+}
+
+/// Whether it is only space: what is not known is not.
+fn is_blank(text: &str) -> bool {
+    !text.is_empty() && text.trim().is_empty()
+}
+
 #[derive(Default)]
 struct Extractor {
     text: Zeroizing<String>,
     area: Rect,
     /// Where the last character ended, on this page.
-    end: Option<Point>,
+    end: Point,
+    /// The last character that is on the line and not above or below it.
+    line: Option<Pose>,
+    /// `^` or `_` while the characters are above or below the line.
+    script: Option<char>,
     /// The last run, to recognise one that is drawn twice.
     last: Vec<Letter>,
     known: usize,
@@ -78,49 +116,68 @@ impl Extractor {
             self.text.push_str("\n\n");
         }
         self.area = area;
-        self.end = None;
+        self.line = None;
+        self.script = None;
         self.last.clear();
     }
 
-    fn put(&mut self, glyph: &PositionedGlyph<'_>, whole: Affine, letter: &Letter) {
-        let along = whole * Point::new(EM, 0.0) - whole * Point::ORIGIN;
-        let size = (whole * Point::new(0.0, EM) - whole * Point::ORIGIN).hypot();
-        let length = along.hypot();
-        if !(size > 0.0 && length > 0.0 && size.is_finite() && length.is_finite()) {
+    fn put(&mut self, glyph: &PositionedGlyph<'_>, whole: Affine, text: &str) {
+        let Some(pose) = Pose::new(whole) else {
             return;
-        }
-        if let Some(end) = self.end {
-            self.separate((letter.at - end) / size, along / length);
-        }
+        };
+        self.separate(&pose, text);
         let advance = match &**glyph {
             Glyph::Outline(outline) => outline.advance_width(),
             Glyph::Type3(drawn) => drawn.advance_width(),
         };
-        self.end = Some(letter.at + along * (f64::from(advance.unwrap_or(500.0)) / EM));
-        if letter.text.is_empty() {
+        self.end = whole * Point::new(f64::from(advance.unwrap_or(500.0)), 0.0);
+        if is_blank(text) {
+            self.space(' ');
+        } else if text.is_empty() || text.contains(char::is_control) {
             self.unknown += 1;
             self.text.push(char::REPLACEMENT_CHARACTER);
-        } else if letter.text.trim().is_empty() {
-            self.space(' ');
         } else {
             self.known += 1;
-            self.text.push_str(&letter.text);
+            self.text.push_str(text);
         }
     }
 
-    /// Writes what stands between two characters at this distance.
-    fn separate(&mut self, distance: Vec2, direction: Vec2) {
-        let forward = distance.dot(direction);
-        let across = distance.cross(direction).abs();
-        if across > NEXT_PARAGRAPH {
-            self.text.push_str("\n\n");
-        } else if across > SAME_LINE || forward < -BACKWARDS {
-            self.text.push('\n');
+    /// Writes what stands between the last character and this one.
+    fn separate(&mut self, pose: &Pose, text: &str) {
+        let Some(line) = self.line else {
+            self.line = Some(*pose);
+            return;
+        };
+        let height = line.height.max(pose.height);
+        let raised = (pose.at - line.at).dot(line.up) / height;
+        let forward = (pose.at - self.end).dot(pose.along) / height;
+        // Written so that what is not a number is not on this line.
+        let here = raised.abs() <= SAME_LINE && forward >= -BACKWARDS;
+        if !here {
+            let far = raised.abs() > NEXT_PARAGRAPH;
+            self.text.push_str(if far { "\n\n" } else { "\n" });
         } else if forward > WIDE_GAP {
             self.space('\t');
         } else if forward > SPACE {
             self.space(' ');
         }
+        let off = here && raised.abs() > OFF_THE_LINE;
+        if off && pose.height < line.height * SMALLER {
+            // 10 with a 6 above the line is not 106.
+            let sign = if raised > 0.0 { '^' } else { '_' };
+            if !is_blank(text) && self.script != Some(sign) {
+                self.text.push(sign);
+                self.script = Some(sign);
+            }
+            return;
+        }
+        // Nor is a 1 above the line before a 10 a 110.
+        let back = self.script.is_some() || (off && line.height < pose.height * SMALLER);
+        if back && self.text.ends_with(char::is_numeric) && text.starts_with(char::is_numeric) {
+            self.text.push(' ');
+        }
+        self.script = None;
+        self.line = Some(*pose);
     }
 
     fn space(&mut self, space: char) {
@@ -161,7 +218,7 @@ impl<'a> Device<'a> for Extractor {
         for (glyph, whole, letter) in &letters {
             // What is outside the page is not seen by whoever sends it.
             if self.area.contains(letter.at) {
-                self.put(glyph, *whole, letter);
+                self.put(glyph, *whole, &letter.text);
             }
         }
         self.last = letters.into_iter().map(|(_, _, letter)| letter).collect();

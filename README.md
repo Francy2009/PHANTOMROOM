@@ -149,7 +149,7 @@ never writes on the disk and does not open other programs.
 | You send | What arrives, and what the other person sees |
 | --- | --- |
 | Plain text | all of it |
-| PDF or DOCX | **only its text**, as a text file (`report.pdf` becomes `report.pdf.txt`). The layout and the pictures are lost. A scanned document, which is made of pictures, cannot be sent, unless the scanner added the text |
+| PDF or DOCX | **only its text**, as a text file (`report.pdf` becomes `report.pdf.txt`). The layout, the pictures, the formulas and the addresses behind the links are lost. A scanned document, which is made of pictures, cannot be sent, unless the scanner added the text |
 | A picture | the picture, but only its name and its size are shown |
 
 This is what `/apri` shows for a picture:
@@ -168,14 +168,17 @@ What else to know about files:
 - Before a picture leaves, its position, date, camera and other hidden data are taken out. The name of
   the file is sent.
 - The text is taken out of a document on your computer, and the document itself never leaves. Its author,
-  comments and deleted revisions stay with you. **Text that the page covers does leave**, for example under a
-  black rectangle, and so does the invisible one of a PDF or of a Word style: read it with `/apri`, which shows exactly what was sent.
-- The text of a PDF comes out in the order in which the page draws it: tables and columns may be mixed up, and
-  Arabic and Hebrew may be reversed. Of a DOCX the headers, the footers and the numbers of the lists are left out.
-  Documents with a password are refused.
-- A file takes as long as the rhythm of whoever sends it allows. 1 MB: a minute with `/velocita lenta`, 8 seconds with
-  `normale`, 2 with `veloce`. 8 MiB: 9 minutes, 66 seconds, 18 seconds. `--percorsi` changes nothing. The times of
-  `normale` and `veloce` were measured on a private Tor network: the public one can be slower.
+  comments and deleted revisions stay with you. **Text that the page covers does leave**, for example
+  under a black rectangle, and so does the invisible one of a PDF or of a Word style: read it with
+  `/apri`, which shows exactly what was sent.
+- The text of a PDF comes out in the order in which the page draws it: tables and columns may be mixed
+  up, Arabic and Hebrew may be reversed, and what was typed into a form may be missing. Of a DOCX the
+  headers, the footers and the numbers of the lists are left out, and `[formula]` stands for a formula.
+  An exponent becomes `10^6`. Documents with a password are refused.
+- A file takes as long as the rhythm of whoever sends it allows. 1 MB: a minute with `/velocita lenta`,
+  8 seconds with `normale`, 2 with `veloce`. 8 MiB: 9 minutes, 66 seconds, 18 seconds. `--percorsi`
+  changes nothing. The times of `normale` and `veloce` were measured on a private Tor network: the
+  public one can be slower.
 - Pictures can have about 4 million pixels at most (2 million for a progressive JPEG), and 4096 on
   a side: many photos of a telephone are too big. Animated ones are refused.
 - Files are read from your personal folder, `/tmp`, connected disks and the folder where you started
@@ -281,10 +284,11 @@ to read what came before.
 **Messages are numbered.** If one went missing, the app would say so and stop confirming. A modified app
 can lie about what it received, but cannot confirm something that you did not send.
 
-**Files are opened in a closed box.** Pictures, documents and text are taken apart by a small WebAssembly program
-with no access to files, network or clock, with limits on memory and time. A picture is rebuilt from its
-pixels. A PDF or DOCX is opened only by whoever sends it: what travels is a text, and nobody has to open a
-document that comes from somebody else. Text loses the characters that give orders to the terminal or turn its direction around.
+**Files are opened in a closed box.** Pictures, documents and text are taken apart by a small WebAssembly
+program with no access to files, network or clock, with limits on memory and time. A picture is rebuilt
+from its pixels. A PDF or DOCX is opened only by whoever sends it: what travels is a text, and nobody has
+to open a document that comes from somebody else. Text loses the characters that give orders to the
+terminal or turn its direction around.
 
 ### 3. At the end
 

@@ -163,7 +163,8 @@ fn document_output(text: &str) -> Option<Zeroizing<Vec<u8>>> {
             character => clean.push(character),
         }
     }
-    let mut out = Zeroizing::new(String::with_capacity(clean.len()));
+    // The last line may not have had its end.
+    let mut out = Zeroizing::new(String::with_capacity(clean.len() + 1));
     let mut blank = 0;
     for line in clean.lines().map(str::trim_end) {
         if line.trim_start().is_empty() {

@@ -150,6 +150,14 @@ fn a_bold_made_by_drawing_twice_is_read_once() {
     assert_eq!(text(&pdf(page)).expect("text"), "titolo\nbordo\n");
 }
 
+/// The narrow fonts have letters of less than a fifth of their height.
+#[test]
+fn double_letters_drawn_one_by_one_are_two() {
+    let page =
+        "BT /F 10 Tf 10 180 Td (be) Tj 11.12 0 Td (l) Tj 1.82 0 Td (l) Tj 1.82 0 Td (o) Tj ET";
+    assert_eq!(text(&pdf(page)).expect("text"), "bello\n");
+}
+
 #[test]
 fn what_is_outside_the_page_does_not_leave() {
     let page = "BT /F 10 Tf 10 180 Td (visibile) Tj 0 100 Td (segreto) Tj ET";
@@ -159,42 +167,119 @@ fn what_is_outside_the_page_does_not_leave() {
 #[test]
 fn what_a_docx_does_not_show_does_not_leave() {
     let document = "<w:document xmlns:w='x' xmlns:mc='y'><w:body><w:p>\
-        <w:del w:author='SEGRETO'><w:r><w:delText>SEGRETO</w:delText><w:t>SEGRETO</w:t></w:r></w:del>\
+        <w:del w:author='SEGRETO'><w:r><w:delText>SEGRETO</w:delText><w:t>SEGRETO</w:t>\
+        <w:footnoteReference w:id='3'/></w:r></w:del>\
         <w:moveFrom><w:r><w:t>SEGRETO</w:t></w:r></w:moveFrom>\
-        <w:r><w:rPr><w:vanish/></w:rPr><w:t>SEGRETO</w:t></w:r>\
+        <w:r><w:rPr><w:vanish/></w:rPr><w:t>SEGRETO</w:t><w:footnoteReference w:id='4'/></w:r>\
         <w:r><w:rPr><w:vanish w:val='0'/></w:rPr><w:t>resta</w:t></w:r>\
+        <w:r><w:rPr><w:rPrChange><w:rPr><w:vanish/></w:rPr></w:rPrChange></w:rPr>\
+        <w:t xml:space='preserve'> anche</w:t></w:r>\
         <w:r><w:instrText>SEGRETO</w:instrText></w:r>\
         <w:r><mc:AlternateContent><mc:Choice><w:t> uno</w:t></mc:Choice>\
         <mc:Fallback><w:t>SEGRETO</w:t></mc:Fallback></mc:AlternateContent></w:r>\
-        <!-- SEGRETO --></w:p></w:body></w:document>";
+        <!-- SEGRETO --><w:r><w:footnoteReference w:id='5'/></w:r></w:p></w:body></w:document>";
+    let notes = "<w:footnotes xmlns:w='x'>\
+        <w:footnote w:id='3'><w:p><w:r><w:t>SEGRETO</w:t></w:r></w:p></w:footnote>\
+        <w:footnote w:id='4'><w:p><w:r><w:t>SEGRETO</w:t></w:r></w:p></w:footnote>\
+        <w:footnote w:id='5'><w:p><w:r><w:t> nota</w:t></w:r></w:p></w:footnote></w:footnotes>";
     let archive = zip(&[
         ("word/document.xml", document.as_bytes(), true),
+        ("word/footnotes.xml", notes.as_bytes(), true),
         ("word/comments.xml", b"<w:t>SEGRETO</w:t>", true),
         ("docProps/core.xml", b"<w:t>SEGRETO</w:t>", false),
     ]);
-    assert_eq!(text(&archive).expect("text"), "resta uno\n");
+    assert_eq!(
+        text(&archive).expect("text"),
+        "resta anche uno[1]\n\n[1] nota\n"
+    );
 }
 
 #[test]
 fn notes_tabs_and_breaks_of_a_docx_are_kept() {
     let document = "<w:document xmlns:w='x'><w:p><w:pPr><w:tabs><w:tab/></w:tabs></w:pPr><w:r>\
         <w:t>a &amp; b &#233;</w:t><w:tab/><w:t>c</w:t><w:br/><w:t>d</w:t></w:r>\
-        <w:r><w:footnoteReference w:id='2'/></w:r></w:p></w:document>";
-    let notes = "<w:footnotes xmlns:w='x'><w:footnote w:type='separator' w:id='0'><w:p><w:r>\
+        <w:r><w:endnoteReference w:id='2'/><w:t>e</w:t><w:footnoteReference w:id='2'/></w:r>\
+        </w:p></w:document>";
+    let footnotes = "<w:footnotes xmlns:w='x'><w:footnote w:type='separator' w:id='0'><w:p><w:r>\
         <w:t>no</w:t></w:r></w:p></w:footnote>\
-        <w:footnote w:id='2'><w:p><w:r><w:t> nota</w:t></w:r></w:p></w:footnote></w:footnotes>";
+        <w:footnote w:id='2'><w:p><w:r><w:t> al piede</w:t></w:r></w:p></w:footnote></w:footnotes>";
+    let endnotes = "<w:endnotes xmlns:w='x'>\
+        <w:endnote w:id='2'><w:p><w:r><w:t> alla fine</w:t></w:r></w:p></w:endnote></w:endnotes>";
     let relations = "<Relationships><Relationship Target='/altro/testo.xml' \
         Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument'/>\
+        </Relationships>";
+    let of_the_text = b"<Relationships><Relationship Type='x/footnotes' Target='note2.xml'/>\
         </Relationships>";
     let archive = zip(&[
         ("_rels/.rels", relations.as_bytes(), true),
         ("altro/testo.xml", document.as_bytes(), false),
-        ("altro/footnotes.xml", notes.as_bytes(), true),
+        ("altro/_rels/testo.xml.rels", of_the_text, true),
+        ("altro/note2.xml", footnotes.as_bytes(), true),
+        ("altro/endnotes.xml", endnotes.as_bytes(), true),
     ]);
     assert_eq!(
         text(&archive).expect("text"),
-        "a & b é\tc\nd[2]\n\n[2] nota\n"
+        "a & b é\tc\nd[1]e[2]\n\n[2] al piede\n\n[1] alla fine\n"
     );
+}
+
+#[test]
+fn lists_of_a_docx_are_those_of_now() {
+    let item = |properties: &str, text: &str| {
+        format!("<w:p><w:pPr>{properties}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+    };
+    let list = |level: u8, id: u8| {
+        format!("<w:numPr><w:ilvl w:val='{level}'/><w:numId w:val='{id}'/></w:numPr>")
+    };
+    let before = format!("<w:pPrChange><w:pPr>{}</w:pPr></w:pPrChange>", list(0, 1));
+    let body = [
+        item(&list(0, 1), "uno"),
+        item(&list(1, 1), "dentro"),
+        item(&list(0, 0), "tolto"),
+        item(&before, "prima"),
+    ];
+    let text = text(&docx(&body.concat())).expect("text");
+    assert_eq!(text, "- uno\n  - dentro\ntolto\nprima\n");
+}
+
+/// 10 to the sixth is not 106, and a half is not 12.
+#[test]
+fn numbers_do_not_become_other_numbers() {
+    let run = |align: &str, text: &str| {
+        format!("<w:r><w:rPr><w:vertAlign w:val='{align}'/></w:rPr><w:t>{text}</w:t></w:r>")
+    };
+    let body = [
+        "<w:p>".to_owned(),
+        run("baseline", "10"),
+        run("superscript", "1"),
+        run("superscript", "2"),
+        run("baseline", " H"),
+        run("subscript", "2"),
+        run("baseline", "O "),
+        "<m:oMath xmlns:m='m'><m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2\
+         </m:t></m:r></m:den></m:f></m:oMath>"
+            .to_owned(),
+        "<w:r><w:sym w:font='Wingdings' w:char='F0FE'/></w:r></w:p>".to_owned(),
+    ];
+    assert_eq!(
+        text(&docx(&body.concat())).expect("text"),
+        "10^12 H_2O [formula]\u{FFFD}\n"
+    );
+
+    let page = "BT /F 10 Tf 10 180 Td (10) Tj /F 7 Tf 4 Ts (12) Tj /F 10 Tf 0 Ts ( H) Tj \
+                /F 7 Tf -2 Ts (2) Tj /F 10 Tf 0 Ts (O) Tj ET";
+    assert_eq!(text(&pdf(page)).expect("text"), "10^12 H_2O\n");
+
+    // The number of a note, and a text that starts with a number.
+    let body = [
+        "<w:p>",
+        &run("superscript", "1"),
+        &run("baseline", "10 euro"),
+        "</w:p>",
+    ];
+    assert_eq!(text(&docx(&body.concat())).expect("text"), "^1 10 euro\n");
+    let page = "BT /F 7 Tf 10 180 Td 4 Ts (1) Tj /F 10 Tf 0 Ts (10 euro) Tj ET";
+    assert_eq!(text(&pdf(page)).expect("text"), "1 10 euro\n");
 }
 
 #[test]
@@ -231,6 +316,7 @@ fn a_document_is_recognised_by_its_beginning() {
     assert_eq!(DocumentKind::detect(b"\r\n%PDF-1.4\n"), pdf);
     assert_eq!(DocumentKind::detect(b"\xFF\x00junk%PDF-1.4\n"), pdf);
     assert_eq!(DocumentKind::detect(b"Il formato %PDF-1.4 dice"), None);
+    assert_eq!(DocumentKind::detect(b"\xFF\xD8\xFF\xE1%PDF-1.4"), None);
     assert_eq!(DocumentKind::detect(b"PK"), None);
     assert_eq!(DocumentKind::detect(b""), None);
 }
@@ -241,8 +327,17 @@ fn other_archives_and_damaged_documents_are_refused() {
     let mut encrypted = whole.clone();
     let list = whole.windows(4).position(|four| four == b"PK\x01\x02");
     encrypted[list.expect("list") + 8] = 1;
+    let relations: &[u8] = b"<a><b Type='x/officeDocument' Target='xl/workbook.xml'/></a>";
     for document in [
-        zip(&[("xl/workbook.xml", b"<a/>", true)]),
+        zip(&[
+            ("_rels/.rels", relations, true),
+            ("xl/workbook.xml", b"<?xml version='1.0'?><workbook/>", true),
+        ]),
+        zip(&[(
+            "mimetype",
+            b"application/vnd.oasis.opendocument.text",
+            false,
+        )]),
         [b"PK\x03\x04".to_vec(), zip(&[])].concat(),
         docx("<w:p><w:r><w:t>ciao</w:t></w:p>"),
         whole[..whole.len() / 2].to_vec(),

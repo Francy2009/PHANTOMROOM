@@ -39,7 +39,8 @@ pub struct LoadedFile {
     /// Sanitised payload (used for the local preview and vault storage).
     pub payload: Arc<SecretVec>,
     /// What goes to the other person: the text as it is shown here, also when
-    /// it comes from a document, or the picture without its metadata. Their sandbox rebuilds it again.
+    /// it comes from a document, or the picture without its metadata. Their
+    /// sandbox rebuilds it again.
     pub sent: Arc<SecretVec>,
 }
 
