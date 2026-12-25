@@ -87,9 +87,7 @@ pub fn engage_kernel_cage(
 /// file created there later is not among them.
 #[cfg(target_os = "linux")]
 fn personal_files(home: Option<PathBuf>, current: Option<PathBuf>) -> Vec<PathBuf> {
-    let home = home
-        .and_then(|home| std::fs::canonicalize(home).ok())
-        .filter(|home| home.parent().is_some());
+    let home = real_home(home);
     let entries = home
         .as_deref()
         .and_then(|home| std::fs::read_dir(home).ok())
@@ -109,14 +107,32 @@ fn personal_files(home: Option<PathBuf>, current: Option<PathBuf>) -> Vec<PathBu
 /// `path` is not hidden, and does not contain the whole personal folder.
 #[cfg(target_os = "linux")]
 fn may_be_sent(path: &Path, home: Option<&Path>) -> bool {
-    let hidden = |part: Component<'_>| part.as_os_str().as_encoded_bytes().starts_with(b".");
+    path.parent().is_some()
+        && !home.is_some_and(|home| home.starts_with(path))
+        && !is_hidden(path, home)
+}
+
+/// The personal folder without links, unless it is the whole disk.
+pub(crate) fn real_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.and_then(|home| std::fs::canonicalize(home).ok())
+        .filter(|home| home.parent().is_some())
+}
+
+/// `path`, or a folder that holds it, has a name that starts with a dot. Both
+/// paths are without links: a link counts for what it points to.
+///
+/// The cage cannot say this of what is further inside a folder that may be
+/// read, because Landlock only adds permissions. So whoever took control of the
+/// program could still read it: this stops mistakes, not them.
+pub(crate) fn is_hidden(path: &Path, home: Option<&Path>) -> bool {
     // The personal folder itself may well be in a hidden one.
     let below = home
         .and_then(|home| path.strip_prefix(home).ok())
         .unwrap_or(path);
-    path.parent().is_some()
-        && !home.is_some_and(|home| home.starts_with(path))
-        && !below.components().any(hidden)
+    below.components().any(|part| match part {
+        Component::Normal(name) => name.as_encoded_bytes().starts_with(b"."),
+        _ => false,
+    })
 }
 
 /// Prints a line for whoever started the program. Unlike `eprintln!` it does not

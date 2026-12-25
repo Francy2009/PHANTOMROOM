@@ -182,9 +182,10 @@ What else to know about files:
 - Pictures can have about 4 million pixels at most (2 million for a progressive JPEG), and 4096 on
   a side: many photos of a telephone are too big. Animated ones are refused.
 - Files are read from your personal folder, `/tmp`, connected disks and the folder where you started
-  the app. The hidden files and folders that are directly in your personal folder, such as `.ssh`, are
-  never read: that is where programs keep keys and passwords. **Those further inside can be read and
-  sent**, for example `Documents/.notes.txt`, and so can those in `/tmp` and on connected disks.
+  the app. Hidden files, and what is in hidden folders, are never sent, wherever they are: they often hold
+  keys and passwords. A link counts for the file that it points to. This is there to stop mistakes. Whoever
+  took control of the program could still read the hidden files inside those places, but not the ones
+  directly in your personal folder, such as `.ssh`: the kernel refuses those.
 - In one conversation you can receive at most 32 files, and about 32 MiB in all.
 
 ### The line at the top

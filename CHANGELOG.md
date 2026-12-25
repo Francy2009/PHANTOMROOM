@@ -29,13 +29,17 @@ As for 4.0.0, no professional has audited this version.
   even if the program is stopped at once. What is on the screen, and what is being sent or
   received, still passes through ordinary memory. Where the system does not grant that
   memory the home page says so, and the rest works as before.
+- `/file` refuses every hidden file, and what is in hidden folders, wherever they are and
+  also through a link. Until now it refused only those directly in the personal folder, such
+  as `.ssh`: `Documents/.notes.txt` could be sent by whoever typed its path. `Tab` does not
+  complete their names any more. This stops mistakes, not somebody who took control of the
+  program: the kernel still refuses only those directly in the personal folder.
 - With very long messages the conversation keeps fewer than 512 lines, but always at
   least 250.
 
 ### Corrected in the documents
-- The README, and this file for 4.0.0, said that hidden files are never read. That is true
-  only of those directly in the personal folder, such as `.ssh`. Those inside other folders,
-  in `/tmp` and on connected disks can be read and sent. The program has not changed.
+- The README, and this file for 4.0.0, said that hidden files could not be sent. In 4.0.0
+  and 4.1.0 that was true only of those directly in the personal folder.
 - The README said that version 4 had never been tried on the public Tor network. The author
   has tried 4.0.0 there once.
 

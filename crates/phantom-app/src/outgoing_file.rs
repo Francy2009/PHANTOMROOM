@@ -17,12 +17,20 @@ use phantom_wasm_cdr::{
 };
 use zeroize::Zeroizing;
 
+use crate::hardening::{is_hidden, real_home};
+
 /// The kernel cage refuses to read most of the disk: see
 /// [`crate::hardening::engage_kernel_cage`].
 const NOT_ALLOWED: &str = "non ho il permesso di leggerlo. Per sicurezza non leggo file e \
                            cartelle nascosti, né quello che sta fuori dalla cartella personale, \
                            da /tmp e dai dischi collegati. Un file messo nella cartella personale \
                            dopo l'avvio va spostato in una delle sue cartelle";
+
+/// Keys and passwords are usually in files like these.
+const HIDDEN: &str =
+    "è nascosto, o sta in una cartella nascosta (il nome inizia con un punto). Per \
+                      sicurezza i file nascosti non partono. Se vuoi davvero inviarlo, fanne una \
+                      copia con un altro nome";
 
 /// File loaded and sanitised by the blocking CDR worker.
 pub struct LoadedFile {
@@ -50,20 +58,29 @@ pub async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
         let name = path
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        prepare(&clean_name(&name), &read(&path)?).map(Arc::new)
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        prepare(&clean_name(&name), &read(&path, home)?).map(Arc::new)
     })
     .await
     .map_err(|_| explain(CdrError::GuestLoadFailed))?
 }
 
-fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+fn read(path: &Path, home: Option<PathBuf>) -> Result<Zeroizing<Vec<u8>>, String> {
     let failed = |error: std::io::Error| match error.kind() {
         ErrorKind::PermissionDenied => NOT_ALLOWED.to_owned(),
         ErrorKind::NotFound => "non esiste".to_owned(),
         _ => format!("non riesco a leggerlo ({error})"),
     };
+    // From here on the file that was checked, whatever the links say later.
+    let real = std::fs::canonicalize(path).map_err(failed)?;
+    let named_hidden = path
+        .file_name()
+        .is_some_and(|name| is_hidden(name.as_ref(), None));
+    if named_hidden || is_hidden(&real, real_home(home).as_deref()) {
+        return Err(HIDDEN.to_owned());
+    }
     // Before opening it: a pipe would wait for ever for somebody to write.
-    let metadata = std::fs::metadata(path).map_err(failed)?;
+    let metadata = std::fs::metadata(&real).map_err(failed)?;
     if !metadata.is_file() {
         return Err("non è un file (forse è una cartella)".to_owned());
     }
@@ -72,7 +89,7 @@ fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     }
     // One more than allowed: it may have grown meanwhile.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_INPUT_BYTES + 1));
-    File::open(path)
+    File::open(&real)
         .map_err(failed)?
         .take(MAX_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)

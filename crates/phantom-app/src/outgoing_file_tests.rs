@@ -139,8 +139,78 @@ fn a_pipe_is_refused_without_waiting() {
     assert!(made.expect("mkfifo").success());
     // On a thread that nobody waits for, or the test would never fail.
     let (done, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || done.send(read(&path).err()));
+    std::thread::spawn(move || done.send(read(&path, None).err()));
     let answer = answer.recv_timeout(std::time::Duration::from_secs(10));
     let error = answer.expect("it waits").expect("refused");
     assert!(error.contains("non è un file"), "{error}");
+}
+
+/// Wherever they are: the cage refuses only those directly in the personal folder.
+#[cfg(unix)]
+#[test]
+fn hidden_files_never_leave() {
+    let folder = Folder::new("hidden");
+    // The personal folder may be inside a hidden one.
+    let home = folder.0.join(".users/ada");
+    for path in ["Documenti/.git/deep", ".ssh"] {
+        std::fs::create_dir_all(home.join(path)).expect("folder");
+    }
+    for path in [
+        "Documenti/a.txt",
+        "Documenti/.b.txt",
+        "Documenti/.git/deep/c.txt",
+        ".ssh/d.txt",
+        "e..txt",
+    ] {
+        std::fs::write(home.join(path), b"testo").expect("write");
+    }
+    for (to, name) in [
+        ("Documenti/.git/deep/c.txt", "innocente.txt"),
+        ("Documenti/.git", "cartella"),
+        ("Documenti/a.txt", "buono.txt"),
+        ("Documenti/a.txt", ".nome.txt"),
+    ] {
+        std::os::unix::fs::symlink(home.join(to), home.join(name)).expect("link");
+    }
+    std::fs::write(folder.0.join("fuori.txt"), b"testo").expect("write");
+    std::fs::write(folder.0.join(".fuori.txt"), b"testo").expect("write");
+
+    let load = |path: PathBuf| read(&path, Some(home.clone()));
+    for path in [
+        "Documenti/a.txt",
+        "Documenti/../Documenti/./a.txt",
+        "Documenti/.git/../a.txt",
+        "e..txt",
+        "buono.txt",
+        "../../fuori.txt",
+    ] {
+        assert!(load(home.join(path)).is_ok(), "{path}");
+    }
+    for path in [
+        "Documenti/.b.txt",
+        "Documenti/.git/deep/c.txt",
+        ".ssh/d.txt",
+        ".ssh/../.ssh/d.txt",
+        "innocente.txt",
+        "cartella/deep/c.txt",
+        ".nome.txt",
+        "../../.fuori.txt",
+    ] {
+        assert_eq!(
+            load(home.join(path)).err().as_deref(),
+            Some(HIDDEN),
+            "{path}"
+        );
+    }
+    // Of another person's hidden folder there is no exception.
+    let file = home.join("Documenti/a.txt");
+    assert_eq!(read(&file, None).err().as_deref(), Some(HIDDEN));
+}
+
+#[test]
+fn hidden_files_are_not_completed() {
+    let folder = Folder::new("tab");
+    std::fs::write(folder.0.join(".nascosto"), b"").expect("write");
+    let typed = format!("{}/.nas", folder.0.display());
+    assert_eq!(crate::tui::complete_path(&typed), typed);
 }
