@@ -16,6 +16,16 @@ It talks to 4.0.0 and 4.1.0: what travels is a text file, as before.
 - The README says how long a file takes, and that of what arrives only the text can be read.
 - A fuzz target for the readers of documents.
 
+### Changed
+- The text of the conversation, and what is being typed, are in the memory that until now
+  held only the keys of the received files (`memfd_secret`). The usual tools do not find
+  them in a copy of the memory, the system never copies them to the disk, and wipes them
+  even if the program is stopped at once. What is on the screen, and what is being sent or
+  received, still passes through ordinary memory. Where the system does not grant that
+  memory the home page says so, and the rest works as before.
+- With very long messages the conversation keeps fewer than 512 lines, but always at
+  least 250.
+
 ## [4.1.0] — 2026-12-23
 
 It talks to 4.0.0: nothing has changed in what travels between the two people.

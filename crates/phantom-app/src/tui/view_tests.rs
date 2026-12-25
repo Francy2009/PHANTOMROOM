@@ -747,3 +747,157 @@ async fn the_help_fits_its_window() {
         println!("{screen}");
     }
 }
+
+/// Runs the test `name` alone, in a process of its own that may lock at most
+/// `kib` KiB of memory: the others use some of it too.
+#[cfg(target_os = "linux")]
+fn alone(name: &str, kib: &str) {
+    let module = module_path!();
+    let module = module.split_once("::").map_or(module, |(_, inner)| inner);
+    let output = std::process::Command::new("sh")
+        .args(["-c", "ulimit -l \"$ALONE\"; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().expect("test program"))
+        .args(["--exact", "--test-threads=1", "--nocapture"])
+        .arg(format!("{module}::{name}"))
+        .env("ALONE", kib)
+        .output()
+        .expect("child");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}{errors}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// Whoever copies the memory of the computer finds at most what is on the
+/// screen, not what was said before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_left_the_screen_is_only_in_secret_memory() {
+    use crate::memory_search::{copies, Wanted};
+    use phantom_mem::{MemorySecurityTier, SecretVec};
+
+    if std::env::var_os("ALONE").is_none() {
+        alone("what_left_the_screen_is_only_in_secret_memory", "8192");
+        return;
+    }
+    let best = SecretVec::new(1).expect("memory").tier();
+    let mut app = chatting();
+    // The limit may count all the programs of the user: the other tests, which
+    // run meanwhile, will give back what they have.
+    for _ in 0..300 {
+        if app.state().text_is_protected() || best != MemorySecurityTier::SecretMemfd {
+            break;
+        }
+        drop(app);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        app = chatting();
+    }
+    assert_eq!(
+        app.state().text_is_protected(),
+        best == MemorySecurityTier::SecretMemfd
+    );
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+    let mut wanted = Vec::new();
+    let secret = || zeroize::Zeroizing::new(format!("ci vediamo {:032x}", rand::random::<u128>()));
+
+    let heard = secret();
+    wanted.push(Wanted::new(
+        "a message of the other person",
+        heard.as_bytes(),
+    ));
+    hear(&mut app, &heard);
+    drop(heard);
+    let sent = secret();
+    wanted.push(Wanted::new("a message of mine", sent.as_bytes()));
+    assert!(app.state.chat_input_mut().push(&sent));
+    drop(sent);
+    terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+    app.state.send_chat(1);
+    terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+    for number in 0..40 {
+        hear(&mut app, &format!("riga {number}"));
+        terminal.draw(|frame| draw(frame, &mut app)).expect("draw");
+    }
+    // It is still there for who scrolls up.
+    assert_eq!(app.state().chat().len(), 42);
+    let found = copies(&wanted);
+    if app.state().text_is_protected() {
+        assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");
+    } else {
+        // Nothing to hide them in: this also shows that the search works.
+        assert!(found.iter().all(|(_, copies)| *copies == 1), "{found:?}");
+    }
+    app.state.panic();
+    let found = copies(&wanted);
+    assert!(found.iter().all(|(_, copies)| *copies == 0), "{found:?}");
+}
+
+/// The text taken out of a document is kept like the messages: neither the
+/// sandbox nor whoever read the document leaves a copy of it around.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_text_of_a_document_is_only_in_secret_memory() {
+    use crate::memory_search::{copies, Wanted};
+    use crate::outgoing_file::load_file;
+    use crossterm::event::Event;
+    use phantom_mem::{MemorySecurityTier, SecretVec};
+
+    if std::env::var_os("ALONE").is_none() {
+        alone("the_text_of_a_document_is_only_in_secret_memory", "8192");
+        return;
+    }
+    let best = SecretVec::new(1).expect("memory").tier();
+    let documents = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../phantom-wasm-cdr/tests/documents/libreoffice"
+    );
+    // Written in the program, where nobody looks: in the documents it is compressed.
+    let text = "Perché l'accelerazione è costante? «Sì», disse l'ufficio; efficiente, flusso.";
+    let wanted = [Wanted::new("the text of a document", text.as_bytes())];
+    for extension in ["pdf", "docx"] {
+        let path = std::path::PathBuf::from(format!("{documents}.{extension}"));
+        let mut file = load_file(path.clone()).await.expect("loaded");
+        // As above, the other tests will give memory back.
+        for _ in 0..300 {
+            if file.payload.tier() == best {
+                break;
+            }
+            drop(file);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            file = load_file(path.clone()).await.expect("loaded");
+        }
+        assert_eq!(file.payload.tier(), best);
+        let shown = String::from_utf8_lossy(file.payload.as_slice()).contains(text);
+        assert!(shown, "{extension}: the text to look for is not there");
+        let expected = usize::from(best != MemorySecurityTier::SecretMemfd);
+        assert_eq!(copies(&wanted)[0].1, expected, "{extension}: loaded");
+
+        // Kept among the files of the conversation, read, and closed.
+        let mut app = chatting();
+        app.state
+            .store_file(file.name.clone(), file.kind, 0, 0, file.payload.clone())
+            .expect("store");
+        drop(file);
+        app.open_file("1");
+        assert!(render(&mut app).contains("Relazione di fisica"));
+        app.on_event(&Event::FocusLost);
+        assert_eq!(copies(&wanted)[0].1, 0, "{extension}: closed");
+    }
+}
+
+/// Without that memory everything works, and the home page says it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn weaker_memory_is_said_and_works() {
+    if std::env::var_os("ALONE").is_none() {
+        alone("weaker_memory_is_said_and_works", "0");
+        return;
+    }
+    let mut app = TuiApp::new(None, false).expect("app");
+    // The administrator may lock memory whatever the limit is.
+    let is_said = render_on(&mut app, 80, 24).contains("Manca la memoria protetta");
+    assert_eq!(is_said, !app.state().text_is_protected());
+    let mut app = chatting();
+    hear(&mut app, "ciao");
+    assert!(render(&mut app).contains("ciao"));
+}

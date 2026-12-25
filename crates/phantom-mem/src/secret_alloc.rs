@@ -740,8 +740,12 @@ mod tests {
                 .iter()
                 .flat_map(|secret| secret.iter())
                 .all(|byte| *byte == 7));
-            let last = secrets.last().expect("one area at least");
-            assert_ne!(last.tier(), MemorySecurityTier::SecretMemfd);
+            // Any of them, not only the first ones: other programs of the same
+            // user may give back meanwhile what they had.
+            let strongest = secrets
+                .iter()
+                .filter(|secret| secret.tier() == MemorySecurityTier::SecretMemfd);
+            assert!(strongest.count() * len <= LIMIT);
         }
     }
 

@@ -10,61 +10,13 @@ use phantom_crypto::RoomCode;
 use phantom_mem::{RamVault, SecretVec, DEFAULT_VAULT_QUOTA_BYTES};
 use phantom_net::{IncomingFile, MetronomeGear};
 use phantom_wasm_cdr::CdrKind;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
+use crate::chat_log::{ChatLog, Typed};
 use crate::session::MAX_CHAT_BYTES;
-
-/// Maximum number of retained chat lines.
-pub const MAX_CHAT_LINES: usize = 512;
 
 /// Longest code that can be typed, in bytes: twice what is needed.
 pub const MAX_CODE_INPUT_BYTES: usize = 256;
-
-/// Text being typed. It has its place in memory from the beginning: growing
-/// would leave a copy of it behind, and nobody would wipe that one.
-pub struct Typed {
-    text: Zeroizing<String>,
-    limit: usize,
-}
-
-impl Typed {
-    fn new(limit: usize) -> Self {
-        Self {
-            text: Zeroizing::new(String::with_capacity(limit)),
-            limit,
-        }
-    }
-
-    /// Adds `text` at the end, if all of it fits. Returns whether it did.
-    pub fn push(&mut self, text: &str) -> bool {
-        let fits = text.len() <= self.limit - self.text.len();
-        if fits {
-            self.text.push_str(text);
-        }
-        fits
-    }
-
-    /// Removes the last character.
-    pub fn pop(&mut self) {
-        self.text.pop();
-    }
-
-    /// Puts `text` in place of what was there, if it fits. Returns whether it
-    /// did.
-    pub fn replace(&mut self, text: &str) -> bool {
-        let fits = text.len() <= self.limit;
-        if fits {
-            self.clear();
-            self.text.push_str(text);
-        }
-        fits
-    }
-
-    /// Wipes it.
-    pub fn clear(&mut self) {
-        self.text.zeroize();
-    }
-}
 
 /// Screens of the linear flow: home → room → verify → chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -147,38 +99,6 @@ pub enum FileCard {
     Kept(u64),
     /// It did not arrive, for this reason.
     Missed(&'static str),
-}
-
-/// Ephemeral chat line.
-#[derive(Debug)]
-pub struct ChatLine {
-    /// Author.
-    pub from: ChatParty,
-    /// Zeroizing text. For a file of the other person, its name.
-    pub text: Zeroizing<String>,
-    /// Present on what this side sent.
-    pub outgoing: Option<Outgoing>,
-    /// Present on a file of the other person.
-    pub file: Option<FileCard>,
-}
-
-impl ChatLine {
-    /// Creates a chat line.
-    #[must_use]
-    pub fn new(from: ChatParty, text: impl Into<String>) -> Self {
-        Self {
-            from,
-            text: Zeroizing::new(text.into()),
-            outgoing: None,
-            file: None,
-        }
-    }
-
-    /// Text view.
-    #[must_use]
-    pub fn text(&self) -> &str {
-        self.text.as_str()
-    }
 }
 
 /// A file stored in the RAM vault.
@@ -284,7 +204,7 @@ pub struct AppState {
     sas: Option<SasCode>,
     local_sas_confirmed: bool,
     peer_sas_confirmed: bool,
-    chat: Vec<ChatLine>,
+    chat: ChatLog,
     chat_input: Typed,
     files: Vec<FileEntry>,
     incoming: Option<IncomingFile>,
@@ -305,13 +225,13 @@ impl AppState {
         Ok(Self {
             screen: Screen::Home,
             room_code: None,
-            join_input: Typed::new(MAX_CODE_INPUT_BYTES),
+            join_input: Typed::new(MAX_CODE_INPUT_BYTES)?,
             joining: false,
             sas: None,
             local_sas_confirmed: false,
             peer_sas_confirmed: false,
-            chat: Vec::new(),
-            chat_input: Typed::new(MAX_CHAT_BYTES),
+            chat: ChatLog::new()?,
+            chat_input: Typed::new(MAX_CHAT_BYTES)?,
             files: Vec::new(),
             incoming: None,
             next_file_id: 1,
@@ -362,7 +282,7 @@ impl AppState {
     /// Code being typed on the "connect" page.
     #[must_use]
     pub fn join_input(&self) -> &str {
-        &self.join_input.text
+        self.join_input.text()
     }
 
     /// Changes the code being typed.
@@ -430,14 +350,14 @@ impl AppState {
 
     /// Chat lines.
     #[must_use]
-    pub fn chat(&self) -> &[ChatLine] {
+    pub const fn chat(&self) -> &ChatLog {
         &self.chat
     }
 
     /// Chat input.
     #[must_use]
     pub fn chat_input(&self) -> &str {
-        &self.chat_input.text
+        self.chat_input.text()
     }
 
     /// Changes the chat input.
@@ -451,20 +371,18 @@ impl AppState {
         if !self.session_active {
             return;
         }
-        let text = self.chat_input().trim().to_owned();
+        let text = self.chat_input.text().trim();
         if text.is_empty() {
             return;
         }
-        self.add_chat(ChatParty::Local, text);
-        if let Some(line) = self.chat.last_mut() {
-            line.outgoing = Some(Outgoing::new(id));
-        }
+        let sent = Some(Outgoing::new(id));
+        self.chat.push(ChatParty::Local, text, sent, None);
         self.chat_input.clear();
     }
 
     /// The other person has every message up to number `last`, included.
     pub fn chat_delivered(&mut self, last: u64) {
-        for sent in self.chat.iter_mut().filter_map(|l| l.outgoing.as_mut()) {
+        for sent in self.chat.outgoing_mut() {
             if sent.id <= last && sent.is_travelling() {
                 sent.delivery = Delivery::Delivered;
             }
@@ -473,7 +391,7 @@ impl AppState {
 
     /// Message number `id` never left.
     pub fn chat_not_sent(&mut self, id: u64) {
-        for sent in self.chat.iter_mut().filter_map(|l| l.outgoing.as_mut()) {
+        for sent in self.chat.outgoing_mut() {
             if sent.id == id {
                 sent.delivery = Delivery::Failed;
             }
@@ -493,25 +411,26 @@ impl AppState {
     /// Messages and files sent and not confirmed yet.
     #[must_use]
     pub fn travelling(&self) -> usize {
-        let chat = self.chat.iter().filter_map(|line| line.outgoing);
-        let files = self.files.iter().filter_map(|file| file.outgoing);
-        chat.chain(files).filter(Outgoing::is_travelling).count()
+        let files = self.files.iter().filter_map(|file| file.outgoing.as_ref());
+        let all = self.chat.outgoing().chain(files);
+        all.filter(|sent| sent.is_travelling()).count()
     }
 
     /// Appends a chat line.
-    pub fn add_chat(&mut self, from: ChatParty, text: impl Into<String>) {
-        if self.chat.len() >= MAX_CHAT_LINES {
-            self.chat.remove(0);
-        }
-        self.chat.push(ChatLine::new(from, text));
+    pub fn add_chat(&mut self, from: ChatParty, text: &str) {
+        self.chat.push(from, text, None, None);
     }
 
     /// Appends what became of the other person's file called `name`.
-    pub fn add_file_card(&mut self, name: String, card: FileCard) {
-        self.add_chat(ChatParty::Peer, name);
-        if let Some(line) = self.chat.last_mut() {
-            line.file = Some(card);
-        }
+    pub fn add_file_card(&mut self, name: &str, card: FileCard) {
+        self.chat.push(ChatParty::Peer, name, None, Some(card));
+    }
+
+    /// What is written and typed is in the strongest memory there is. If not,
+    /// the person has to know.
+    #[must_use]
+    pub fn text_is_protected(&self) -> bool {
+        self.chat.is_protected() && self.chat_input.is_protected() && self.join_input.is_protected()
     }
 
     /// The file of the other person that is arriving.
@@ -755,31 +674,6 @@ mod tests {
         assert!(state.incoming().is_none());
         assert!(state.join_input().is_empty());
         assert!(!state.session_active());
-    }
-
-    /// What is typed never moves in memory, and nothing of it stays behind.
-    #[test]
-    fn typed_text_keeps_its_place_and_is_wiped() {
-        let mut typed = Typed::new(16);
-        let place = typed.text.as_ptr();
-        assert!(typed.push("volpe panda "));
-        assert!(!typed.push("gufo!"), "one byte too many");
-        assert!(typed.push("gufo"));
-        typed.pop();
-        assert_eq!(*typed.text, "volpe panda guf");
-        assert!(!typed.replace(&"a".repeat(17)));
-        assert!(typed.replace("rana"));
-        assert_eq!(*typed.text, "rana");
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            crate::memory_search::bytes_at(place, 16),
-            *b"rana\0\0\0\0\0\0\0\0\0\0\0\0"
-        );
-        typed.clear();
-        #[cfg(target_os = "linux")]
-        assert_eq!(crate::memory_search::bytes_at(place, 16), [0; 16]);
-        assert!(typed.push("sedici caratteri"), "the same room as before");
-        assert_eq!(typed.text.as_ptr(), place);
     }
 
     #[test]

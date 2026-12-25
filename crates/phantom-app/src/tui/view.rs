@@ -22,7 +22,8 @@ use super::{
     gear_label, kind_label, CodeHint, Flow, MenuItem, Overlay, TuiApp, CODE_FIELDS, MENU,
     PANIC_FLUSH_DELAY,
 };
-use crate::app_state::{ChatLine, ChatParty, Delivery, FileEntry, Screen};
+use crate::app_state::{ChatParty, Delivery, FileEntry, Screen};
+use crate::chat_log::{ChatLine, ChatLog};
 use crate::cover::CoverStatus;
 use crate::hardening::tell;
 use crate::observers::Severity;
@@ -354,6 +355,10 @@ fn observer_badge(app: &TuiApp) -> Span<'static> {
     }
 }
 
+/// Shown when the text of the conversation is not in `memfd_secret`.
+const WEAKER_MEMORY: &str =
+    "! Manca la memoria protetta (serve Linux 6.5): la chat è in quella normale.";
+
 /// Lines describing what may give the conversation away (Home screen).
 fn observer_lines(app: &TuiApp) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -484,7 +489,10 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
     lines.extend([Line::default(), Line::from(crate::DISCLAIMER.join(" "))]);
     // A small terminal leaves out what comes last.
-    let warnings = observer_lines(app);
+    let mut warnings = observer_lines(app);
+    if !app.state().text_is_protected() {
+        warnings.push(Line::styled(WEAKER_MEMORY, Style::new().fg(WARN)));
+    }
     if !warnings.is_empty() {
         lines.push(Line::default());
         lines.extend(warnings);
@@ -819,7 +827,7 @@ const CHAT_MARGIN: usize = 10;
 
 /// What is before row number `row` of a message. It is on every row: a message
 /// cannot show one that looks like the beginning of another.
-fn chat_margin(line: &ChatLine, row: usize) -> Vec<Span<'static>> {
+fn chat_margin(line: ChatLine<'_>, row: usize) -> Vec<Span<'static>> {
     let (label, style) = match line.from {
         ChatParty::Local => ("tu", Style::new().fg(ACCENT).bold()),
         ChatParty::Peer => ("lui/lei", Style::new().fg(OK).bold()),
@@ -837,7 +845,7 @@ fn chat_margin(line: &ChatLine, row: usize) -> Vec<Span<'static>> {
 }
 
 /// Rows that a line of the conversation takes, `width` columns wide.
-fn rows_of(line: &ChatLine, width: usize) -> usize {
+fn rows_of(line: ChatLine<'_>, width: usize) -> usize {
     match line.file {
         Some(_) => CARD_ROWS,
         None => Rows::new(line.text(), width).count(),
@@ -846,7 +854,7 @@ fn rows_of(line: &ChatLine, width: usize) -> usize {
 
 /// The rows of a line of the conversation, `width` columns wide, without what
 /// is before them.
-fn line_rows(line: &ChatLine, files: &[FileEntry], width: usize) -> Vec<Line<'static>> {
+fn line_rows(line: ChatLine<'_>, files: &[FileEntry], width: usize) -> Vec<Line<'static>> {
     if let Some(card) = line.file {
         return card_rows(card, line.text(), files, width).into();
     }
@@ -863,7 +871,7 @@ fn line_rows(line: &ChatLine, files: &[FileEntry], width: usize) -> Vec<Line<'st
 /// them left out at the bottom. Returns also how many are really left out: at
 /// the top there is nothing more to show.
 fn chat_rows(
-    chat: &[ChatLine],
+    chat: &ChatLog,
     files: &[FileEntry],
     width: usize,
     height: usize,
@@ -918,9 +926,9 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
     // Whoever is reading above goes on reading there while messages arrive.
     let new = std::mem::take(&mut app.chat_below).min(chat.len());
     let mut below = app.chat_scroll;
-    let rows = |line: &ChatLine| rows_of(line, width.saturating_sub(CHAT_MARGIN).max(1));
+    let rows = |line: ChatLine<'_>| rows_of(line, width.saturating_sub(CHAT_MARGIN).max(1));
     if below > 0 {
-        below += chat[chat.len() - new..].iter().map(rows).sum::<usize>();
+        below += chat.iter().rev().take(new).map(rows).sum::<usize>();
     }
     let (lines, below) = chat_rows(chat, files, width, height, below);
     app.chat_scroll = below;
@@ -931,7 +939,7 @@ fn draw_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
             .rev()
             .take_while(|line| {
                 let is_below = left > 0;
-                left = left.saturating_sub(rows(line));
+                left = left.saturating_sub(rows(*line));
                 is_below
             })
             .any(|line| line.file.is_some_and(|card| is_new(card, files)));

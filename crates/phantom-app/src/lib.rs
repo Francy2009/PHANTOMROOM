@@ -5,6 +5,7 @@
 //! without a terminal.
 
 pub mod app_state;
+pub mod chat_log;
 pub mod cover;
 pub mod delivery;
 pub mod hardening;
@@ -16,9 +17,9 @@ pub mod session;
 pub mod tui;
 
 pub use app_state::{
-    AppEvent, AppState, ChatLine, ChatParty, Delivery, FileEntry, Outgoing, PreviewBuffer, Screen,
-    MAX_CHAT_LINES,
+    AppEvent, AppState, ChatParty, Delivery, FileEntry, Outgoing, PreviewBuffer, Screen,
 };
+pub use chat_log::{ChatLine, ChatLog, MAX_CHAT_LINES};
 pub use session::{
     FileFailure, ProgressStep, SessionCommand, SessionError, SessionEvent, SessionHandle,
 };

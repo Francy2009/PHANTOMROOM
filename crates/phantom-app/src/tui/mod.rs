@@ -843,14 +843,14 @@ impl TuiApp {
         self.chat_below = 0;
     }
 
-    fn system(&mut self, text: impl Into<String>) {
-        self.state.add_chat(ChatParty::System, text);
+    fn system(&mut self, text: impl AsRef<str>) {
+        self.state.add_chat(ChatParty::System, text.as_ref());
         self.show_newest();
     }
 
     /// Shows what became of a file of the other person. As for the messages,
     /// whoever is reading above stays there: see `draw_chat`.
-    fn show_card(&mut self, name: String, card: FileCard) {
+    fn show_card(&mut self, name: &str, card: FileCard) {
         self.state.add_file_card(name, card);
         self.chat_below = self.chat_below.saturating_add(1);
     }
@@ -1228,7 +1228,7 @@ impl TuiApp {
                 self.enter_chat_if_ready();
             }
             SessionEvent::Chat { text, shown } => {
-                self.state.add_chat(ChatParty::Peer, text);
+                self.state.add_chat(ChatParty::Peer, &text);
                 // Whoever is reading above stays there: see `draw_chat`.
                 self.chat_below = self.chat_below.saturating_add(1);
                 shown.confirm();
@@ -1258,7 +1258,7 @@ impl TuiApp {
                     .state
                     .set_incoming(None)
                     .map_or_else(|| "(nome sconosciuto)".to_owned(), |file| file.name);
-                self.show_card(name, FileCard::Missed(why_missed(&error)));
+                self.show_card(&name, FileCard::Missed(why_missed(&error)));
             }
             SessionEvent::File {
                 name,
@@ -1282,7 +1282,7 @@ impl TuiApp {
                     Ok(id) => FileCard::Kept(id),
                     Err(_) => FileCard::Missed("memoria piena: non l'ho tenuto"),
                 };
-                self.show_card(name, card);
+                self.show_card(&name, card);
             }
             SessionEvent::PeerPanic => {
                 self.state.panic();

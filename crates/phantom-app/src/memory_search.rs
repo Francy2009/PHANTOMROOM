@@ -81,13 +81,3 @@ pub fn copies(wanted: &[Wanted]) -> Vec<(&'static str, usize)> {
     buffer.zeroize();
     wanted.iter().map(|one| one.what).zip(found).collect()
 }
-
-/// The bytes at `address`, whatever is there now.
-pub fn bytes_at(address: *const u8, length: usize) -> Vec<u8> {
-    let mut bytes = vec![0; length];
-    File::open("/proc/self/mem")
-        .expect("memory")
-        .read_exact_at(&mut bytes, address as u64)
-        .expect("this address exists");
-    bytes
-}
