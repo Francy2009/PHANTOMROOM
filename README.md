@@ -142,15 +142,24 @@ Every message and file that you send has a tick:
 
 ### Files, and why you do not see the pictures
 
-You can send plain text and PNG, JPEG or WebP pictures, up to 8 MiB. Whoever receives a text reads
-it with `/apri`. **Whoever receives a picture sees only its size:**
+You can send plain text, PDF and DOCX documents, and PNG, JPEG or WebP pictures, up to 8 MiB.
+**Of what arrives only the text can be read**, with `/apri`, because everything stays in RAM: the app
+never writes on the disk and does not open other programs.
+
+| You send | What arrives, and what the other person sees |
+| --- | --- |
+| Plain text | all of it |
+| PDF or DOCX | **only its text**, as a text file (`report.pdf` becomes `report.pdf.txt`). The layout and the pictures are lost. A scanned document, which is made of pictures, cannot be sent, unless the scanner added the text |
+| A picture | the picture, but only its name and its size are shown |
+
+This is what `/apri` shows for a picture:
 
 <p align="center"><img src="docs/images/picture.png" width="800" alt="What /apri shows for a picture: its size in pixels, that it was rebuilt without metadata, and that the terminal does not show pictures."></p>
 
 This is not a fault of your computer. A terminal draws letters, and phantom has no viewer. It cannot
-give the picture to another program either, and there is no command to save it: the app never
-writes on the disk, and the kernel refuses to let it start other programs. So for now a picture can be
-sent and received, but not looked at.
+give the picture to another program either, and there is no command to save it: the kernel refuses to
+let the app write on the disk or start other programs. So for now a picture can be sent and received,
+but not looked at.
 
 What else to know about files:
 
@@ -158,6 +167,15 @@ What else to know about files:
   you open it, or a red one that says why it did not arrive.
 - Before a picture leaves, its position, date, camera and other hidden data are taken out. The name of
   the file is sent.
+- The text is taken out of a document on your computer, and the document itself never leaves. Its author,
+  comments and deleted revisions stay with you. **Text that the page covers does leave**, for example under a
+  black rectangle, and so does the invisible one of a PDF or of a Word style: read it with `/apri`, which shows exactly what was sent.
+- The text of a PDF comes out in the order in which the page draws it: tables and columns may be mixed up, and
+  Arabic and Hebrew may be reversed. Of a DOCX the headers, the footers and the numbers of the lists are left out.
+  Documents with a password are refused.
+- A file takes as long as the rhythm of whoever sends it allows. 1 MB: a minute with `/velocita lenta`, 8 seconds with
+  `normale`, 2 with `veloce`. 8 MiB: 9 minutes, 66 seconds, 18 seconds. `--percorsi` changes nothing. The times of
+  `normale` and `veloce` were measured on a private Tor network: the public one can be slower.
 - Pictures can have about 4 million pixels at most (2 million for a progressive JPEG), and 4096 on
   a side: many photos of a telephone are too big. Animated ones are refused.
 - Files are read from your personal folder, `/tmp`, connected disks and the folder where you started
@@ -263,9 +281,10 @@ to read what came before.
 **Messages are numbered.** If one went missing, the app would say so and stop confirming. A modified app
 can lie about what it received, but cannot confirm something that you did not send.
 
-**Files are opened in a closed box.** Pictures and text are taken apart by a small WebAssembly program with
-no access to files, network or clock, with limits on memory and time. A picture is rebuilt from its
-pixels. Text loses the characters that give orders to the terminal or turn its direction around.
+**Files are opened in a closed box.** Pictures, documents and text are taken apart by a small WebAssembly program
+with no access to files, network or clock, with limits on memory and time. A picture is rebuilt from its
+pixels. A PDF or DOCX is opened only by whoever sends it: what travels is a text, and nobody has to open a
+document that comes from somebody else. Text loses the characters that give orders to the terminal or turn its direction around.
 
 ### 3. At the end
 
@@ -304,7 +323,7 @@ code inside phantom, the kernel would still refuse what is in the list on the ri
 | **Rust**, with `unsafe` code allowed only in `phantom-mem` | The compiler excludes many mistakes with memory. The part where it cannot help is small, and is tested on its own |
 | **[Arti](https://arti.torproject.org)**, the Tor client written in Rust | Tor is inside the program: nothing to install, and its data can stay in RAM |
 | **X25519 + ML-KEM-768, XChaCha20-Poly1305, BLAKE3, Argon2id** | Known algorithms, from public libraries. Only the splitting of `--percorsi` (Shamir, 2 of 3) is code of ours |
-| **WebAssembly, interpreted ([wasmi](https://github.com/wasmi-labs/wasmi))** for files | Decoders of pictures often have mistakes that a hostile file can use. Here they lead into a box with nothing in it |
+| **WebAssembly, interpreted ([wasmi](https://github.com/wasmi-labs/wasmi))** for files | Decoders of pictures and documents often have mistakes that a hostile file can use. Here they lead into a box with nothing in it |
 | **Landlock and seccomp** | The limits are set by the kernel, and the program cannot take them away again |
 | **A terminal ([ratatui](https://ratatui.rs))** | No graphics, no browser inside, no JavaScript: fewer things that can go wrong. The price is that pictures cannot be seen |
 

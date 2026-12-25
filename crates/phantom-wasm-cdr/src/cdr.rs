@@ -13,6 +13,11 @@ pub use crate::limits::{
 /// the guest, about 4 million pixels.
 pub const FUEL_BUDGET: u64 = 10_000_000_000;
 
+/// Fuel budget for the text of a document: a PDF of a few hundred pages, whose
+/// characters are placed one by one, takes more than any picture. Only who
+/// sends the document waits for it.
+pub const DOCUMENT_FUEL_BUDGET: u64 = 60_000_000_000;
+
 /// Maximum accepted image width or height.
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 
@@ -75,6 +80,57 @@ impl CdrKind {
             Self::Jpeg => "JPEG",
             Self::WebP => "WebP",
             Self::Text => "text",
+        }
+    }
+}
+
+/// A document of which the sandbox takes out the text.
+///
+/// It is not a [`CdrKind`], on purpose: those are what one person can send to
+/// the other, and nobody has to open a document that comes from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DocumentKind {
+    /// Portable Document Format.
+    Pdf,
+    /// Word document (an Office Open XML archive).
+    Docx,
+}
+
+impl DocumentKind {
+    /// Where the readers of PDF look for its beginning.
+    const PDF_START: usize = 1024;
+
+    /// Detects a document from its magic bytes. Any ZIP archive counts as a
+    /// DOCX: the guest refuses the others.
+    #[must_use]
+    pub fn detect(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"PK\x03\x04") {
+            return Some(Self::Docx);
+        }
+        let start = &bytes[..bytes.len().min(Self::PDF_START)];
+        // A text may speak of the marker, but not begin with it after bytes
+        // that are not text.
+        let marker = start.windows(5).position(|five| five == b"%PDF-")?;
+        let only_blanks = start[..marker].iter().all(u8::is_ascii_whitespace);
+        let is_text = std::str::from_utf8(bytes).is_ok();
+        (only_blanks || !is_text).then_some(Self::Pdf)
+    }
+
+    /// Guest ABI discriminator, after those of [`CdrKind`].
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Pdf => 4,
+            Self::Docx => 5,
+        }
+    }
+
+    /// Human-readable label used by the UI.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF",
+            Self::Docx => "DOCX",
         }
     }
 }

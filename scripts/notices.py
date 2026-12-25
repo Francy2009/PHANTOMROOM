@@ -23,7 +23,7 @@ COLLECTED = ROOT / "scripts/notices"
 OUTPUT = ROOT / "crates/phantom-app/NOTICES.txt"
 SOURCE = "https://github.com/Francy2009/PHANTOMROOM"
 
-# The program, and the image decoder that it carries and runs in a sandbox.
+# The program, and the decoder of files that it carries and runs in a sandbox.
 WORKSPACES = [
     ("crates/phantom-app/Cargo.toml", "x86_64-unknown-linux-gnu"),
     ("wasm-guests/cdr-guest/Cargo.toml", "wasm32-unknown-unknown"),
@@ -50,6 +50,7 @@ COMPATIBLE_WITH_THE_AGPL = {
 # Start of the address of the repository, and file in scripts/notices.
 PUBLISHED_WITHOUT_TEXT = {
     "https://github.com/bytecodealliance/wasm-tools": "wasmparser.txt",
+    "https://github.com/dropbox/rust-alloc-no-stdlib": "alloc-stdlib.txt",
     "https://github.com/reem/rust-void": "void.txt",
     "https://github.com/rust-amplify/amplify-num": "amplify_num.txt",
     "https://github.com/rust-bakery/cookie-factory": "cookie-factory.txt",

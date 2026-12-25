@@ -1,4 +1,8 @@
 //! A file chosen by the person, read once and passed through the CDR sandbox.
+//!
+//! Of a PDF or DOCX document only the text leaves, as a text file: the other
+//! person has nothing that could open the document, and does not have to trust
+//! it.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -6,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use phantom_mem::SecretVec;
-use phantom_net::clean_name;
+use phantom_net::{clean_name, MAX_NAME_CHARS};
 use phantom_wasm_cdr::{
-    strip_metadata, CdrEngine, CdrError, CdrKind, MAX_IMAGE_DIMENSION, MAX_INPUT_BYTES,
+    strip_metadata, CdrEngine, CdrError, CdrKind, DocumentKind, MAX_IMAGE_DIMENSION,
+    MAX_INPUT_BYTES,
 };
 use zeroize::Zeroizing;
 
@@ -25,14 +30,16 @@ pub struct LoadedFile {
     pub name: String,
     /// Content class.
     pub kind: CdrKind,
+    /// The document that the text was taken from, if it was one.
+    pub document: Option<DocumentKind>,
     /// Image width.
     pub width: u32,
     /// Image height.
     pub height: u32,
     /// Sanitised payload (used for the local preview and vault storage).
     pub payload: Arc<SecretVec>,
-    /// What goes to the other person: the text as it is shown here, or the
-    /// picture without its metadata. Their sandbox rebuilds it again.
+    /// What goes to the other person: the text as it is shown here, also when
+    /// it comes from a document, or the picture without its metadata. Their sandbox rebuilds it again.
     pub sent: Arc<SecretVec>,
 }
 
@@ -42,9 +49,7 @@ pub async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
         let name = path
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        prepare(&clean_name(&name), &read(&path)?)
-            .map(Arc::new)
-            .map_err(explain)
+        prepare(&clean_name(&name), &read(&path)?).map(Arc::new)
     })
     .await
     .map_err(|_| explain(CdrError::GuestLoadFailed))?
@@ -76,15 +81,22 @@ fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 
 /// Makes what is sent and what is shown here. The second comes from the first:
 /// nothing goes to the other person that is not seen on this side.
-fn prepare(name: &str, bytes: &[u8]) -> Result<LoadedFile, CdrError> {
+fn prepare(name: &str, bytes: &[u8]) -> Result<LoadedFile, String> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(explain(CdrError::InputTooLarge));
+    }
+    match DocumentKind::detect(bytes) {
+        Some(kind) => prepare_document(name, bytes, kind),
+        None => prepare_file(name, bytes).map_err(explain),
+    }
+}
+
+fn prepare_file(name: &str, bytes: &[u8]) -> Result<LoadedFile, CdrError> {
     let secret = |bytes: &[u8]| {
         SecretVec::from_slice(bytes)
             .map(Arc::new)
             .map_err(|_| CdrError::HostWorkingSetExceeded)
     };
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(CdrError::InputTooLarge);
-    }
     let kind = CdrKind::detect(bytes);
     let (output, sent) = if kind == CdrKind::Text {
         let output = CdrEngine::sanitize(bytes, kind)?;
@@ -101,11 +113,64 @@ fn prepare(name: &str, bytes: &[u8]) -> Result<LoadedFile, CdrError> {
     Ok(LoadedFile {
         name: name.to_owned(),
         kind,
+        document: None,
         width: output.width,
         height: output.height,
         sent: sent.unwrap_or_else(|| Arc::clone(&payload)),
         payload,
     })
+}
+
+fn prepare_document(name: &str, bytes: &[u8], kind: DocumentKind) -> Result<LoadedFile, String> {
+    let output =
+        CdrEngine::document_text(bytes, kind).map_err(|error| explain_document(kind, error))?;
+    if output.payload.as_slice().is_empty() {
+        return Err(format!(
+            "in questo {} non ho trovato testo da inviare (forse è una scansione: di un documento \
+             parte solo il testo)",
+            kind.label()
+        ));
+    }
+    let payload = Arc::new(output.payload);
+    Ok(LoadedFile {
+        name: name_of_text(name),
+        kind: output.kind,
+        document: Some(kind),
+        width: output.width,
+        height: output.height,
+        sent: Arc::clone(&payload),
+        payload,
+    })
+}
+
+/// The name says that what arrives is a text and not the document.
+fn name_of_text(document: &str) -> String {
+    const EXTENSION: &str = ".txt";
+    let room = MAX_NAME_CHARS - EXTENSION.len();
+    let mut name: String = document.chars().take(room).collect();
+    name.push_str(EXTENSION);
+    name
+}
+
+fn explain_document(kind: DocumentKind, error: CdrError) -> String {
+    match error {
+        CdrError::Malformed(_) => match kind {
+            DocumentKind::Pdf => {
+                "questo PDF è danneggiato, protetto da una password o troppo lungo".to_owned()
+            }
+            DocumentKind::Docx => "non è un DOCX che so leggere: è danneggiato, protetto da una \
+                                   password o troppo lungo, oppure è un archivio o un documento \
+                                   di un altro tipo"
+                .to_owned(),
+        },
+        CdrError::SandboxTrapOrQuotaExceeded
+        | CdrError::OutputTooLarge
+        | CdrError::HostWorkingSetExceeded => format!(
+            "questo {} è danneggiato, oppure è troppo lungo o complicato da controllare",
+            kind.label()
+        ),
+        error => explain(error),
+    }
 }
 
 fn explain(error: CdrError) -> String {
@@ -114,7 +179,9 @@ fn explain(error: CdrError) -> String {
             format!("è più grande di {} MiB", MAX_INPUT_BYTES / (1024 * 1024))
         }
         CdrError::InvalidUtf8 | CdrError::Malformed("text") => {
-            "è vuoto, oppure non è né un testo né un'immagine PNG, JPEG o WebP".to_owned()
+            "è vuoto, oppure non è né un testo, né un PDF o DOCX, né un'immagine PNG, \
+             JPEG o WebP"
+                .to_owned()
         }
         CdrError::Malformed(_) | CdrError::ImageTooLarge => format!(
             "l'immagine è danneggiata o animata, ha un lato di più di {MAX_IMAGE_DIMENSION} \
