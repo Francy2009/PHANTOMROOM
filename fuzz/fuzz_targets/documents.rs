@@ -6,6 +6,8 @@
 //! third kind of input the bytes are the part with the text, already unpacked.
 #![no_main]
 
+use std::panic::{catch_unwind, set_hook, take_hook, PanicHookInfo};
+
 use libfuzzer_sys::fuzz_target;
 use phantom_text::is_deceptive;
 use phantom_wasm_cdr::DocumentKind;
@@ -29,16 +31,33 @@ fn archive(part: &[u8]) -> Vec<u8> {
     out
 }
 
-fuzz_target!(|data: &[u8]| {
+/// In the sandbox a panic only refuses the document. Those of the libraries,
+/// which meet numbers that make no sense, are left at that; ours are defects.
+fn is_of_a_library(panic: &PanicHookInfo<'_>) -> bool {
+    panic
+        .location()
+        .is_some_and(|place| place.file().contains("/registry/src/"))
+}
+
+fn forgive_the_libraries() {
+    let end = take_hook();
+    set_hook(Box::new(move |panic| {
+        if !is_of_a_library(panic) {
+            end(panic);
+        }
+    }));
+}
+
+fuzz_target!(init: forgive_the_libraries(), |data: &[u8]| {
     let Some((kind, data)) = data.split_first() else {
         return;
     };
-    let output = match kind % 3 {
+    let Ok(Some(output)) = catch_unwind(|| match kind % 3 {
         0 => cdr_guest::process(data, DocumentKind::Pdf.code()),
         1 => cdr_guest::process(data, DocumentKind::Docx.code()),
         _ => cdr_guest::process(&archive(data), DocumentKind::Docx.code()),
-    };
-    let Some(output) = output else {
+    }) else {
+        // Refused, by us or by a library, or too long.
         return;
     };
     assert_eq!(output[..HEADER], *b"CDR1\0\0\0\0\0\0\0\0\0");

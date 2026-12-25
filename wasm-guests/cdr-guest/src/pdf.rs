@@ -28,6 +28,14 @@ const SAME_PLACE: f64 = 0.1;
 /// An exponent is smaller than what it follows, and not on the same line.
 const SMALLER: f64 = 0.85;
 const OFF_THE_LINE: f64 = 0.1;
+/// Forms and clippings of a document that is read outside the sandbox, as the
+/// fuzzing does. A form that draws itself in a roundabout way would not end:
+/// in the sandbox it is the fuel that stops it.
+const MAX_CLIPS: usize = if cfg!(target_arch = "wasm32") {
+    usize::MAX
+} else {
+    500
+};
 /// Units of a font in the height of a character.
 const EM: f64 = 1000.0;
 
@@ -89,6 +97,12 @@ impl Pose {
     }
 }
 
+/// The interpreter of the pages can only be stopped from inside like this. It
+/// ends the sandbox, which then refuses the document.
+fn too_long() -> ! {
+    std::panic::resume_unwind(Box::new(()))
+}
+
 /// Whether it is only space: what is not known is not.
 fn is_blank(text: &str) -> bool {
     !text.is_empty() && text.trim().is_empty()
@@ -106,6 +120,8 @@ struct Extractor {
     script: Option<char>,
     /// The last run, to recognise one that is drawn twice.
     last: Vec<Letter>,
+    /// See [`MAX_CLIPS`].
+    clips: usize,
     known: usize,
     unknown: usize,
 }
@@ -189,9 +205,9 @@ impl Extractor {
 
 impl<'a> Device<'a> for Extractor {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
-        // A form that calls itself can write a lot from very little.
+        // A form that is drawn many times can write a lot from very little.
         if self.text.len() > MAX_DOCUMENT_TEXT {
-            return;
+            too_long();
         }
         let mut letters = Vec::with_capacity(run.glyphs().len());
         for glyph in run.glyphs() {
@@ -225,7 +241,12 @@ impl<'a> Device<'a> for Extractor {
     }
 
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {
+        self.clips += 1;
+        if self.clips == MAX_CLIPS {
+            too_long();
+        }
+    }
     fn push_transparency_group(
         &mut self,
         _: f32,

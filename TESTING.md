@@ -143,7 +143,7 @@ RUSTUP_TOOLCHAIN=nightly-2026-12-15 .github/scripts/fuzz.sh 60
 | `strangers` | Whoever connects without being invited |
 | `files` | An authenticated but malicious person who sends a file |
 | `images` | The PNG, JPEG, WebP and text decoders; one in 32 of the quick inputs goes through the sandbox too, which must agree |
-| `documents` | The readers of PDF and DOCX, with what a person might be given to send |
+| `documents` | The readers of PDF and DOCX, with what a person might be given to send. A panic inside a library is not reported: in the sandbox it only refuses the document |
 
 When an input breaks something, CI prints it as base64. To try it again:
 
