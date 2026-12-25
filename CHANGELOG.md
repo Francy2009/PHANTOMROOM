@@ -4,7 +4,13 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
-It talks to 4.0.0 and 4.1.0: what travels is a text file, as before.
+## [4.2.0] — 2026-12-25
+
+It talks to 4.0.0 and 4.1.0: the text of a document travels as a text file, as before.
+Only who has 4.2.0 can send PDF and DOCX documents. Whoever receives their text can have
+an older version.
+
+As for 4.0.0, no professional has audited this version.
 
 ### Added
 - PDF and DOCX documents can be sent with `/file`. Only their text leaves, as a text file

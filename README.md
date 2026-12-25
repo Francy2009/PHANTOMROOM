@@ -67,7 +67,7 @@ what is happening.*
 | **System** | Linux 6.2 or newer on an x86-64 processor (Intel or AMD), with Landlock enabled (the file `/sys/kernel/security/lsm` names it). Ubuntu 24.04, Debian 13 and what came after them are fine. Ubuntu 22.04 only with the HWE kernel, Debian 12 not. `uname -rm` tells you what you have. |
 | **Other systems** | There is no version for Windows, macOS or ARM. On an older Linux the program refuses to start: it never runs without its cage. |
 | **USB** | A USB bus that the system can see, because each conversation is guarded by a watch on it. Many virtual machines and containers have none. |
-| **The other person** | The same version of `phantom`, on both sides. 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
+| **The other person** | The same version of `phantom`, on both sides. 4.2.0, 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
 
 ### Get it
 
@@ -352,7 +352,8 @@ other ways to connect. Version 4 is only for the terminal, and only for Tor. Wha
 | Not checked | How things are |
 | --- | --- |
 | By a professional | never |
-| On the public Tor network, between two real computers | version 4 not yet. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| On the public Tor network | this version not yet. With 4.0.0 the author tried it once by hand: the connection, the chat and a picture worked. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| Between two real computers | not confirmed yet |
 | With a real USB bus, with `snowflake` or `webtunnel` bridges, with hibernation | not yet |
 | With a mathematical proof | the model in [`formal/`](formal) is begun, and proves nothing yet |
 | That two computers build exactly the same program | not verified |
