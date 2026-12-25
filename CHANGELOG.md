@@ -32,6 +32,13 @@ As for 4.0.0, no professional has audited this version.
 - With very long messages the conversation keeps fewer than 512 lines, but always at
   least 250.
 
+### Corrected in the documents
+- The README, and this file for 4.0.0, said that hidden files are never read. That is true
+  only of those directly in the personal folder, such as `.ssh`. Those inside other folders,
+  in `/tmp` and on connected disks can be read and sent. The program has not changed.
+- The README said that version 4 had never been tried on the public Tor network. The author
+  has tried 4.0.0 there once.
+
 ## [4.1.0] — 2026-12-23
 
 It talks to 4.0.0: nothing has changed in what travels between the two people.
@@ -94,8 +101,8 @@ with the help of an artificial intelligence.
   other programs, use UDP, wait for connections and turn data into code. The tests
   now try 35 ways out, and all are closed. System calls that newer versions of Linux
   add, such as `fchroot`, are refused too. With `--ponti` the program only reaches
-  the ports of the bridges, and with `--demo` none. **Hidden files and folders can
-  no longer be sent**, nor files outside the personal folder, `/tmp`, connected
+  the ports of the bridges, and with `--demo` none. **The hidden files and
+  folders directly in the personal folder can no longer be sent**, nor files outside the personal folder, `/tmp`, connected
   disks and the folder where the app was started.
 - `phantom --licenze`: the licence of the program and those of everything inside it,
   which releases carry too. They ask for that, and it was not done. A library that
