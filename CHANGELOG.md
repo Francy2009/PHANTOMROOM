@@ -4,6 +4,24 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+It talks to 4.0.0, 4.1.0 and 4.2.0: nothing has changed in what travels between the two people.
+
+### Changed
+- Before the text of a PDF or DOCX leaves, the app shows it and asks. `S` sends it, `N` or
+  `Esc` does not, and `Enter` does nothing. Until now it left at once, and only then the app
+  said that covered text leaves too. The question waits until nothing is being written, and
+  for a moment takes no answer, so that a letter typed by chance does not send anything. The
+  other files leave as before.
+- The home page said that protected memory needs Linux 6.5 even where the system has it but
+  grants too little. Now it says both.
+
+### Corrected in the documents
+- The README, and this file for 4.2.0, said that the comments of a document stay with whoever
+  sends it. That is not true of those drawn on the page of a PDF, such as text boxes and
+  stamps: they are part of what is seen, and their text leaves.
+- The README said that 4.2.0 had never been tried on the public Tor network. The author has
+  tried it there by hand between two terminals, with a PDF too.
+
 ## [4.2.0] — 2026-12-25
 
 It talks to 4.0.0 and 4.1.0: the text of a document travels as a text file, as before.
@@ -18,7 +36,7 @@ As for 4.0.0, no professional has audited this version.
   are lost, and the app says so. The text is taken out on the computer of whoever sends,
   inside the WebAssembly sandbox: the document itself never leaves, with its author, its
   comments and its deleted revisions, and nobody has to open a document that comes from
-  somebody else.
+  somebody else. (Corrected later: the comments drawn on the page of a PDF do leave.)
 - The README says how long a file takes, and that of what arrives only the text can be read.
 - A fuzz target for the readers of documents.
 

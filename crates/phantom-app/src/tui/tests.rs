@@ -751,3 +751,168 @@ async fn a_message_that_does_not_fit_is_never_lost() {
     assert_eq!(first.text().len(), MAX_CHAT_BYTES);
     assert_eq!(deliveries(&app), [Delivery::Travelling]);
 }
+
+/// In a conversation with the other person of `--demo`.
+async fn talking() -> TuiApp {
+    let mut app = TuiApp::new(None, true).expect("app");
+    app.on_event(&key(KeyCode::Char('1')));
+    pump_until(&mut app, |app| app.screen() == Screen::Verify).await;
+    app.on_event(&key(KeyCode::Char('s')));
+    pump_until(&mut app, |app| app.screen() == Screen::Chat).await;
+    app
+}
+
+/// Writes `/file` with one of the documents of the tests.
+fn ask_to_send(app: &mut TuiApp, name: &str) {
+    let documents = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../phantom-wasm-cdr/tests/documents/"
+    );
+    type_text(app, &format!("/file {documents}{name}"));
+    app.on_event(&key(KeyCode::Enter));
+}
+
+/// The sandbox has read the file.
+async fn file_is_ready(app: &mut TuiApp) {
+    let (room, done) = app.jobs.join_next().await.expect("job").expect("done");
+    app.on_done(room, done);
+}
+
+fn asks_about_a_document(app: &TuiApp) -> bool {
+    matches!(app.overlay(), Some(Overlay::ConfirmDocument { .. }))
+}
+
+/// As if the person had been looking at the question for a while.
+fn after_a_while(app: &mut TuiApp) {
+    let Some(Overlay::ConfirmDocument { ready_at, .. }) = &mut app.overlay else {
+        panic!("no question on the screen");
+    };
+    *ready_at = Instant::now();
+}
+
+/// The question can open while somebody is writing: neither a letter typed by
+/// chance nor Enter sends anything.
+#[tokio::test]
+async fn a_document_leaves_only_with_a_deliberate_yes() {
+    let mut app = talking().await;
+    ask_to_send(&mut app, "libreoffice.docx");
+    file_is_ready(&mut app).await;
+    assert!(asks_about_a_document(&app));
+
+    type_text(&mut app, "sono sicuro: sì");
+    after_a_while(&mut app);
+    // The "s" after another letter is part of a word.
+    type_text(&mut app, "ossa");
+    after_a_while(&mut app);
+    app.on_event(&key(KeyCode::Enter));
+    app.on_event(&key(KeyCode::Char('s')));
+    after_a_while(&mut app);
+    app.on_event(&Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    app.on_event(&Event::Paste("s".to_owned()));
+    assert!(asks_about_a_document(&app));
+    assert!(app.state().files().is_empty());
+    assert_eq!(said(&app, "File in invio"), 0);
+
+    after_a_while(&mut app);
+    // Reading does not make the answer wait.
+    app.on_event(&key(KeyCode::PageDown));
+    app.on_event(&key(KeyCode::Char('s')));
+    assert!(app.overlay().is_none() && app.documents.is_empty());
+    assert_eq!(app.state().files().len(), 1);
+    assert_eq!(said(&app, "File in invio: «libreoffice.docx.txt»"), 1);
+    let sent = app.state().files()[0].outgoing;
+    assert!(sent.is_some(), "the session has taken it");
+    app.leave_room();
+}
+
+#[tokio::test]
+async fn a_document_can_be_refused() {
+    let mut app = talking().await;
+    for answer in [KeyCode::Char('n'), KeyCode::Esc] {
+        ask_to_send(&mut app, "libreoffice.pdf");
+        file_is_ready(&mut app).await;
+        if answer != KeyCode::Esc {
+            after_a_while(&mut app);
+        }
+        app.on_event(&key(answer));
+        assert!(app.overlay().is_none() && app.documents.is_empty());
+        assert!(last_line(&app).starts_with("Non inviato: «libreoffice.pdf.txt»"));
+    }
+    assert!(app.state().files().is_empty());
+    assert_eq!(said(&app, "File in invio"), 0);
+
+    // What is not a document leaves at once, as before.
+    let text = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    type_text(&mut app, &format!("/file {text}"));
+    app.on_event(&key(KeyCode::Enter));
+    file_is_ready(&mut app).await;
+    assert!(app.overlay().is_none());
+    assert_eq!(said(&app, "File in invio: «Cargo.toml»"), 1);
+    app.leave_room();
+}
+
+/// The question waits for a message, another question and another window, and
+/// one document waits for the other.
+#[tokio::test]
+async fn the_question_about_a_document_does_not_interrupt() {
+    let mut app = talking().await;
+    ask_to_send(&mut app, "libreoffice.docx");
+    ask_to_send(&mut app, "libreoffice.pdf");
+    type_text(&mut app, "ciao");
+    file_is_ready(&mut app).await;
+    assert!(app.overlay().is_none());
+    assert!(last_line(&app).contains("non parte senza la tua conferma"));
+    type_text(&mut app, " a tutti");
+    assert_eq!(app.state().chat_input(), "ciao a tutti");
+    app.on_event(&key(KeyCode::Esc));
+    app.on_event(&key(KeyCode::Char('n')));
+    assert!(app.overlay().is_none());
+    app.on_event(&key(KeyCode::Enter));
+    assert_eq!(said(&app, "ciao a tutti"), 1);
+    assert!(asks_about_a_document(&app));
+
+    // Never on the screen behind another window, and still there afterwards.
+    after_a_while(&mut app);
+    app.on_event(&Event::FocusLost);
+    assert!(app.overlay().is_none());
+    file_is_ready(&mut app).await;
+    assert!(app.overlay().is_none());
+    app.on_event(&Event::FocusGained);
+    app.on_event(&key(KeyCode::Char('s')));
+    assert!(asks_about_a_document(&app), "it waits again for an answer");
+
+    after_a_while(&mut app);
+    app.on_event(&key(KeyCode::Char('s')));
+    assert_eq!(app.state().files().len(), 1);
+    assert!(asks_about_a_document(&app), "the other one");
+    app.on_event(&key(KeyCode::Char('s')));
+    assert_eq!(app.state().files().len(), 1, "it takes its own answer");
+    app.on_event(&key(KeyCode::Esc));
+    assert!(app.overlay().is_none() && app.documents.is_empty());
+    app.leave_room();
+}
+
+#[tokio::test]
+async fn a_document_does_not_outlive_the_conversation() {
+    let mut app = talking().await;
+    ask_to_send(&mut app, "libreoffice.docx");
+    file_is_ready(&mut app).await;
+    app.on_session_event(SessionEvent::Closed("rete".to_owned()));
+    assert!(app.overlay().is_none() && app.documents.is_empty());
+    assert!(
+        app.status().contains("da confermare non è partito"),
+        "{}",
+        app.status()
+    );
+
+    let mut app = talking().await;
+    ask_to_send(&mut app, "libreoffice.docx");
+    file_is_ready(&mut app).await;
+    assert!(asks_about_a_document(&app));
+    assert_eq!(app.on_event(&key(KeyCode::F(12))), Flow::AbortAfterFlush);
+    assert!(app.documents.is_empty());
+    assert!(app.state().panic_triggered());
+}

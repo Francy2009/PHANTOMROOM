@@ -839,7 +839,7 @@ async fn what_left_the_screen_is_only_in_secret_memory() {
 async fn the_text_of_a_document_is_only_in_secret_memory() {
     use crate::memory_search::{copies, Wanted};
     use crate::outgoing_file::load_file;
-    use crossterm::event::Event;
+    use crossterm::event::{Event, KeyCode};
     use phantom_mem::{MemorySecurityTier, SecretVec};
 
     if std::env::var_os("ALONE").is_none() {
@@ -882,6 +882,64 @@ async fn the_text_of_a_document_is_only_in_secret_memory() {
         assert!(render(&mut app).contains("Relazione di fisica"));
         app.on_event(&Event::FocusLost);
         assert_eq!(copies(&wanted)[0].1, 0, "{extension}: closed");
+
+        // Shown before it leaves, and refused: it is nowhere any more, not
+        // even where nobody can look.
+        let mut app = chatting();
+        let file = load_file(path).await.expect("loaded");
+        let shared = std::sync::Arc::downgrade(&file);
+        app.on_done(app.room, crate::tui::Done::File(Ok(file)));
+        assert!(render(&mut app).contains("Relazione di fisica"));
+        app.on_event(&Event::Key(KeyCode::Esc.into()));
+        assert!(!render(&mut app).contains("Relazione di fisica"));
+        assert!(shared.upgrade().is_none(), "{extension}: still kept");
+        assert_eq!(copies(&wanted)[0].1, 0, "{extension}: refused");
+    }
+}
+
+/// What leaves of a document is read before it does, with what must be known
+/// about it, on any terminal.
+#[tokio::test]
+async fn the_text_of_a_document_is_shown_before_it_leaves() {
+    use crate::outgoing_file::load_file;
+    use crossterm::event::{Event, KeyCode};
+
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../phantom-wasm-cdr/tests/documents/libreoffice.pdf"
+    );
+    let mut app = chatting();
+    let file = load_file(path.into()).await.expect("loaded");
+    let all = String::from_utf8_lossy(file.sent.as_slice()).into_owned();
+    app.on_done(app.room, crate::tui::Done::File(Ok(file)));
+
+    let screen = render_on(&mut app, 80, 24);
+    for wanted in [
+        "Inviare libreoffice.pdf.txt? · righe 1-",
+        "Del PDF parte solo questo testo",
+        "coperto o non si vede",
+        "│ Relazione di fisica",
+        " S  invia      N  non inviare",
+        "N o Esc non inviare",
+    ] {
+        assert!(screen.contains(wanted), "{wanted:?} is missing\n{screen}");
+    }
+
+    // Every word can be read by going down to the end.
+    let mut seen = String::new();
+    for _ in 0..200 {
+        seen.push_str(&render_on(&mut app, 80, 24));
+        app.on_event(&Event::Key(KeyCode::PageDown.into()));
+    }
+    // A wide letter takes two columns, and the second one is empty.
+    seen.retain(|letter| !letter.is_whitespace());
+    for word in all.split_whitespace().filter(|word| word.len() < 60) {
+        assert!(seen.contains(word), "{word:?} is never shown");
+    }
+
+    // A terminal of any size: the program does not stop.
+    for (width, height) in [(1, 1), (9, 5), (12, 7), (30, 10), (300, 90)] {
+        render_on(&mut app, width, height);
     }
 }
 

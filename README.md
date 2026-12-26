@@ -168,9 +168,11 @@ What else to know about files:
 - Before a picture leaves, its position, date, camera and other hidden data are taken out. The name of
   the file is sent.
 - The text is taken out of a document on your computer, and the document itself never leaves. Its author,
-  comments and deleted revisions stay with you. **Text that the page covers does leave**, for example
-  under a black rectangle, and so does the invisible one of a PDF or of a Word style: read it with
-  `/apri`, which shows exactly what was sent.
+  comments and deleted revisions stay with you, except the text boxes and the stamps drawn on the page of
+  a PDF, which are part of what is seen. **Text that the page covers does leave**, for example under a
+  black rectangle, and so does the invisible one of a PDF or of a Word style.
+- In the versions after 4.2.0 you read that text before it leaves: `S` sends it, `N` or `Esc` does not,
+  and `Enter` does nothing. 4.2.0 sends it at once, and `/apri` shows what was sent.
 - The text of a PDF comes out in the order in which the page draws it: tables and columns may be mixed
   up, Arabic and Hebrew may be reversed, and what was typed into a form may be missing. Of a DOCX the
   headers, the footers and the numbers of the lists are left out, and `[formula]` stands for a formula.
@@ -355,7 +357,7 @@ other ways to connect. Version 4 is only for the terminal, and only for Tor. Wha
 | Not checked | How things are |
 | --- | --- |
 | By a professional | never |
-| On the public Tor network | this version not yet. With 4.0.0 the author tried it once by hand: the connection, the chat and a picture worked. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| On the public Tor network | only by hand, by the author, between two terminals: the connection, the chat, a picture with 4.0.0 and a PDF with 4.2.0 worked. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
 | Between two real computers | not confirmed yet |
 | With a real USB bus, with `snowflake` or `webtunnel` bridges, with hibernation | not yet |
 | With a mathematical proof | the model in [`formal/`](formal) is begun, and proves nothing yet |
