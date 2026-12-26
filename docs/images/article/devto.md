@@ -94,7 +94,7 @@ At the end, or when you press `F12`, the program overwrites its memory with zero
 
 `phantom --demo` opens a practice room with a simulated person and no network.
 
-**[LINK TO THE CODE: ADD BEFORE PUBLISHING]**
+The code is on GitHub: [github.com/Francy2009/PHANTOMROOM](https://github.com/Francy2009/PHANTOMROOM)
 
 The licence is AGPL-3.0-or-later. If you find a vulnerability, please report it privately, as explained in `SECURITY.md`.
 
