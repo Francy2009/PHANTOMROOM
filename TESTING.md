@@ -17,9 +17,10 @@ the others are.
 
 The weekly checks can also be asked for: from the Actions page, once the
 workflow is on the default branch, or with `[complete]` in the message of the
-last commit pushed. Pull requests are not checked a second time, because in a
-private repository their branch already is; add `pull_request:` to the triggers
-if the repository becomes public.
+last commit pushed. The pull requests from a branch of this repository are not
+checked a second time, because the push already was. Those from a fork go through
+`forks.yml`, which runs the same jobs without secrets and without permission to
+write.
 
 | Job | On every push | Once a week | What it proves |
 | --- | --- | --- | --- |

@@ -67,7 +67,7 @@ what is happening.*
 | **System** | Linux 6.2 or newer on an x86-64 processor (Intel or AMD), with Landlock enabled (the file `/sys/kernel/security/lsm` names it). Ubuntu 24.04, Debian 13 and what came after them are fine. Ubuntu 22.04 only with the HWE kernel, Debian 12 not. `uname -rm` tells you what you have. |
 | **Other systems** | There is no version for Windows, macOS or ARM. On an older Linux the program refuses to start: it never runs without its cage. |
 | **USB** | A USB bus that the system can see, because each conversation is guarded by a watch on it. Many virtual machines and containers have none. |
-| **The other person** | The same version of `phantom`, on both sides. 4.2.0, 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
+| **The other person** | The same version of `phantom`, on both sides. 4.3.0, 4.2.0, 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
 
 ### Get it
 
@@ -171,8 +171,8 @@ What else to know about files:
   comments and deleted revisions stay with you, except the text boxes and the stamps drawn on the page of
   a PDF, which are part of what is seen. **Text that the page covers does leave**, for example under a
   black rectangle, and so does the invisible one of a PDF or of a Word style.
-- In the versions after 4.2.0 you read that text before it leaves: `S` sends it, `N` or `Esc` does not,
-  and `Enter` does nothing. 4.2.0 sends it at once, and `/apri` shows what was sent.
+- You read that text before it leaves: `S` sends it, `N` or `Esc` does not, and `Enter` does nothing.
+  (4.2.0 sends it at once.)
 - The text of a PDF comes out in the order in which the page draws it: tables and columns may be mixed
   up, Arabic and Hebrew may be reversed, and what was typed into a form may be missing. Of a DOCX the
   headers, the footers and the numbers of the lists are left out, and `[formula]` stands for a formula.
@@ -357,7 +357,7 @@ other ways to connect. Version 4 is only for the terminal, and only for Tor. Wha
 | Not checked | How things are |
 | --- | --- |
 | By a professional | never |
-| On the public Tor network | only by hand, by the author, between two terminals: the connection, the chat, a picture with 4.0.0 and a PDF with 4.2.0 worked. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
+| On the public Tor network | this version not yet. By hand, between two terminals, the author tried 4.0.0 (the connection, the chat and a picture) and 4.2.0 (also a PDF): they worked. The automatic tests never use the public network. One test, to be started by hand, does (`tor_onion_service_roundtrip`) |
 | Between two real computers | not confirmed yet |
 | With a real USB bus, with `snowflake` or `webtunnel` bridges, with hibernation | not yet |
 | With a mathematical proof | the model in [`formal/`](formal) is begun, and proves nothing yet |
@@ -397,7 +397,7 @@ on glibc has.
 
 A release made while the repository is public is also signed with Cosign, and has a file that ends in
 `.sigstore.json`. The signature writes the names of the account and of the repository, and the commit, in a
-public register for ever, so those made while it is private, like v4.0.0, have only the checksum. With
+public register for ever, so those made while it was private, from v4.0.0 to v4.2.0, have only the checksum. With
 the number of the release in place of `X.Y.Z`, and Cosign 3 or newer:
 
 ```bash
