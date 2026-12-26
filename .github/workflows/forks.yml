@@ -1,0 +1,20 @@
+name: Pull requests from forks
+
+# The checks of ci.yml, for the changes that somebody else proposes from a copy
+# of this repository. The branches that are here do not need it: every push to
+# them has already been checked.
+#
+# `pull_request`, and never `pull_request_target`: the code of a stranger runs
+# here, and must find neither secrets nor permission to write.
+on:
+  pull_request:
+    paths-ignore: ["**.md", LICENSE, "docs/images/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  fork:
+    name: Checks
+    if: github.event.pull_request.head.repo.fork
+    uses: ./.github/workflows/ci.yml

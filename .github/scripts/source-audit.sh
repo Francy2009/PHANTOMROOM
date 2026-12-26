@@ -58,9 +58,10 @@ grep -RInE 'File::(create|options)|OpenOptions|DirBuilder|temp_dir|symlink|fs::(
   | grep -v '^crates/[^/]*/tests/' \
   | rule "no disk writes in application code"
 
-# An action referenced by tag can be changed under us by whoever owns it.
+# An action referenced by tag can be changed under us by whoever owns it. What
+# begins with `./` is in this repository, at the same commit.
 grep -nE '^[[:space:]]*(- )?uses:' .github/workflows/*.yml \
-  | grep -vE 'uses: [A-Za-z0-9_./-]+@[0-9a-f]{40}([[:space:]]|$)' \
+  | grep -vE 'uses: ([A-Za-z0-9_-][A-Za-z0-9_./-]*@[0-9a-f]{40}|\./[A-Za-z0-9_./-]+)([[:space:]]|$)' \
   | rule "every action is pinned to a full commit"
 
 # The fuzzing must look at the decoders that are released.

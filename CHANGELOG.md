@@ -4,7 +4,12 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+## [4.3.0] — 2026-12-26
+
 It talks to 4.0.0, 4.1.0 and 4.2.0: nothing has changed in what travels between the two people.
+Only who sends a document sees the difference.
+
+As for 4.0.0, no professional has audited this version.
 
 ### Changed
 - Before the text of a PDF or DOCX leaves, the app shows it and asks. `S` sends it, `N` or
@@ -14,6 +19,7 @@ It talks to 4.0.0, 4.1.0 and 4.2.0: nothing has changed in what travels between 
   other files leave as before.
 - The home page said that protected memory needs Linux 6.5 even where the system has it but
   grants too little. Now it says both.
+- The pull requests that come from a fork go through the same checks as every push.
 
 ### Corrected in the documents
 - The README, and this file for 4.2.0, said that the comments of a document stay with whoever
