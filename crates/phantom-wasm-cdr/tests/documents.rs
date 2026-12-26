@@ -164,6 +164,44 @@ fn what_is_outside_the_page_does_not_leave() {
     assert_eq!(text(&pdf(page)).expect("text"), "visibile\n");
 }
 
+/// A text box or a stamp drawn on the page is part of what is seen, whatever
+/// program added it. What is written behind it, and a note that opens with a
+/// click, are not.
+#[test]
+fn only_the_comments_drawn_on_the_page_of_a_pdf_leave() {
+    let note = |about: &str| {
+        format!("<</Type/Annot/Rect[10 100 110 120]/Contents(SEGRETO)/T(SEGRETO)/{about}>>")
+            .into_bytes()
+    };
+    let drawn = |words: &str| {
+        let about = "/Type/XObject/Subtype/Form/BBox[0 0 100 20]/Resources<</Font<</F 5 0 R>>>>";
+        let contents = format!("BT /F 10 Tf 2 5 Td ({words}) Tj ET");
+        stream(about, contents.as_bytes())
+    };
+    let document = pdf_of(&[
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R\
+          /Resources<</Font<</F 5 0 R>>>>/Annots[6 0 R 7 0 R 8 0 R 9 0 R]>>"
+            .to_vec(),
+        stream("", b"BT /F 10 Tf 10 180 Td (pagina) Tj ET"),
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_vec(),
+        note("Subtype/FreeText/F 4/AP<</N 10 0 R>>"),
+        note("Subtype/Stamp/F 4/AP<</N 11 0 R>>"),
+        // Hidden, and one that is only an icon to click on.
+        note("Subtype/FreeText/F 2/AP<</N 12 0 R>>"),
+        note("Subtype/Text/F 4"),
+        drawn("casella"),
+        drawn("timbro"),
+        drawn("SEGRETO"),
+    ]);
+    let text = text(&document).expect("text");
+    for seen in ["pagina", "casella", "timbro"] {
+        assert!(text.contains(seen), "{seen:?} is not in {text:?}");
+    }
+    assert!(!text.contains("SEGRETO"), "{text:?}");
+}
+
 #[test]
 fn what_a_docx_does_not_show_does_not_leave() {
     let document = "<w:document xmlns:w='x' xmlns:mc='y'><w:body><w:p>\

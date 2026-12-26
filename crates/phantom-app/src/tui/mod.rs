@@ -85,6 +85,11 @@ const CHANNEL_READY: &str = "Canale cifrato attivo.";
 const MESSAGE_FULL: &str = "Messaggio al limite di lunghezza (circa 4000 lettere): invialo e \
                             continua in un altro.";
 
+/// How long the question about a document waits before it takes an answer, and
+/// after any key that is not one. It may open under the fingers of somebody who
+/// is writing, and there is an "s" in almost every sentence.
+const ANSWER_DELAY: Duration = Duration::from_secs(1);
+
 /// Home menu entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
@@ -108,6 +113,13 @@ pub enum Overlay {
     Preview {
         /// First visible row.
         scroll: usize,
+    },
+    /// The text of a document, and the question whether to send it.
+    ConfirmDocument {
+        /// First visible row.
+        scroll: usize,
+        /// Before this moment nobody has answered: see [`ANSWER_DELAY`].
+        ready_at: Instant,
     },
     /// "Leave the conversation?" confirmation.
     ConfirmLeave,
@@ -161,6 +173,10 @@ pub struct TuiApp {
     chat_scroll: usize,
     /// Messages arrived below the ones on the screen since the last drawing.
     chat_below: usize,
+    /// Documents whose text leaves only if the person says so, oldest first.
+    documents: VecDeque<Arc<LoadedFile>>,
+    /// The person is looking at this window, as far as the terminal says.
+    focused: bool,
     /// Rows of the open preview, for the width of the last drawing.
     preview_rows: Option<RowIndex>,
     /// Rows of the preview that were on the screen.
@@ -215,6 +231,8 @@ impl TuiApp {
             peer_connected: false,
             chat_scroll: 0,
             chat_below: 0,
+            documents: VecDeque::new(),
+            focused: true,
             preview_rows: None,
             preview_page: 1,
             session: None,
@@ -507,20 +525,24 @@ impl TuiApp {
 
     /// Handles one terminal event.
     pub fn on_event(&mut self, event: &Event) -> Flow {
+        let mut flow = Flow::Continue;
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(*key),
-            Event::Paste(text) => {
-                self.on_paste(text);
-                Flow::Continue
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.focused = true;
+                flow = self.on_key(*key);
             }
+            Event::Paste(text) => self.on_paste(text),
             // Focus lock: a preview never stays decrypted behind another window.
             Event::FocusLost => {
+                self.focused = false;
                 self.close_preview();
                 self.state.update(AppEvent::WindowUnfocused);
-                Flow::Continue
             }
-            _ => Flow::Continue,
+            Event::FocusGained => self.focused = true,
+            _ => {}
         }
+        self.ask_about_document();
+        flow
     }
 
     fn on_paste(&mut self, text: &str) {
@@ -578,23 +600,12 @@ impl TuiApp {
             Overlay::Help => {
                 self.overlay = None;
             }
-            Overlay::Preview { scroll } => {
-                let scroll = match key.code {
-                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1),
-                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
-                    KeyCode::PageDown | KeyCode::Char(' ') => {
-                        scroll.saturating_add(self.preview_page)
-                    }
-                    KeyCode::PageUp => scroll.saturating_sub(self.preview_page),
-                    KeyCode::Home => 0,
-                    // Drawing stops at the last row.
-                    KeyCode::End => usize::MAX,
-                    _ => {
-                        self.close_preview();
-                        return Flow::Continue;
-                    }
-                };
-                self.overlay = Some(Overlay::Preview { scroll });
+            Overlay::Preview { scroll } => match self.scrolled(*scroll, key.code) {
+                Some(scroll) => self.overlay = Some(Overlay::Preview { scroll }),
+                None => self.close_preview(),
+            },
+            Overlay::ConfirmDocument { scroll, ready_at } => {
+                self.on_document_key(*scroll, *ready_at, key);
             }
             Overlay::ConfirmLeave => {
                 self.overlay = None;
@@ -605,6 +616,78 @@ impl TuiApp {
             }
         }
         Flow::Continue
+    }
+
+    /// Where a text that is being read goes with this key, if it is one of
+    /// those that move it.
+    fn scrolled(&self, scroll: usize, key: KeyCode) -> Option<usize> {
+        match key {
+            KeyCode::Down | KeyCode::Char('j') => Some(scroll.saturating_add(1)),
+            KeyCode::Up | KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                Some(scroll.saturating_add(self.preview_page))
+            }
+            KeyCode::PageUp => Some(scroll.saturating_sub(self.preview_page)),
+            KeyCode::Home => Some(0),
+            // Drawing stops at the last row.
+            KeyCode::End => Some(usize::MAX),
+            _ => None,
+        }
+    }
+
+    /// Only a deliberate "s" sends the document. No other key does, and none
+    /// closes the question by accident.
+    fn on_document_key(&mut self, scroll: usize, ready_at: Instant, key: KeyEvent) {
+        let now = Instant::now();
+        let is_letter = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let send = match key.code {
+            // Not sending is always safe.
+            KeyCode::Esc => false,
+            KeyCode::Char('s' | 'S' | 'y' | 'Y') if is_letter && now >= ready_at => true,
+            KeyCode::Char('n' | 'N') if is_letter && now >= ready_at => false,
+            KeyCode::Char('s' | 'S' | 'y' | 'Y' | 'n' | 'N') if is_letter => return,
+            other => {
+                let (scroll, ready_at) = match self.scrolled(scroll, other) {
+                    Some(scroll) => (scroll, ready_at),
+                    None => (scroll, now + ANSWER_DELAY),
+                };
+                self.overlay = Some(Overlay::ConfirmDocument { scroll, ready_at });
+                return;
+            }
+        };
+        self.close_preview();
+        let Some(file) = self.documents.pop_front() else {
+            return;
+        };
+        if send {
+            self.send_loaded(&file);
+        } else {
+            let name = quoted(&file.name);
+            drop(file);
+            self.system(format!(
+                "Non inviato: {name}. Il suo testo è stato cancellato dalla memoria."
+            ));
+        }
+    }
+
+    /// Shows the text of the next document and asks whether to send it, once
+    /// the person has nothing else in hand.
+    fn ask_about_document(&mut self) {
+        if self.documents.is_empty()
+            || !self.focused
+            || self.overlay.is_some()
+            || self.state.screen() != Screen::Chat
+            || !self.state.chat_input().is_empty()
+        {
+            return;
+        }
+        self.preview_rows = None;
+        self.overlay = Some(Overlay::ConfirmDocument {
+            scroll: 0,
+            ready_at: Instant::now() + ANSWER_DELAY,
+        });
     }
 
     fn on_home_key(&mut self, key: KeyEvent) -> Flow {
@@ -898,6 +981,7 @@ impl TuiApp {
             Done::File(result) => self.on_file_loaded(result),
             Done::Fingerprint(text) => self.system(text),
         }
+        self.ask_about_document();
     }
 
     fn on_file_loaded(&mut self, result: Result<Arc<LoadedFile>, String>) {
@@ -908,6 +992,21 @@ impl TuiApp {
                 return;
             }
         };
+        if file.document.is_none() {
+            self.send_loaded(&file);
+            return;
+        }
+        if !self.state.chat_input().is_empty() {
+            self.system(format!(
+                "Il testo di {} è pronto, ma non parte senza la tua conferma: te lo mostro \
+                 appena la riga in cui scrivi è vuota.",
+                quoted(&file.name)
+            ));
+        }
+        self.documents.push_back(file);
+    }
+
+    fn send_loaded(&mut self, file: &LoadedFile) {
         let Some(session) = &self.session else {
             self.system("Nessuna connessione attiva: file non inviato.");
             return;
@@ -939,13 +1038,6 @@ impl TuiApp {
                 "File in invio: {}. Non ne tengo una copia: spazio esaurito.",
                 quoted(&file.name)
             )),
-        }
-        if let Some(document) = file.document {
-            self.system(format!(
-                "Del {} parte solo il testo, anche quello che nella pagina è coperto o \
-                 non si vede: impaginazione e immagini no.",
-                document.label()
-            ));
         }
     }
 
@@ -982,10 +1074,15 @@ impl TuiApp {
         }
     }
 
+    /// Takes a text off the screen. A document that was not answered about
+    /// waits: see [`Self::ask_about_document`].
     fn close_preview(&mut self) {
         self.state.close_preview();
         self.preview_rows = None;
-        if matches!(self.overlay, Some(Overlay::Preview { .. })) {
+        if matches!(
+            self.overlay,
+            Some(Overlay::Preview { .. } | Overlay::ConfirmDocument { .. })
+        ) {
             self.overlay = None;
         }
     }
@@ -1130,10 +1227,12 @@ impl TuiApp {
         }
     }
 
-    /// What they do belongs to a room that ends here.
+    /// What they do belongs to a room that ends here, as the documents that
+    /// they left.
     fn abandon_jobs(&mut self) {
         self.room = self.room.wrapping_add(1);
         self.jobs.abort_all();
+        self.documents.clear();
     }
 
     /// Handles one session event.
@@ -1295,7 +1394,10 @@ impl TuiApp {
             }
             SessionEvent::Closed(reason) => {
                 let was_chatting = self.state.screen() == Screen::Chat;
-                let missing = self.missing().map_or_else(String::new, |text| text + " ");
+                let mut missing = self.missing().map_or_else(String::new, |text| text + " ");
+                if !self.documents.is_empty() {
+                    missing.push_str("Il documento da confermare non è partito. ");
+                }
                 self.leave_room();
                 self.status = if was_chatting {
                     format!(

@@ -1,7 +1,7 @@
 //! Rendering and the terminal event loop.
 
 use std::io::stdout;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, EventStream,
@@ -28,7 +28,7 @@ use crate::cover::CoverStatus;
 use crate::hardening::tell;
 use crate::observers::Severity;
 use phantom_crypto::multipath::PATHS;
-use phantom_wasm_cdr::CdrKind;
+use phantom_wasm_cdr::{CdrKind, DocumentKind};
 
 pub(super) const ACCENT: Color = Color::Cyan;
 pub(super) const OK: Color = Color::Green;
@@ -256,6 +256,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut TuiApp) {
     match app.overlay() {
         Some(Overlay::Help) => draw_help(frame),
         Some(Overlay::Preview { .. }) => draw_preview(frame, app),
+        Some(Overlay::ConfirmDocument { .. }) => draw_confirm_document(frame, app),
         Some(Overlay::ConfirmLeave) => draw_confirm_leave(frame, app),
         None => {}
     }
@@ -355,9 +356,10 @@ fn observer_badge(app: &TuiApp) -> Span<'static> {
     }
 }
 
-/// Shown when the text of the conversation is not in `memfd_secret`.
-const WEAKER_MEMORY: &str =
-    "! Manca la memoria protetta (serve Linux 6.5): la chat è in quella normale.";
+/// Shown when the text of the conversation is not in `memfd_secret`. Either
+/// the kernel does not have it, or the limit on locked memory is too low.
+const WEAKER_MEMORY: &str = "! Manca la memoria protetta: la chat è in quella normale. Serve \
+                             Linux 6.5 o più recente, e che il sistema ne conceda abbastanza.";
 
 /// Lines describing what may give the conversation away (Home screen).
 fn observer_lines(app: &TuiApp) -> Vec<Line<'static>> {
@@ -415,6 +417,9 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     // The emergency key comes first: a narrow terminal cuts the end.
     let keys = match app.screen() {
+        _ if matches!(app.overlay(), Some(Overlay::ConfirmDocument { .. })) => {
+            "F12 PANICO · S invia il testo · N o Esc non inviare · ↑↓ PgSu/PgGiù scorri"
+        }
         Screen::Home => "F12 PANICO · ↑↓ scegli · Invio conferma · ? aiuto · q esci",
         Screen::Room if app.is_joining() && !app.state().session_active() => {
             "F12 PANICO · Invio connetti · Esc indietro · Tab completa la parola"
@@ -1165,7 +1170,7 @@ fn draw_help(frame: &mut Frame<'_>) {
     lines.push(Line::default());
     for note in [
         "Le foto partono senza posizione, data e altri dati nascosti.",
-        "Dei PDF e DOCX parte solo il testo: impaginazione e immagini no.",
+        "Dei PDF e DOCX parte solo il testo, e solo dopo la tua conferma.",
         "I file ricevuti vengono ripuliti e restano solo in RAM.",
         "premi un tasto per chiudere",
     ] {
@@ -1177,6 +1182,28 @@ fn draw_help(frame: &mut Frame<'_>) {
             .wrap(Wrap { trim: false }),
         rect,
     );
+}
+
+/// The rows of a text from the sandbox that fit a window of `width` columns and
+/// `height` rows, and which ones they are. `scroll` stops at the last one.
+fn text_window(
+    text: &[u8],
+    (width, height): (usize, usize),
+    scroll: &mut usize,
+    known: &mut Option<RowIndex>,
+) -> (Vec<String>, String) {
+    // The sandbox has already cleaned it, and gives only valid text.
+    let text = std::str::from_utf8(text).unwrap_or_default();
+    let index = match known.take() {
+        Some(index) if index.width() == width => index,
+        _ => RowIndex::new(text, width),
+    };
+    *scroll = (*scroll).min(index.count().saturating_sub(height));
+    let last = (*scroll + height).min(index.count());
+    let place = format!(" · righe {}-{last} di {}", *scroll + 1, index.count());
+    let rows = index.window(text, *scroll, height);
+    *known = Some(index);
+    (rows, place)
 }
 
 fn draw_preview(frame: &mut Frame<'_>, app: &mut TuiApp) {
@@ -1197,22 +1224,17 @@ fn draw_preview(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let mut place = String::new();
     let body = match preview.kind() {
         CdrKind::Text => {
-            // The sandbox has already cleaned it, and gives only valid text.
-            let text = std::str::from_utf8(preview.data()).unwrap_or_default();
-            let index = match app.preview_rows.take() {
-                Some(index) if index.width() == width => index,
-                _ => RowIndex::new(text, width),
+            let Some(Overlay::Preview { scroll }) = &mut app.overlay else {
+                return;
             };
-            let mut first = 0;
-            if let Some(Overlay::Preview { scroll }) = &mut app.overlay {
-                *scroll = (*scroll).min(index.count().saturating_sub(height));
-                first = *scroll;
-            }
             app.preview_page = height.saturating_sub(1).max(1);
-            let last = (first + height).min(index.count());
-            place = format!(" · righe {}-{last} di {}", first + 1, index.count());
-            let rows = index.window(text, first, height);
-            app.preview_rows = Some(index);
+            let rows;
+            (rows, place) = text_window(
+                preview.data(),
+                (width, height),
+                scroll,
+                &mut app.preview_rows,
+            );
             Text::from_iter(rows)
         }
         CdrKind::Png | CdrKind::Jpeg | CdrKind::WebP => Text::from(vec![
@@ -1236,6 +1258,75 @@ fn draw_preview(frame: &mut Frame<'_>, app: &mut TuiApp) {
         Style::new().fg(DIM),
     )));
     frame.render_widget(Paragraph::new(body).block(block), rect);
+}
+
+/// What would leave of a document, before it does.
+fn draw_confirm_document(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    let area = frame.area();
+    let rect = popup(
+        frame,
+        area.width.saturating_sub(8),
+        area.height.saturating_sub(4),
+    );
+    let Some(file) = app.documents.front() else {
+        return;
+    };
+    let Some(Overlay::ConfirmDocument { scroll, ready_at }) = &mut app.overlay else {
+        return;
+    };
+    let inside = Block::bordered().inner(rect);
+    let width = usize::from(inside.width);
+    let notice = format!(
+        "Del {} parte solo questo testo, anche quello che nella pagina è coperto o non si vede. \
+         Impaginazione e immagini no.",
+        file.document.map_or("documento", DocumentKind::label)
+    );
+    let notice: Vec<Line<'_>> = Rows::new(&notice, width)
+        .map(|row| Line::styled(drawn(&notice[row], width), Style::new().fg(WARN)))
+        .collect();
+    let above = u16::try_from(notice.len() + 1).unwrap_or(u16::MAX);
+    let [top, middle, bottom] = Layout::vertical([
+        Constraint::Length(above),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(inside);
+
+    // Whoever wrote the document could make its text look like the question:
+    // each of its rows has a sign before it.
+    let height = usize::from(middle.height);
+    app.preview_page = height.saturating_sub(1).max(1);
+    let (rows, place) = text_window(
+        file.sent.as_slice(),
+        (width.saturating_sub(2), height),
+        scroll,
+        &mut app.preview_rows,
+    );
+    let rows = rows.into_iter().map(|row| {
+        Line::from(vec![
+            Span::styled("│ ", Style::new().fg(DIM)),
+            Span::raw(row),
+        ])
+    });
+    // It takes no answer yet: see `ANSWER_DELAY`.
+    let color = if Instant::now() < *ready_at { DIM } else { OK };
+    let question = Line::from(vec![
+        Span::styled(" S ", Style::new().fg(Color::Black).bg(color).bold()),
+        Span::raw(" invia     "),
+        Span::styled(" N ", Style::new().fg(Color::Black).bg(color).bold()),
+        Span::raw(" non inviare"),
+    ])
+    .centered();
+
+    let title = format!("Inviare {}?{place}", one_row(&file.name, width / 2));
+    let block = panel(&title).title_bottom(Line::from(Span::styled(
+        " ↑↓ PgSu PgGiù Inizio Fine: scorri ",
+        Style::new().fg(DIM),
+    )));
+    frame.render_widget(block, rect);
+    frame.render_widget(Paragraph::new(notice), top);
+    frame.render_widget(Paragraph::new(Text::from_iter(rows)), middle);
+    frame.render_widget(Paragraph::new(vec![Line::default(), question]), bottom);
 }
 
 fn draw_confirm_leave(frame: &mut Frame<'_>, app: &TuiApp) {
