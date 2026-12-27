@@ -51,7 +51,7 @@ conversation from the memory.
 </p>
 
 *A real conversation between two copies of the program, built from the code of
-version 4.1.0 and recorded inside one computer. Here they use the
+version 4.4.0 and recorded inside one computer. Here they use the
 private Tor network of the tests instead of the public one, and a simulated USB
 bus. The waits are cut. The app speaks Italian: the bar above it says in English
 what is happening.*
@@ -73,7 +73,8 @@ what is happening.*
 
 Open the [releases page](https://github.com/Francy2009/PHANTOMROOM/releases) and
 download the program, `phantomroom-…-x86_64-linux`, and the file with the same name that
-ends in `.sha256`. Up to 4.3.0 the program was called `phantom`, and so were these files. Then, in the folder where they are:
+ends in `.sha256`. (Up to v4.3.0 the program was called `phantom`, and so were these files.) Then, in
+the folder where they are:
 
 ```bash
 sha256sum -c phantomroom-*-x86_64-linux.sha256    # it must answer OK
