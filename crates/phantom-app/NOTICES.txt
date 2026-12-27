@@ -1,4 +1,4 @@
-phantom is PHANTOMROOM in the terminal.
+phantomroom, a chat for two people in the terminal.
 Copyright (C) 2026 PHANTOMROOM Contributors
 Source code: https://github.com/Francy2009/PHANTOMROOM
 
@@ -9,13 +9,13 @@ version. It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE.
 
-Part 1 is the text of that licence. phantom also contains the work of others,
-under licences that allow it: it is listed in part 2, with the number of the
-texts of part 3 that apply to it. Where a library lets choose between MIT and
-Apache-2.0, it is used under MIT, and only that text is here.
+Part 1 is the text of that licence. phantomroom also contains the work of
+others, under licences that allow it: it is listed in part 2, with the number
+of the texts of part 3 that apply to it. Where a library lets choose between
+MIT and Apache-2.0, it is used under MIT, and only that text is here.
 
 ===============================================================================
-1. THE LICENCE OF phantom
+1. THE LICENCE OF phantomroom
 ===============================================================================
 
                     GNU AFFERO GENERAL PUBLIC LICENSE
@@ -681,7 +681,7 @@ For more information on this, and how to apply and follow the GNU AGPL, see
 <https://www.gnu.org/licenses/>.
 
 ===============================================================================
-2. THE WORK OF OTHERS INSIDE phantom
+2. THE WORK OF OTHERS INSIDE phantomroom
 ===============================================================================
 
 SQLite, inside libsqlite3-sys, is in the public domain:

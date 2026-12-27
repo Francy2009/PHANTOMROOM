@@ -40,7 +40,7 @@
 > pericolo qualcuno. **Siamo contrari a ogni uso illegale.** È una dichiarazione,
 > non una condizione in più della licenza.
 
-`phantom` is a chat for two people that lives in the terminal. One person gets a
+`phantomroom` is a chat for two people that lives in the terminal. One person gets a
 code of a few words and reads it to the other. The two programs find each other on
 Tor from those words alone: no accounts, no servers of ours, no addresses to
 exchange. The app writes nothing on the disk, and at the end it wipes the
@@ -51,7 +51,7 @@ conversation from the memory.
 </p>
 
 *A real conversation between two copies of the program, built from the code of
-version 4.1.0 and recorded inside one computer. Here they use the
+version 4.4.0 and recorded inside one computer. Here they use the
 private Tor network of the tests instead of the public one, and a simulated USB
 bus. The waits are cut. The app speaks Italian: the bar above it says in English
 what is happening.*
@@ -67,18 +67,19 @@ what is happening.*
 | **System** | Linux 6.2 or newer on an x86-64 processor (Intel or AMD), with Landlock enabled (the file `/sys/kernel/security/lsm` names it). Ubuntu 24.04, Debian 13 and what came after them are fine. Ubuntu 22.04 only with the HWE kernel, Debian 12 not. `uname -rm` tells you what you have. |
 | **Other systems** | There is no version for Windows, macOS or ARM. On an older Linux the program refuses to start: it never runs without its cage. |
 | **USB** | A USB bus that the system can see, because each conversation is guarded by a watch on it. Many virtual machines and containers have none. |
-| **The other person** | The same version of `phantom`, on both sides. 4.3.0, 4.2.0, 4.1.0 and 4.0.0 understand each other too. Older ones do not. |
+| **The other person** | The same version of `phantomroom`, on both sides. All the versions from 4.0.0 on understand each other too. Older ones do not. |
 
 ### Get it
 
 Open the [releases page](https://github.com/Francy2009/PHANTOMROOM/releases) and
-download the program, `phantom-…-x86_64-linux`, and the file with the same name that
-ends in `.sha256`. Then, in the folder where they are:
+download the program, `phantomroom-…-x86_64-linux`, and the file with the same name that
+ends in `.sha256`. (Up to v4.3.0 the program was called `phantom`, and so were these files.) Then, in
+the folder where they are:
 
 ```bash
-sha256sum -c phantom-*-x86_64-linux.sha256    # it must answer OK
-chmod +x phantom-*-x86_64-linux
-./phantom-*-x86_64-linux --demo
+sha256sum -c phantomroom-*-x86_64-linux.sha256    # it must answer OK
+chmod +x phantomroom-*-x86_64-linux
+./phantomroom-*-x86_64-linux --demo
 ```
 
 The checksum finds only a damaged download, not a false one. **The releases up to v3.0.4
@@ -156,8 +157,8 @@ This is what `/apri` shows for a picture:
 
 <p align="center"><img src="docs/images/picture.png" width="800" alt="What /apri shows for a picture: its size in pixels, that it was rebuilt without metadata, and that the terminal does not show pictures."></p>
 
-This is not a fault of your computer. A terminal draws letters, and phantom has no viewer. It cannot
-give the picture to another program either, and there is no command to save it: the kernel refuses to
+This is not a fault of your computer. A terminal draws letters, and phantomroom has no viewer. It
+cannot give the picture to another program either, and there is no command to save it: the kernel refuses to
 let the app write on the disk or start other programs. So for now a picture can be sent and received,
 but not looked at.
 
@@ -208,7 +209,7 @@ It is on every page, and says how things are. Green is good.
 | Option | What it does |
 | --- | --- |
 | `--demo` | the practice room, without network |
-| `--ponti FILE` | hides that you use Tor. Put bridge lines from <https://bridges.torproject.org> in the file, one per line, and install `lyrebird`, `obfs4proxy` or `snowflake-client`. If the bridges do not start, phantom refuses to run instead of using Tor directly |
+| `--ponti FILE` | hides that you use Tor. Put bridge lines from <https://bridges.torproject.org> in the file, one per line, and install `lyrebird`, `obfs4proxy` or `snowflake-client`. If the bridges do not start, phantomroom refuses to run instead of using Tor directly |
 | `--trasporto PROGRAM` | where that program is, if it is not found by itself |
 | `--rumore` | constant noise through Tor also when you are not talking: about 1.4 GB per day in each direction |
 | `--percorsi` | splits every cell over three Tor circuits. Two are enough, one alone says nothing. Traffic triples |
@@ -325,7 +326,7 @@ message or file 4.
 
 The program is written in Rust and split into seven parts, each with one job. Before it holds any
 secret it closes itself in a cage of the Linux kernel. If a mistake let somebody run their own
-code inside phantom, the kernel would still refuse what is in the list on the right.
+code inside phantomroom, the kernel would still refuse what is in the list on the right.
 
 | What we chose | Why |
 | --- | --- |
@@ -375,7 +376,7 @@ git clone https://github.com/Francy2009/PHANTOMROOM
 cd PHANTOMROOM
 rustup target add wasm32-unknown-unknown
 scripts/build-release.sh
-./target/release/phantom --demo
+./target/release/phantomroom --demo
 ```
 
 `cargo build --locked --release -p phantom-app` builds the same program, but with the names of the
@@ -401,7 +402,7 @@ public register for ever, so those made while it was private, from v4.0.0 to v4.
 the number of the release in place of `X.Y.Z`, and Cosign 3 or newer:
 
 ```bash
-asset=phantom-X.Y.Z-x86_64-linux
+asset=phantomroom-X.Y.Z-x86_64-linux
 cosign verify-blob \
   --bundle "$asset.sigstore.json" \
   --certificate-identity-regexp '^https://github.com/Francy2009/PHANTOMROOM/' \
@@ -480,8 +481,8 @@ For serious dangers use **Tails, Qubes OS or Whonix**, and tools that profession
   the keys and what is on the screen, and it stays there after the program has closed. The home page says when this can happen, and
   `--require-locked-secrets` then refuses to start. One of these should prevent it:
   - `sudo swapoff -a` before starting the program (until the next reboot);
-  - `sudo setcap cap_ipc_lock=ep phantom`, once: the program then locks everything it uses in RAM;
-  - `systemd-run --user --scope -p MemorySwapMax=0 ./phantom`.
+  - `sudo setcap cap_ipc_lock=ep phantomroom`, once: the program then locks everything it uses in RAM;
+  - `systemd-run --user --scope -p MemorySwapMax=0 ./phantomroom`.
 - **Whoever takes over the program all the same** reads the conversation in progress and the files that you could
   send, sees which programs are running, and draws what they like on the screen. Without `--ponti` they can connect
   to any address, including programs that listen on this computer, because a Tor relay may have any address and
@@ -538,7 +539,7 @@ FOR A PARTICULAR PURPOSE. The text is in [`LICENSE`](LICENSE).
 
 The program contains libraries by other people, under licences compatible with this one. Their list,
 with the texts and the notices, is in [`NOTICES.txt`](crates/phantom-app/NOTICES.txt), which
-`phantom --licenze` prints too. The words of the codes come from the
+`phantomroom --licenze` prints too. The words of the codes come from the
 [long list of the Electronic Frontier Foundation](https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases)
 by Joseph Bonneau ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), with four of them
 changed.

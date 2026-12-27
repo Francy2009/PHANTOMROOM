@@ -198,7 +198,7 @@ pub fn assess(probe: &Probe) -> Vec<Finding> {
             format!("tracer:{pid}"),
             Severity::Danger,
             format!(
-                "PHANTOM è tracciato da «{comm}» (pid {pid}): può leggere tutto ciò che scrivi e ricevi."
+                "PHANTOMROOM è tracciato da «{comm}» (pid {pid}): può leggere tutto ciò che scrivi e ricevi."
             ),
         );
     }
@@ -208,7 +208,7 @@ pub fn assess(probe: &Probe) -> Vec<Finding> {
                 format!("env:{name}"),
                 Severity::Danger,
                 format!(
-                    "{name} è impostato: una libreria esterna viene caricata dentro PHANTOM \
+                    "{name} è impostato: una libreria esterna viene caricata dentro PHANTOMROOM \
                      (metodo tipico dei keylogger)."
                 ),
             );

@@ -1,6 +1,6 @@
 //! # phantom-app
 //!
-//! The terminal app `phantom`. The crate is a library plus a small program, so
+//! The terminal app `phantomroom`. The crate is a library plus a small program, so
 //! that everything ([`tui::TuiApp`], [`AppState`], the sessions) can be tested
 //! without a terminal.
 

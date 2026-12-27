@@ -92,7 +92,7 @@ cargo test --locked --workspace --all-targets
 cargo test --locked --release -p phantom-wasm-cdr -p phantom-mem -p phantom-crypto
 cargo clippy --locked --workspace --all-targets -- -D warnings
 .github/scripts/source-audit.sh
-.github/scripts/binary-audit.sh target/debug/phantom   # libraries it needs
+.github/scripts/binary-audit.sh target/debug/phantomroom   # libraries it needs
 python3 scripts/notices.py --check                     # their licences
 ```
 

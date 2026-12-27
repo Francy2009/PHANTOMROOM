@@ -145,7 +145,7 @@ pub fn tell(message: impl std::fmt::Display) {
     let message: String = phantom_text::visible(&message.to_string())
         .filter(|character| *character != '\r')
         .collect();
-    let _ = writeln!(std::io::stderr(), "phantom: {message}");
+    let _ = writeln!(std::io::stderr(), "phantomroom: {message}");
 }
 
 /// Keeps the program in RAM as far as the system allows.

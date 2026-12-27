@@ -5,8 +5,8 @@
 //! app keeps an encrypted loop to itself through Tor all the time:
 //!
 //! ```text
-//! phantom ── guard ── … rendezvous … ── guard ── phantom
-//!   client side of the loop      service side of the loop
+//! phantomroom ── guard ── … rendezvous … ── guard ── phantomroom
+//!     client side of the loop      service side of the loop
 //! ```
 //!
 //! The service has a random identity and restricted discovery with a random

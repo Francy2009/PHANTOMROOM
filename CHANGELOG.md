@@ -4,6 +4,20 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+## [4.4.0] — 2026-12-27
+
+The program has the name of the project again. It talks to all the versions from 4.0.0 on: nothing
+has changed in what travels between the two people, nor in how the keys are made.
+
+As for 4.0.0, no professional has audited this version.
+
+### Changed
+- The program is called `phantomroom`, no longer `phantom`: the command, the name at the top of the
+  screen, `--help`, `--version`, the messages and the files of the releases. `phantom` was easy to
+  take for the crypto wallet of that name, which has nothing to do with this project. There is no
+  second command with the old name. Whoever had given the program `cap_ipc_lock` with `setcap` has
+  to give it to the new file.
+
 ## [4.3.0] — 2026-12-26
 
 It talks to 4.0.0, 4.1.0 and 4.2.0: nothing has changed in what travels between the two people.

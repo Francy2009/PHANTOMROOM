@@ -1,4 +1,4 @@
-//! `phantom` — PHANTOMROOM in the terminal.
+//! `phantomroom`: the program that people start.
 //!
 //! Launch it with no arguments: a full-screen page opens in the terminal and
 //! everything (going online, connecting with a code, verification, chat and
@@ -20,14 +20,14 @@ fn main() -> ExitCode {
     end_quietly_on_internal_errors();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(text) = args.iter().find_map(|arg| to_read(arg.to_str()?)) {
-        // Whoever reads may stop halfway (`phantom --help | head`).
+        // Whoever reads may stop halfway (`phantomroom --help | head`).
         let _ = writeln!(std::io::stdout(), "{text}");
         return ExitCode::SUCCESS;
     }
     let options = match Options::parse(&args) {
         Ok(options) => options,
         Err(message) => {
-            tell(format_args!("{message}  (phantom --help)"));
+            tell(format_args!("{message}  (phantomroom --help)"));
             return ExitCode::from(2);
         }
     };
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
 fn to_read(option: &str) -> Option<String> {
     match option {
         "--help" | "-h" => Some(usage()),
-        "--version" | "-V" => Some(format!("phantom {}", env!("CARGO_PKG_VERSION"))),
+        "--version" | "-V" => Some(format!("phantomroom {}", env!("CARGO_PKG_VERSION"))),
         // Written by scripts/notices.py.
         "--licenze" | "--licenses" => Some(include_str!("../../NOTICES.txt").to_owned()),
         _ => None,
@@ -228,10 +228,10 @@ fn start_bridges(text: &str, transport: Option<&Path>) -> Result<BridgeRuntime, 
 fn usage() -> String {
     format!(
         "\
-phantom {} — comunicazione effimera via Tor
+phantomroom {} — comunicazione effimera via Tor
 
 Uso:
-  phantom                   apre l'app nel terminale
+  phantomroom               apre l'app nel terminale
 
 Dentro l'app:
   1  Vai online             ricevi un codice di parole da dare all'altra persona

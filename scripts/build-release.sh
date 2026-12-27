@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds target/release/phantom as it is released.
+# Builds target/release/phantomroom as it is released.
 #
 # The compilers write in a program the names of the source files, with the
 # folders that hold them, and so the name of whoever built it. Here they are
@@ -19,13 +19,13 @@ flags=(
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${flags[*]}")
 export CARGO_ENCODED_RUSTFLAGS
 
-cargo build --locked --release -p phantom-app --bin phantom
+cargo build --locked --release -p phantom-app --bin phantomroom
 
 # Whatever has escaped is found here, before anybody receives it.
 for folder in "$sources" "$libraries" "$HOME"; do
-  if [ "$folder" != / ] && grep -qaF -- "$folder/" target/release/phantom; then
+  if [ "$folder" != / ] && grep -qaF -- "$folder/" target/release/phantomroom; then
     echo "::error::the program contains the path $folder"
     exit 1
   fi
 done
-echo "ok   target/release/phantom contains no path of this computer"
+echo "ok   target/release/phantomroom contains no path of this computer"
