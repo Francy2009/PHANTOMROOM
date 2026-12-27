@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Writes crates/phantom-app/NOTICES.txt, which `phantom --licenze` prints: the
-licence of phantom, and those of everything that others wrote and is inside it.
+"""Writes crates/phantom-app/NOTICES.txt, which `phantomroom --licenze` prints: the
+licence of phantomroom, and those of everything that others wrote and is inside
+it.
 
     scripts/notices.py            writes the file
     scripts/notices.py --check    fails if the file is not up to date
@@ -61,7 +62,7 @@ PUBLISHED_WITHOUT_TEXT = {
 NOTICE = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
 
 INTRODUCTION = f"""\
-phantom is PHANTOMROOM in the terminal.
+phantomroom, a chat for two people in the terminal.
 Copyright (C) 2026 PHANTOMROOM Contributors
 Source code: {SOURCE}
 
@@ -72,10 +73,10 @@ version. It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE.
 
-Part 1 is the text of that licence. phantom also contains the work of others,
-under licences that allow it: it is listed in part 2, with the number of the
-texts of part 3 that apply to it. Where a library lets choose between MIT and
-Apache-2.0, it is used under MIT, and only that text is here.
+Part 1 is the text of that licence. phantomroom also contains the work of
+others, under licences that allow it: it is listed in part 2, with the number
+of the texts of part 3 that apply to it. Where a library lets choose between
+MIT and Apache-2.0, it is used under MIT, and only that text is here.
 """
 
 NOT_LIBRARIES = """\
@@ -171,9 +172,9 @@ def notices():
 
     numbers = {text: number for number, text in enumerate(users, 2)}
     line = "=" * 79
-    out = [INTRODUCTION, line, "1. THE LICENCE OF phantom", line, ""]
+    out = [INTRODUCTION, line, "1. THE LICENCE OF phantomroom", line, ""]
     out += [(ROOT / "LICENSE").read_text("utf-8").strip("\n"), ""]
-    out += [line, "2. THE WORK OF OTHERS INSIDE phantom", line, ""]
+    out += [line, "2. THE WORK OF OTHERS INSIDE phantomroom", line, ""]
     out += [NOT_LIBRARIES, f"The standard library of {version}: text 1", ""]
     for name, licence, texts in rows:
         which = ", ".join(str(numbers[text]) for text in texts)

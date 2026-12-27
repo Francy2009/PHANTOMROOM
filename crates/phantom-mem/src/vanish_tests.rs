@@ -183,7 +183,7 @@ fn only_private_memory_is_wiped() {
     }
     for (rights, name) in [
         ("rw-s", "/secretmem (deleted)"),
-        ("rw-p", "/usr/bin/phantom"),
+        ("rw-p", "/usr/bin/phantomroom"),
         ("r--p", ""),
         ("---p", ""),
         ("r-xp", "[vdso]"),

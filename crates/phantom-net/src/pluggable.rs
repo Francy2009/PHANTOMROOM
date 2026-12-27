@@ -17,7 +17,7 @@
 //!
 //! The transport process runs outside the cage, like the transport of Tor
 //! Browser; its state directory is a fresh 0700 directory on `/dev/shm`. It
-//! exits when PHANTOM exits (`TOR_PT_EXIT_ON_STDIN_CLOSE=1`).
+//! exits when PHANTOMROOM exits (`TOR_PT_EXIT_ON_STDIN_CLOSE=1`).
 //!
 //! Bridge lines are never embedded: they must come from the Tor Project
 //! (`bridges.torproject.org`, the `@GetBridgesBot` Telegram bot or e-mail to

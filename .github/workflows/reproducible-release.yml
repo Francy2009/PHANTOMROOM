@@ -91,8 +91,8 @@ jobs:
       - name: Build release binary
         run: |
           scripts/build-release.sh
-          .github/scripts/binary-audit.sh target/release/phantom 2.35
-          sha256sum target/release/phantom > target/release/phantom.sha256
+          .github/scripts/binary-audit.sh target/release/phantomroom 2.35
+          sha256sum target/release/phantomroom > target/release/phantomroom.sha256
           cp crates/phantom-app/NOTICES.txt target/release/NOTICES.txt
 
       - name: Upload unsigned release binary
@@ -103,8 +103,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: |
-            target/release/phantom
-            target/release/phantom.sha256
+            target/release/phantomroom
+            target/release/phantomroom.sha256
             target/release/NOTICES.txt
 
   release:
@@ -125,7 +125,7 @@ jobs:
           path: target/release
 
       - name: Verify release checksum
-        run: sha256sum --check target/release/phantom.sha256
+        run: sha256sum --check target/release/phantomroom.sha256
 
       # A signature writes the names of the account and of the repository, and
       # the commit, in a public register, for ever. A private repository must
@@ -138,8 +138,8 @@ jobs:
         if: ${{ !github.event.repository.private }}
         run: |
           cosign sign-blob --yes \
-            --bundle target/release/phantom.sigstore.json \
-            target/release/phantom
+            --bundle target/release/phantomroom.sigstore.json \
+            target/release/phantomroom
 
       # Release assets do not consume the Actions artifact quota, so the
       # release is the primary delivery channel: pushing a `v*` tag publishes
@@ -148,14 +148,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          asset="phantom-${GITHUB_REF_NAME#v}-x86_64-linux"
-          cp target/release/phantom "$asset"
+          asset="phantomroom-${GITHUB_REF_NAME#v}-x86_64-linux"
+          cp target/release/phantomroom "$asset"
           cp target/release/NOTICES.txt "$asset.NOTICES.txt"
           # Keep the checksum file consistent with the renamed asset.
           sha256sum "$asset" > "$asset.sha256"
           files=("$asset" "$asset.sha256" "$asset.NOTICES.txt")
-          if [ -f target/release/phantom.sigstore.json ]; then
-            cp target/release/phantom.sigstore.json "$asset.sigstore.json"
+          if [ -f target/release/phantomroom.sigstore.json ]; then
+            cp target/release/phantomroom.sigstore.json "$asset.sigstore.json"
             files+=("$asset.sigstore.json")
           fi
 
@@ -168,7 +168,7 @@ jobs:
           Free software under the GNU AGPL, version 3 or later. The source code is
           this repository, at this tag. The libraries inside the program, their
           licences and the address of their source code are in the file
-          `NOTICES.txt` attached here, which `phantom --licenze` prints too.
+          `NOTICES.txt` attached here, which `phantomroom --licenze` prints too.
           NOTES
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" \

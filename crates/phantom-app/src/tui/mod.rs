@@ -1,4 +1,4 @@
-//! Terminal app (`phantom`): a full-screen, keyboard-driven UI for
+//! Terminal app (`phantomroom`): a full-screen, keyboard-driven UI for
 //! code-only Tor sessions.
 //!
 //! Flow:

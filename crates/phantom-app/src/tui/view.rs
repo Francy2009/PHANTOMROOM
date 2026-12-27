@@ -404,7 +404,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     // A narrow terminal does not show the last ones: never an alarm.
     badges.sort_by_key(|badge| ![badge.style.fg, badge.style.bg].contains(&Some(DANGER)));
     let mut spans = vec![
-        Span::styled(" 🧅 PHANTOM ", Style::new().fg(ACCENT).bold()),
+        Span::styled(" 🧅 PHANTOMROOM ", Style::new().fg(ACCENT).bold()),
         Span::styled("│", Style::new().fg(DIM)),
     ];
     spans.extend(badges);
@@ -507,7 +507,8 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         lines.extend([Line::default(), Line::styled(text, Style::new().fg(OK))]);
     }
     if phantom_net::pluggable::installed_bridges().is_none() && !app.is_demo() {
-        let text = "Il tuo provider vede che usi Tor (non cosa dici). Per nasconderlo: phantom \
+        let text =
+            "Il tuo provider vede che usi Tor (non cosa dici). Per nasconderlo: phantomroom \
                     --ponti FILE";
         lines.extend([Line::default(), Line::styled(text, dim)]);
     }

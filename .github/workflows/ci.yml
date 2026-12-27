@@ -108,7 +108,7 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: What the program needs from the computer
-        run: .github/scripts/binary-audit.sh target/debug/phantom 2.35
+        run: .github/scripts/binary-audit.sh target/debug/phantomroom 2.35
       # The interpreter works in another way when it is optimised, and the
       # compiler may leave out a write that nobody reads: the one of a secret
       # that is wiped.

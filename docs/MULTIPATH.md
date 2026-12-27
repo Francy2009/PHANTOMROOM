@@ -2,7 +2,7 @@
 
 Autore: Francy2009 — ORCID <https://orcid.org/0009-0009-9561-725X>
 
-**Stato: implementato. Si attiva con `phantom --percorsi`; di norma è spento.**
+**Stato: implementato. Si attiva con `phantomroom --percorsi`; di norma è spento.**
 
 Con `--percorsi` ogni cella cifrata della conversazione viene divisa in tre
 quote, e ogni quota viaggia su un circuito Tor diverso. Due quote bastano per

@@ -2,8 +2,8 @@
 
 use std::process::{Command, Output, Stdio};
 
-fn phantom() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_phantom"));
+fn phantomroom() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_phantomroom"));
     command.stdin(Stdio::null());
     command
 }
@@ -14,7 +14,7 @@ fn told(output: &Output) -> String {
 
 #[test]
 fn it_starts_only_in_a_terminal() {
-    let output = phantom().output().expect("run");
+    let output = phantomroom().output().expect("run");
     assert_eq!(output.status.code(), Some(2));
     assert!(
         told(&output).contains("terminale interattivo"),
@@ -28,7 +28,7 @@ fn an_argument_that_is_not_text_is_refused() {
     use std::os::unix::ffi::OsStrExt;
 
     let odd = std::ffi::OsStr::from_bytes(b"\xff");
-    let output = phantom().arg(odd).output().expect("run");
+    let output = phantomroom().arg(odd).output().expect("run");
     assert_eq!(output.status.code(), Some(2));
     assert!(told(&output).contains("opzione sconosciuta"), "{output:?}");
 }
@@ -36,24 +36,28 @@ fn an_argument_that_is_not_text_is_refused() {
 /// The name of a file may come from somebody else.
 #[test]
 fn what_is_refused_does_not_command_the_terminal() {
-    let output = phantom()
+    let output = phantomroom()
         .arg("\x1b]0;title\x07\x1b[2Jodd")
         .output()
         .expect("run");
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        told(&output).starts_with("phantom: opzione sconosciuta: odd "),
+        told(&output).starts_with("phantomroom: opzione sconosciuta: odd "),
         "{output:?}"
     );
 }
 
-/// `phantom --help | head -1`.
+/// `phantomroom --help | head -1`.
 #[test]
 fn the_help_may_be_read_halfway() {
     for option in ["--help", "--version", "--licenze"] {
         let (reader, writer) = std::io::pipe().expect("pipe");
         drop(reader);
-        let output = phantom().arg(option).stdout(writer).output().expect("run");
+        let output = phantomroom()
+            .arg(option)
+            .stdout(writer)
+            .output()
+            .expect("run");
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(told(&output), "");
     }
@@ -62,7 +66,7 @@ fn the_help_may_be_read_halfway() {
 #[test]
 fn it_says_what_it_is_and_under_which_licence() {
     let read = |option: &str| {
-        let output = phantom().arg(option).output().expect("run");
+        let output = phantomroom().arg(option).output().expect("run");
         assert_eq!(output.status.code(), Some(0));
         String::from_utf8(output.stdout).expect("text")
     };
@@ -94,7 +98,7 @@ fn it_says_what_it_is_and_under_which_licence() {
 fn the_emergency_key_ends_the_program_quietly() {
     use std::io::{Read, Write};
 
-    let program = env!("CARGO_BIN_EXE_phantom");
+    let program = env!("CARGO_BIN_EXE_phantomroom");
     let mut terminal = Command::new("script")
         .args(["--quiet", "--return", "/dev/null", "--command"])
         .arg(format!("stty rows 30 cols 100 && exec '{program}' --demo"))
@@ -117,5 +121,5 @@ fn the_emergency_key_ends_the_program_quietly() {
     screen.read_to_string(&mut rest).expect("end of the screen");
     let status = terminal.wait().expect("end");
     assert_eq!(status.code(), Some(0), "{rest:?}");
-    assert!(!rest.contains("phantom:"), "{rest:?}");
+    assert!(!rest.contains("phantomroom:"), "{rest:?}");
 }
