@@ -207,6 +207,31 @@ fn hidden_files_never_leave() {
     assert_eq!(read(&file, None).err().as_deref(), Some(HIDDEN));
 }
 
+/// Another program can put something else in the place of the chosen file, or
+/// of its folder, after the path was checked. What was opened is what counts.
+#[cfg(unix)]
+#[test]
+fn a_file_swapped_before_it_is_opened_does_not_leave() {
+    let folder = Folder::new("swapped");
+    let at = |name: &str| folder.0.join(name);
+    std::fs::create_dir(at(".hidden")).expect("folder");
+    for name in [".hidden/a.txt", ".b.txt", "c.txt"] {
+        std::fs::write(at(name), SECRET).expect("write");
+    }
+    for (to, name) in [
+        (".hidden", "folder"),
+        (".b.txt", "file.txt"),
+        ("c.txt", "good.txt"),
+    ] {
+        std::os::unix::fs::symlink(at(to), at(name)).expect("link");
+    }
+    for name in ["folder/a.txt", "file.txt"] {
+        let error = read_checked(&at(name), None).err();
+        assert_eq!(error.as_deref(), Some(HIDDEN), "{name}");
+    }
+    assert!(read_checked(&at("good.txt"), None).is_ok());
+}
+
 #[test]
 fn hidden_files_are_not_completed() {
     let folder = Folder::new("tab");

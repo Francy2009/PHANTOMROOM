@@ -17,8 +17,9 @@ phantom-mem.workspace = true
 wasmi.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
+# Only to write: the pictures that arrive are read inside the sandbox.
+png = "0.18"
 
 [dev-dependencies]
-png = "0.18"
 miniz_oxide = "0.9"
 crc32fast = "1"

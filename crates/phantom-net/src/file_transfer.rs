@@ -21,7 +21,7 @@ use phantom_wasm_cdr::{CdrEngine, CdrError, CdrKind, CdrOutput};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::isochronous::{TunnelReceiver, TunnelSender, FILE_CHUNK_BYTES};
+use crate::isochronous::{TunnelReceiver, TunnelSender, FILE_CHUNK_BYTES, STEALTH_BYTES_PER_SEC};
 use crate::NetError;
 
 /// Maximum accepted file size (matches the CDR input budget).
@@ -38,6 +38,11 @@ pub const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for the next file chunk.
 pub const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bytes per second below which a file is given up, a quarter of the slowest
+/// gear. Without a limit, whoever sends an empty piece now and then would keep
+/// both people from exchanging files for as long as they like.
+pub const MIN_FILE_BYTES_PER_SEC: u64 = STEALTH_BYTES_PER_SEC / 4;
 
 /// Timeout for the receiving application to persist a sanitised file.
 pub const FILE_PERSIST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -82,16 +87,22 @@ async fn recv_with_timeout(
     receiver: &mut TunnelReceiver,
     timeout: Duration,
 ) -> Result<RatchetCell, NetError> {
-    let start = receiver.alive();
-    let mut left = timeout;
+    let end = receiver.alive() + timeout;
+    recv_until(receiver, end).await
+}
+
+/// Like [`recv_with_timeout`], up to a moment on the clock of
+/// [`TunnelReceiver::alive`]. For a wait of more than one cell: those that mean
+/// nothing must not make it longer.
+async fn recv_until(receiver: &mut TunnelReceiver, end: Duration) -> Result<RatchetCell, NetError> {
     loop {
-        if let Ok(cell) = tokio::time::timeout(left, receiver.recv()).await {
-            return cell;
-        }
-        left = timeout.saturating_sub(receiver.alive().saturating_sub(start));
+        let left = end.saturating_sub(receiver.alive());
         // The last cell may be a moment old.
         if left <= LIVE_GAP {
             return Err(NetError::Timeout);
+        }
+        if let Ok(cell) = tokio::time::timeout(left, receiver.recv()).await {
+            return cell;
         }
     }
 }
@@ -235,8 +246,9 @@ impl FileTransfer {
         let (hash, offer) = FileOffer::encode(name, kind, bytes)?;
         send_cell(sender, CELL_FILE_OFFER, transfer, offer).await?;
 
+        let end = receiver.alive() + FILE_ACCEPT_TIMEOUT;
         loop {
-            let cell = recv_with_timeout(receiver, FILE_ACCEPT_TIMEOUT).await?;
+            let cell = recv_until(receiver, end).await?;
             let is_current = cell.stream_id == transfer;
             match cell.cell_type {
                 CELL_FILE_ACCEPT if is_current && cell.payload.is_empty() => break,
@@ -266,8 +278,9 @@ impl FileTransfer {
 
         Self::send_contents(sender, transfer, bytes).await?;
 
+        let end = receiver.alive() + FILE_CONFIRM_TIMEOUT;
         loop {
-            let cell = recv_with_timeout(receiver, FILE_CONFIRM_TIMEOUT).await?;
+            let cell = recv_until(receiver, end).await?;
             let is_current = cell.stream_id == transfer;
             match cell.cell_type {
                 CELL_FILE_COMPLETE if is_current && cell.payload.is_empty() => break,
@@ -394,10 +407,16 @@ impl FileTransfer {
         send_control(sender, CELL_FILE_ACCEPT, transfer).await?;
 
         let mut data = Zeroizing::new(Vec::with_capacity(size));
+        let start = receiver.alive();
         loop {
-            let cell = recv_with_timeout(receiver, FILE_CHUNK_TIMEOUT).await?;
+            let earned = Duration::from_secs(data.len() as u64 / MIN_FILE_BYTES_PER_SEC);
+            let end = (start + earned).min(receiver.alive()) + FILE_CHUNK_TIMEOUT;
+            let cell = recv_until(receiver, end).await?;
             let is_current = cell.stream_id == transfer;
             match cell.cell_type {
+                CELL_FILE_CHUNK if is_current && cell.payload.is_empty() => {
+                    return Err(NetError::MalformedFrame);
+                }
                 CELL_FILE_CHUNK if is_current => {
                     if data.len().saturating_add(cell.payload.len()) > size {
                         return Err(NetError::MalformedFrame);
@@ -791,6 +810,124 @@ mod tests {
             for number in expected {
                 assert_eq!(receiver.recv().await.expect("cell").stream_id, number);
             }
+        }
+    }
+
+    /// Whoever sends could keep the exchange of files busy for as long as they
+    /// like, a piece of nothing at a time.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_only_seems_to_arrive_is_given_up() {
+        // What arrives every 25 seconds, and when it has to end.
+        type Piece = fn(u32) -> (u32, &'static [u8]);
+        let cases: [(&str, Piece, u64); 3] = [
+            ("empty pieces", |this| (this, b""), 26),
+            ("a byte at a time", |this| (this, b"a"), 31),
+            ("pieces of another file", |this| (this + 2, b"a"), 31),
+        ];
+        for (name, piece, seconds) in cases {
+            let (sender, mut receiver, remote_sender, mut remote_receiver, _local, _remote) =
+                tunnels(41);
+            // Fewer empty cells: the test is quicker.
+            for sender in [&sender, &remote_sender] {
+                sender.set_gear(MetronomeGear::Stealth).await.expect("gear");
+            }
+            let hostile = async {
+                let transfer = sender.next_transfer();
+                let offer = FileOffer {
+                    name: "a.txt".to_owned(),
+                    size: MAX_FILE_BYTES as u64,
+                    hash: [0; 32],
+                    kind: CdrKind::Text.code(),
+                };
+                let offer = postcard::to_allocvec(&offer).expect("encode");
+                send_cell(&sender, CELL_FILE_OFFER, transfer, offer)
+                    .await
+                    .expect("offer");
+                let answer = receiver.recv().await.expect("answer");
+                assert_eq!(answer.cell_type, CELL_FILE_ACCEPT);
+                loop {
+                    tokio::time::sleep(Duration::from_secs(25)).await;
+                    let (number, bytes) = piece(transfer);
+                    send_cell(&sender, CELL_FILE_CHUNK, number, bytes.to_vec())
+                        .await
+                        .expect("piece");
+                }
+            };
+            let started = tokio::time::Instant::now();
+            let mut deferred = VecDeque::new();
+            let received = FileTransfer::receive_with(
+                &remote_sender,
+                &mut remote_receiver,
+                None,
+                |_| true,
+                |_| {},
+                &mut deferred,
+            );
+            let received = tokio::select! {
+                received = tokio::time::timeout(Duration::from_secs(120), received) => received,
+                () = hostile => unreachable!(),
+            };
+            assert!(received.expect(name).is_err(), "{name}");
+            assert!(started.elapsed().as_secs() <= seconds, "{name}");
+        }
+    }
+
+    /// The slowest gear is well above the limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_at_the_slowest_speed_is_received() {
+        let (sender, _receiver, remote_sender, mut remote_receiver, _local, _remote) = tunnels(42);
+        for sender in [&sender, &remote_sender] {
+            sender.set_gear(MetronomeGear::Stealth).await.expect("gear");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let contents = vec![b'a'; 300 * FILE_CHUNK_BYTES];
+        let started = tokio::time::Instant::now();
+        let mut deferred = VecDeque::new();
+        let (sent, received) = tokio::join!(
+            FileTransfer::send_unacknowledged(&sender, "a.txt", CdrKind::Text, &contents),
+            FileTransfer::receive_with(
+                &remote_sender,
+                &mut remote_receiver,
+                None,
+                |_| true,
+                |_| {},
+                &mut deferred,
+            )
+        );
+        sent.expect("sent");
+        received.expect("received");
+        assert!(started.elapsed() > 2 * FILE_CHUNK_TIMEOUT);
+    }
+
+    /// Whoever receives could do the same to who waits for the confirmation.
+    #[tokio::test(start_paused = true)]
+    async fn answers_about_other_files_do_not_make_the_wait_longer() {
+        for accepted in [false, true] {
+            let (sender, mut receiver, remote_sender, mut remote_receiver, _local, _remote) =
+                tunnels(43);
+            for sender in [&sender, &remote_sender] {
+                sender.set_gear(MetronomeGear::Stealth).await.expect("gear");
+            }
+            let hostile = async {
+                let offer = remote_receiver.recv().await.expect("offer");
+                if accepted {
+                    send_control(&remote_sender, CELL_FILE_ACCEPT, offer.stream_id)
+                        .await
+                        .expect("accept");
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    send_control(&remote_sender, CELL_FILE_COMPLETE, offer.stream_id + 2)
+                        .await
+                        .expect("answer");
+                }
+            };
+            let sent = FileTransfer::send(&sender, &mut receiver, "a.txt", CdrKind::Text, b"ciao");
+            let sent = tokio::select! {
+                sent = tokio::time::timeout(Duration::from_secs(120), sent) => sent,
+                () = hostile => unreachable!(),
+            };
+            assert!(matches!(sent, Ok(Err(NetError::Timeout))), "{sent:?}");
         }
     }
 

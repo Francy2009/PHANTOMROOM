@@ -5,26 +5,33 @@
 //! application could read all that arrives: what the other person must not
 //! know has to stay on this side.
 //!
-//! Only the parts named here are kept. What is in the pixels themselves (a
-//! face, a street, a watermark) is out of reach, and so is the way they were
-//! compressed, which can hint at the program or at the camera model.
+//! A PNG is written again from its pixels. Of a JPEG or WebP, which would lose
+//! quality, only the parts named here are kept, as they are: the way the pixels
+//! were compressed can hint at the program or at the camera model, and whoever
+//! made the picture may have hidden something in there on purpose. What is in
+//! the pixels themselves (a face, a street, a watermark) is out of reach.
 
 use zeroize::Zeroizing;
 
-use crate::cdr::{CdrError, CdrKind};
+use crate::cdr::{CdrError, CdrKind, MAX_INPUT_BYTES};
+use crate::engine::CdrEngine;
 
 /// The parts of `picture` needed to draw it. When its structure is not clear
 /// this is an error: better not to send it than to send too much.
+///
+/// A PNG goes through the sandbox, which can take seconds.
 pub fn strip_metadata(picture: &[u8], kind: CdrKind) -> Result<Zeroizing<Vec<u8>>, CdrError> {
+    if kind == CdrKind::Png {
+        return rebuild_png(picture);
+    }
     // It never grows, which would leave a copy behind: at most there is the
     // last padding of a WebP, if it was missing.
     let mut out = Zeroizing::new(Vec::with_capacity(picture.len() + 1));
     let complete = match kind {
         CdrKind::Jpeg => strip_jpeg(picture, &mut out),
-        CdrKind::Png => strip_png(picture, &mut out),
         CdrKind::WebP => strip_webp(picture, &mut out),
-        // The sandbox makes a new text by itself.
-        CdrKind::Text => None,
+        // The sandbox makes a new text by itself, and a PNG is made again above.
+        CdrKind::Text | CdrKind::Png => None,
     };
     complete.ok_or(CdrError::Malformed(kind.label()))?;
     Ok(out)
@@ -95,26 +102,43 @@ fn scan_length(data: &[u8]) -> Option<usize> {
     }
 }
 
-fn strip_png(mut input: &[u8], out: &mut Vec<u8>) -> Option<()> {
-    const START: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    const END: &[u8; 12] = b"\0\0\0\0IEND\xAE\x42\x60\x82";
-
-    check(input.split_off(..START.len())? == START)?;
-    out.extend(START);
-    loop {
-        // Length of the contents, name, contents, checksum.
-        let length = usize::try_from(u32::from_be_bytes(*input.first_chunk()?)).ok()?;
-        let chunk = input.split_off(..length.checked_add(12)?)?;
-        match &chunk[4..8] {
-            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" => out.extend(chunk),
-            b"IEND" => {
-                out.extend(END);
-                return Some(());
-            }
-            // A small first letter means that the picture can be drawn without.
-            name => check(name[0].is_ascii_lowercase())?,
+/// A new PNG with the pixels of `picture`, as the sandbox reads them. Nothing
+/// else of the old file can be in it: unused colours of the palette, data after
+/// the last line, or the colour of a pixel that is wholly transparent.
+fn rebuild_png(picture: &[u8]) -> Result<Zeroizing<Vec<u8>>, CdrError> {
+    let drawn = CdrEngine::sanitize(picture, CdrKind::Png)?;
+    let mut pixels = Zeroizing::new(drawn.payload.as_slice().to_vec());
+    let mut opaque = true;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            pixel.fill(0);
         }
+        opaque &= pixel[3] == u8::MAX;
     }
+    let color = if opaque {
+        // It never grows, which would leave a copy behind.
+        let mut rgb = Zeroizing::new(Vec::with_capacity(pixels.len() / 4 * 3));
+        for pixel in pixels.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        pixels = rgb;
+        png::ColorType::Rgb
+    } else {
+        png::ColorType::Rgba
+    };
+
+    let malformed = |_| CdrError::Malformed(CdrKind::Png.label());
+    let mut out = Zeroizing::new(Vec::new());
+    let mut encoder = png::Encoder::new(&mut *out, drawn.width, drawn.height);
+    encoder.set_color(color);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(malformed)?;
+    writer.write_image_data(&pixels).map_err(malformed)?;
+    writer.finish().map_err(malformed)?;
+    if out.len() > MAX_INPUT_BYTES {
+        return Err(CdrError::RebuiltTooLarge);
+    }
+    Ok(out)
 }
 
 fn strip_webp(mut input: &[u8], out: &mut Vec<u8>) -> Option<()> {
