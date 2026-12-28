@@ -205,7 +205,7 @@ fn a_png_is_made_again_from_what_is_seen() {
     };
     // Of the palette, three bytes for each colour.
     let palette = &SECRET[..45];
-    let secrets = [
+    let places = [
         ("palette", Hidden { palette, ..nothing }),
         (
             "transparency",
@@ -235,7 +235,7 @@ fn a_png_is_made_again_from_what_is_seen() {
     };
     for visible in [0xFF, 0x80] {
         let clean = sent("clean", &hiding(visible, nothing));
-        for (name, hidden) in secrets {
+        for (name, hidden) in places {
             let full = hiding(visible, hidden);
             assert!(contains(&full, &SECRET[..45]), "{name}");
             assert!(*sent(name, &full) == *clean, "{name}");
