@@ -166,8 +166,12 @@ What else to know about files:
 
 - While a file arrives, a bar shows how much is missing. Then it has a green label, `NUOVO FILE`, until
   you open it, or a red one that says why it did not arrive.
-- Before a picture leaves, its position, date, camera and other hidden data are taken out. The name of
+- Before a picture leaves, its position, date, camera, previews and comments are taken out. The name of
   the file is sent.
+- A PNG is also written again from its pixels alone, so nothing else of the old file leaves. One with few
+  colours, such as a screenshot, may weigh twice as much, and if it goes over 8 MiB the app says so and
+  does not send it. JPEG and WebP are not written again, because they would lose quality: **what somebody
+  hid in them on purpose can remain**, and so can what is hidden in the pixels of any picture.
 - The text is taken out of a document on your computer, and the document itself never leaves. Its author,
   comments and deleted revisions stay with you, except the text boxes and the stamps drawn on the page of
   a PDF, which are part of what is seen. **Text that the page covers does leave**, for example under a

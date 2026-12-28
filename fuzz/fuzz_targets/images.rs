@@ -4,7 +4,8 @@
 //! must give the same result or refuse.
 //!
 //! Before that, the filter that takes position, camera and the rest off the
-//! pictures that are sent: it must leave the same picture or refuse.
+//! pictures that are sent: it must leave the same picture or refuse. A PNG is
+//! made again from what the sandbox reads: only that one in 32 is.
 #![no_main]
 
 use std::time::{Duration, Instant};
@@ -52,13 +53,31 @@ fn check_filter(kind: CdrKind, picture: &[u8], native: Option<&[u8]>) {
     let Ok(sent) = strip_metadata(picture, kind) else {
         return;
     };
-    assert!(sent.len() <= picture.len() + 1);
+    // A PNG may grow: the old one may have been squeezed better.
+    assert!(kind == CdrKind::Png || sent.len() <= picture.len() + 1);
     let again = strip_metadata(&sent, kind).expect("the filter refuses what it made");
     assert!(*again == *sent, "something was left");
     if let Some(native) = native {
         let sent = cdr_guest::process(&sent, kind.code()).expect("the filter broke a picture");
-        assert!(sent[..] == *native, "the filter changed a picture");
+        assert!(
+            seen(kind, &sent) == seen(kind, native),
+            "the filter changed a picture"
+        );
     }
+}
+
+/// What the decoder gave. In a PNG that is sent, a pixel that is wholly
+/// transparent has no colour.
+fn seen(kind: CdrKind, output: &[u8]) -> Vec<u8> {
+    let mut output = output.to_vec();
+    if kind == CdrKind::Png {
+        for pixel in output[HEADER..].chunks_exact_mut(4) {
+            if pixel[3] == 0 {
+                pixel.fill(0);
+            }
+        }
+    }
+    output
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -76,8 +95,11 @@ fuzz_target!(|data: &[u8]| {
     if let Some(output) = &native {
         check(kind, output);
     }
-    check_filter(kind, data, native.as_ref().map(|output| &output[..]));
-    if quick && blake3::hash(data).as_bytes()[0] < 8 {
+    let in_the_sandbox = quick && blake3::hash(data).as_bytes()[0] < 8;
+    if in_the_sandbox || kind != CdrKind::Png {
+        check_filter(kind, data, native.as_ref().map(|output| &output[..]));
+    }
+    if in_the_sandbox {
         if let Ok(output) = CdrEngine::sanitize(data, kind) {
             let native = native.expect("the sandbox accepts what the decoder refuses");
             assert_eq!(output.payload.as_slice(), &native[HEADER..]);

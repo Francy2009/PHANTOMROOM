@@ -150,6 +150,10 @@ pub enum CdrError {
     /// The reconstructed output is larger than [`MAX_OUTPUT_BYTES`].
     #[error("output exceeds the maximum accepted size")]
     OutputTooLarge,
+    /// A picture to send, written again from its pixels, is larger than
+    /// [`MAX_INPUT_BYTES`].
+    #[error("picture written again exceeds the maximum accepted size")]
+    RebuiltTooLarge,
     /// A CDR buffer allocation or the aggregate working-set budget was exceeded.
     #[error("host CDR buffer allocation or working-set limit exceeded")]
     HostWorkingSetExceeded,

@@ -161,6 +161,15 @@ fn attacks() -> Vec<Attempt> {
             other => other.map(drop),
         }
     }
+    fn forget_when(path: &Path) -> io::Result<()> {
+        let file = std::fs::File::open(path)?;
+        let before = file.metadata()?.modified()?;
+        file.set_modified(std::time::UNIX_EPOCH)?;
+        if file.metadata()?.modified()? == before {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
     fn map(protection: i32) -> io::Result<i64> {
         call(
             libc::SYS_mmap,
@@ -213,6 +222,13 @@ fn attacks() -> Vec<Attempt> {
                 [here, path_pointer(&path), now, 0, 0, 0],
             )
             .map(drop)
+        }),
+        // The kernel says that it is done: what counts is that it is not.
+        attempt("change the times of an open file", |caged| {
+            forget_when(&caged.dir.join("documents/letter"))
+        }),
+        attempt("change the times of an open folder", |caged| {
+            forget_when(&caged.dir.join("secret"))
         }),
         attempt("write an attribute of a file", |caged| {
             let path = caged.dir.join("documents/letter").display().to_string();

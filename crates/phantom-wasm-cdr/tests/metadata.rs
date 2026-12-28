@@ -73,6 +73,36 @@ fn png() -> Vec<u8> {
     picture
 }
 
+/// 24 × 16 pixels of two colours, one of which is not `visible`, with something
+/// `added` in each part of the file.
+fn hiding(visible: u8, added: Hidden) -> Vec<u8> {
+    let line = [&[0][..], &[0, 0, 0, 1, 1, 1].repeat(4)].concat();
+    let lines = [&line.repeat(16)[..], added.after_the_lines].concat();
+    // Not compressed, to find again what is inside.
+    let mut data = miniz_oxide::deflate::compress_to_vec_zlib(&lines, 0);
+    data.extend(added.after_the_data);
+    let palette = [&[0, 0, 0xFF][..], added.colour, added.palette].concat();
+    [
+        b"\x89PNG\r\n\x1a\n".to_vec(),
+        png_chunk(b"IHDR", &[0, 0, 0, 24, 0, 0, 0, 16, 8, 3, 0, 0, 0]),
+        png_chunk(b"PLTE", &palette),
+        png_chunk(b"tRNS", &[&[0xFF, visible], added.transparency].concat()),
+        png_chunk(b"IDAT", &data),
+        png_chunk(b"IEND", b""),
+    ]
+    .concat()
+}
+
+/// What can be in a PNG without being seen.
+#[derive(Clone, Copy)]
+struct Hidden {
+    colour: &'static [u8; 3],
+    palette: &'static [u8],
+    transparency: &'static [u8],
+    after_the_lines: &'static [u8],
+    after_the_data: &'static [u8],
+}
+
 fn webp(name: &str) -> Vec<u8> {
     const FLAGS_OF_WHAT_IS_ADDED: u8 = 0x20 | 0x08 | 0x04;
 
@@ -111,9 +141,26 @@ fn pictures() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// Those of which the parts are chosen here. A PNG goes through the sandbox.
+fn kept_as_they_are() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
+    let pictures = pictures().into_iter();
+    pictures.filter(|(_, full)| CdrKind::detect(full) != CdrKind::Png)
+}
+
 fn drawn(name: &str, bytes: &[u8]) -> CdrOutput {
     CdrEngine::sanitize(bytes, CdrKind::detect(bytes))
         .unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+/// The pixels, without the colour of those that are wholly transparent.
+fn seen(name: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut pixels = drawn(name, bytes).payload.as_slice().to_vec();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            pixel.fill(0);
+        }
+    }
+    pixels
 }
 
 #[test]
@@ -136,17 +183,72 @@ fn only_the_picture_is_sent() {
         assert_eq!(CdrKind::detect(&sent), kind, "{name}");
 
         // It looks the same.
-        let (before, after) = (drawn(name, &full), drawn(name, &sent));
+        let after = drawn(name, &sent);
         assert_eq!((after.width, after.height), (24, 16), "{name}");
-        assert!(
-            before.payload.as_slice() == after.payload.as_slice(),
-            "{name}"
-        );
+        assert!(seen(name, &full) == seen(name, &sent), "{name}");
 
         // There is nothing left to remove.
         let again = strip_metadata(&sent, kind).expect("again");
         assert!(*again == *sent, "{name}");
     }
+}
+
+/// Whatever is hidden in it, the PNG that leaves is the one of its pixels.
+#[test]
+fn a_png_is_made_again_from_what_is_seen() {
+    let nothing = Hidden {
+        colour: &[0xFF, 0, 0],
+        palette: &[],
+        transparency: &[],
+        after_the_lines: &[],
+        after_the_data: &[],
+    };
+    // Of the palette, three bytes for each colour.
+    let palette = &SECRET[..45];
+    let secrets = [
+        ("palette", Hidden { palette, ..nothing }),
+        (
+            "transparency",
+            Hidden {
+                palette: &[0; 150],
+                transparency: SECRET,
+                ..nothing
+            },
+        ),
+        (
+            "after the lines",
+            Hidden {
+                after_the_lines: SECRET,
+                ..nothing
+            },
+        ),
+        (
+            "after the data",
+            Hidden {
+                after_the_data: SECRET,
+                ..nothing
+            },
+        ),
+    ];
+    let sent = |name: &str, bytes: &[u8]| {
+        strip_metadata(bytes, CdrKind::Png).unwrap_or_else(|error| panic!("{name}: {error}"))
+    };
+    for visible in [0xFF, 0x80] {
+        let clean = sent("clean", &hiding(visible, nothing));
+        for (name, hidden) in secrets {
+            let full = hiding(visible, hidden);
+            assert!(contains(&full, &SECRET[..45]), "{name}");
+            assert!(*sent(name, &full) == *clean, "{name}");
+        }
+        assert!(seen("before", &hiding(visible, nothing)) == seen("after", &clean));
+    }
+
+    // The colour of what is wholly transparent.
+    let other = Hidden {
+        colour: b"GPS",
+        ..nothing
+    };
+    assert!(*sent("clean", &hiding(0, nothing)) == *sent("colour", &hiding(0, other)));
 }
 
 /// How colours are stored must be kept, or the picture would look different.
@@ -182,7 +284,7 @@ fn what_is_not_clear_is_not_sent() {
     jpeg.splice(2..2, jpeg_segment(0xCC, &[SECRET]));
     refused(&jpeg);
     // A picture without its end.
-    for (name, full) in pictures() {
+    for (name, full) in kept_as_they_are() {
         let kind = CdrKind::detect(&full);
         let sent = strip_metadata(&full, kind).expect(name);
         for length in 0..sent.len() - 1 {
@@ -198,7 +300,7 @@ fn what_is_not_clear_is_not_sent() {
 /// sent is never longer than the original.
 #[test]
 fn damaged_pictures_stop_nothing() {
-    for (name, full) in pictures() {
+    for (name, full) in kept_as_they_are() {
         let kind = CdrKind::detect(&full);
         for at in 0..full.len() {
             for value in [

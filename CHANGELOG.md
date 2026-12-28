@@ -4,6 +4,35 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+## [4.4.1] — 2026-12-28
+
+Four small defects, found by the automatic analysis of GitHub and then reproduced by hand. None
+of them let a stranger read a conversation. It talks to all the versions from 4.0.0 on: nothing
+has changed in what travels between the two people, nor in how the keys are made.
+
+As for 4.0.0, no professional has audited this version.
+
+### Corrected
+- A PNG that is sent is written again from its pixels. Until now its position, date, camera and
+  comments were taken out, but data hidden on purpose could remain: in colours of the palette
+  that no pixel uses, in the colour of transparent pixels, after the last line. PNGs with few
+  colours, such as screenshots, may weigh twice as much, and one that goes over 8 MiB is not
+  sent: the app says so.
+- The file that `/file` checks is now the same that it reads. Before, another program on the
+  computer that put a link in its place at the right instant could make a hidden file leave.
+- Whoever sends a file can no longer keep the exchange of files busy without end, one empty piece
+  at a time. After 30 seconds a file has to arrive at a quarter of the rhythm of `/velocita lenta`
+  at least. The stops of the network do not count. In the same way, answers that mean nothing no
+  longer make whoever sends wait longer.
+- Whoever took control of the program could change the dates of files and folders of the user, not
+  their contents. Now the kernel changes nothing. It answers that it did, because Tor stops if it
+  cannot set the dates of its own files.
+
+### Corrected in the documents
+- The README said that the hidden data of a picture is taken out. That is not true of what
+  somebody hides on purpose in a JPEG or WebP, which are not written again because they would lose
+  quality, nor in the pixels of any picture. Now it says so.
+
 ## [4.4.0] — 2026-12-27
 
 The program has the name of the project again. It talks to all the versions from 4.0.0 on: nothing

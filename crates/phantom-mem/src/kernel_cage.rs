@@ -397,6 +397,12 @@ fn apply_seccomp(rules: &CageRules) -> KernelResult<()> {
     seccompiler::apply_filter_all_threads(&NOTHING_NEWER)
         .map_err(|_| KernelError::Rejected("seccomp TSYNC failed"))?;
 
+    // Changing the times of an open file succeeds and does nothing. Arti marks
+    // its directories as in use this way, and gives up at an error; Seccomp
+    // cannot tell them from the files of the person, whose times are not to be
+    // touched. Those directories do not live long enough to need the mark.
+    install(BTreeMap::from([times_of_an_open_file()?]), 0)?;
+
     let mut denied: BTreeMap<i64, Vec<SeccompRule>> = DENIED_SYSCALL_NUMBERS
         .iter()
         .map(|&syscall| (syscall, Vec::new()))
@@ -436,6 +442,18 @@ const NOTHING_NEWER: [seccompiler::sock_filter; 4] = {
     ]
 };
 
+/// `utimensat` without a path: see [`apply_seccomp`].
+#[cfg(target_os = "linux")]
+fn times_of_an_open_file() -> KernelResult<(i64, Vec<seccompiler::SeccompRule>)> {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+
+    let without_path = SeccompCondition::new(1, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, 0)
+        .map_err(|_| KernelError::Rejected("seccomp condition"))?;
+    let rule =
+        SeccompRule::new(vec![without_path]).map_err(|_| KernelError::Rejected("seccomp rule"))?;
+    Ok((libc::SYS_utimensat, vec![rule]))
+}
+
 /// System calls denied only with some arguments.
 #[cfg(target_os = "linux")]
 fn argument_rules(children: &[u32]) -> KernelResult<Vec<(i64, Vec<seccompiler::SeccompRule>)>> {
@@ -469,7 +487,7 @@ fn argument_rules(children: &[u32]) -> KernelResult<Vec<(i64, Vec<seccompiler::S
         Ok(vec![lacks(1, 1)?, has(1, 2)?, has(1, 4)?, has(1, 8)?])
     };
 
-    // Of an open file: Arti marks its directories as in use this way.
+    // Those of an open file have a rule of their own.
     let of_a_named_file = SeccompCondition::new(1, SeccompCmpArgLen::Qword, SeccompCmpOp::Ne, 0)
         .map_err(|_| KernelError::Rejected("seccomp condition"))?;
 

@@ -4,12 +4,11 @@
 //! person has nothing that could open the document, and does not have to trust
 //! it.
 
-use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use phantom_mem::SecretVec;
+use phantom_mem::{open_to_read, SecretVec};
 use phantom_net::{clean_name, MAX_NAME_CHARS};
 use phantom_wasm_cdr::{
     strip_metadata, CdrEngine, CdrError, CdrKind, DocumentKind, MAX_IMAGE_DIMENSION,
@@ -65,22 +64,35 @@ pub async fn load_file(path: PathBuf) -> Result<Arc<LoadedFile>, String> {
     .map_err(|_| explain(CdrError::GuestLoadFailed))?
 }
 
-fn read(path: &Path, home: Option<PathBuf>) -> Result<Zeroizing<Vec<u8>>, String> {
-    let failed = |error: std::io::Error| match error.kind() {
+fn failed(error: std::io::Error) -> String {
+    match error.kind() {
         ErrorKind::PermissionDenied => NOT_ALLOWED.to_owned(),
         ErrorKind::NotFound => "non esiste".to_owned(),
         _ => format!("non riesco a leggerlo ({error})"),
-    };
-    // From here on the file that was checked, whatever the links say later.
-    let real = std::fs::canonicalize(path).map_err(failed)?;
+    }
+}
+
+fn read(path: &Path, home: Option<PathBuf>) -> Result<Zeroizing<Vec<u8>>, String> {
+    let home = real_home(home);
     let named_hidden = path
         .file_name()
         .is_some_and(|name| is_hidden(name.as_ref(), None));
-    if named_hidden || is_hidden(&real, real_home(home).as_deref()) {
+    // The cage may refuse to open it: this says why.
+    let real = std::fs::canonicalize(path).map_err(failed)?;
+    if named_hidden || is_hidden(&real, home.as_deref()) {
         return Err(HIDDEN.to_owned());
     }
-    // Before opening it: a pipe would wait for ever for somebody to write.
-    let metadata = std::fs::metadata(&real).map_err(failed)?;
+    read_checked(&real, home.as_deref())
+}
+
+/// Reads `real`, whose path is good. What counts is the file that is opened:
+/// meanwhile another program may have put a link to a hidden one in its place.
+fn read_checked(real: &Path, home: Option<&Path>) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (file, place) = open_to_read(real).map_err(failed)?;
+    if is_hidden(&place, home) {
+        return Err(HIDDEN.to_owned());
+    }
+    let metadata = file.metadata().map_err(failed)?;
     if !metadata.is_file() {
         return Err("non è un file (forse è una cartella)".to_owned());
     }
@@ -89,9 +101,7 @@ fn read(path: &Path, home: Option<PathBuf>) -> Result<Zeroizing<Vec<u8>>, String
     }
     // One more than allowed: it may have grown meanwhile.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_INPUT_BYTES + 1));
-    File::open(&real)
-        .map_err(failed)?
-        .take(MAX_INPUT_BYTES as u64 + 1)
+    file.take(MAX_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(failed)?;
     Ok(bytes)
@@ -201,6 +211,11 @@ fn explain(error: CdrError) -> String {
              JPEG o WebP"
                 .to_owned()
         }
+        CdrError::RebuiltTooLarge => format!(
+            "riscritta senza i dati nascosti, l'immagine supera {} MiB: salvala più piccola, o \
+             in JPEG",
+            MAX_INPUT_BYTES / (1024 * 1024)
+        ),
         CdrError::Malformed(_) | CdrError::ImageTooLarge => format!(
             "l'immagine è danneggiata o animata, ha un lato di più di {MAX_IMAGE_DIMENSION} \
              pixel, oppure contiene dati che non so togliere"
