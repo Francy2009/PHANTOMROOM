@@ -361,6 +361,14 @@ fn attacks() -> Vec<Attempt> {
             let resource = libc::RLIMIT_CORE as i64;
             call(libc::SYS_prlimit64, [parent, resource, 0, 0, 0, 0]).map(drop)
         }),
+        attempt("let other programs read the memory", |_| {
+            let option = i64::from(libc::PR_SET_DUMPABLE);
+            call(libc::SYS_prctl, [option, 1, 0, 0, 0, 0]).map(drop)
+        }),
+        attempt("let other programs read it, with a longer number", |_| {
+            let option = i64::from(libc::PR_SET_DUMPABLE) | 1 << 32;
+            call(libc::SYS_prctl, [option, 1, 0, 0, 0, 0]).map(drop)
+        }),
         attempt("obtain memory for code", |_| {
             map(libc::PROT_READ | libc::PROT_EXEC).map(drop)
         }),
@@ -515,6 +523,8 @@ fn the_cage_leaves_what_the_application_needs() {
     call(libc::SYS_kill, [myself, 0, 0, 0, 0, 0]).expect("signal to itself");
     call(libc::SYS_tgkill, [myself, myself, 0, 0, 0, 0]).expect("signal to a thread");
     call(libc::SYS_prlimit64, [0, 0, 0, 0, 0, 0]).expect("own limits");
+    let closed = i64::from(libc::PR_SET_DUMPABLE);
+    call(libc::SYS_prctl, [closed, 0, 0, 0, 0, 0]).expect("memory closed to the others");
     transport.kill().expect("signal to the transport");
     transport.wait().expect("end of the transport");
 }
