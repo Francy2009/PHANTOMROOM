@@ -6,6 +6,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # If somebody takes over an action and publishes a bad version, it is usually
+    # found in a few days. Corrections of vulnerabilities do not wait.
+    cooldown:
+      default-days: 7
     # One pull request for all of them: each one runs every check again.
     groups:
       actions:

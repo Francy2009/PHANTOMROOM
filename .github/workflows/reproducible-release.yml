@@ -1,105 +1,91 @@
 name: reproducible-release
 
-# Branches are checked by ci.yml. Here only what is released, from a tag, with
-# every check repeated on the exact commit that gets signed. Started by hand, it
-# does the same up to the finished program, and publishes nothing.
+# Here only what is released, from a tag: every check of ci.yml on the exact
+# commit that gets signed, the program built twice, and the finished one tried.
+# Started by hand, it does the same and publishes nothing.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  validate:
-    # No write token is available while dependencies and repository build
-    # scripts execute. Only this isolated job receives publication privileges.
-    permissions:
-      contents: read
-    # Pinned to 22.04 (glibc 2.35) on purpose: `ubuntu-latest` currently ships
-    # glibc 2.43, which produces a release binary that refuses to start on any
-    # stable distribution (24.04 is on 2.39). Do not bump this without
-    # checking the resulting `GLIBC_*` symbol versions.
-    #
-    # GitHub removes this image on 17 April 2027, and makes it fail on purpose
-    # on some days from 23 March (actions/runner-images issue 14254). Then use
-    # `ubuntu-24.04`, here and in ci.yml, and write 2.39 instead of 2.35 there,
-    # below and in the README.
-    runs-on: ubuntu-22.04
+  # The same file as for the branches, so that the two cannot drift apart. With
+  # the long checks too: the private Tor network before anybody downloads.
+  checks:
+    name: Every check
+    uses: ./.github/workflows/ci.yml
+    with:
+      complete: true
+
+  # No write token is available while dependencies and repository build scripts
+  # execute. Only the job `release` receives publication privileges.
+  build:
+    name: Build (${{ matrix.copy }})
+    strategy:
+      matrix:
+        # The same program from two computers and two folders. `second` is only
+        # compared with `first`, and never published.
+        include:
+          - copy: first
+            folder: /tmp/phantomroom
+          - copy: second
+            folder: /opt/somewhere/else/entirely
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # A program works with the glibc that it was built with and newer ones, and
+    # the one of `ubuntu-24.04` is too new for some of the systems that the
+    # README names. This is Ubuntu 22.04, with glibc 2.35. Do not change it
+    # without looking at what `binary-audit.sh` says, and at the README.
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
+      # As in ci.yml.
+      STABLE: "1.99.1"
+      RUSTUP: "1.29.4"
+      RUSTUP_SHA256: dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: "1.99.1"
-          targets: wasm32-unknown-unknown
-          components: clippy,rustfmt
-
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --version 0.23.0 --locked
-
-      # This reads the lockfile without running dependency build scripts, so
-      # advisory review precedes every repository-controlled build step.
-      - name: Audit known RustSec vulnerabilities
+      - name: Install the compilers
         run: |
-          # Fails on any advisory not listed in .cargo/audit.toml. Ignored
-          # entries carry a reachability rationale (see SECURITY.md).
-          cargo audit
-          cargo audit --file wasm-guests/cdr-guest/Cargo.lock
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev python3
+          curl --proto '=https' --tlsv1.2 -sSfo /tmp/rustup-init \
+            "https://static.rust-lang.org/rustup/archive/$RUSTUP/x86_64-unknown-linux-gnu/rustup-init"
+          echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum --check
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --profile minimal --default-toolchain "$STABLE" -t wasm32-unknown-unknown
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Tests
+      - name: Build the program
+        env:
+          FOLDER: ${{ matrix.folder }}
         run: |
-          cargo test --locked --workspace --all-targets --no-fail-fast
-          # What the optimisations can change: see ci.yml.
-          cargo test --locked --release -p phantom-wasm-cdr -p phantom-mem -p phantom-crypto
+          mkdir -p "$FOLDER"
+          cp -a . "$FOLDER"
+          (cd "$FOLDER" && scripts/build-release.sh)
+          .github/scripts/binary-audit.sh "$FOLDER/target/release/phantomroom" 2.35
+          # It starts with the oldest glibc that the README promises.
+          "$FOLDER/target/release/phantomroom" --version
+          mkdir -p target/release
+          cp "$FOLDER/target/release/phantomroom" target/release/
+          cp crates/phantom-app/NOTICES.txt target/release/
+          sha256sum target/release/phantomroom | tee target/release/phantomroom.sha256
 
-      - name: Publish dry-run (crates.io metadata gate)
-        run: |
-          # Internal path deps must carry the workspace version, otherwise
-          # `cargo publish` fails with "no matching package named `phantom-*`".
-          # Dependent crates can only be dry-run once their internal deps are
-          # on crates.io, so those are reported as SKIP instead of failing;
-          # any other error still breaks the build. Publish order is
-          #   phantom-mem -> phantom-crypto -> phantom-text ->
-          #   phantom-tripwire -> phantom-wasm-cdr -> phantom-net -> phantom-app
-          bash .github/scripts/publish-gate.sh
-
-      - name: Build CDR guest
-        run: |
-          cargo build --locked \
-            --config wasm-guests/cdr-guest/.cargo/config.toml \
-            --manifest-path wasm-guests/cdr-guest/Cargo.toml \
-            --target wasm32-unknown-unknown --release
-
-      - name: Rules about the source
-        run: .github/scripts/source-audit.sh
-
-      - name: Licences of everything inside the program
-        run: python3 scripts/notices.py --check
-
-      - name: Build release binary
-        run: |
-          scripts/build-release.sh
-          .github/scripts/binary-audit.sh target/release/phantomroom 2.35
-          sha256sum target/release/phantomroom > target/release/phantomroom.sha256
-          cp crates/phantom-app/NOTICES.txt target/release/NOTICES.txt
-
-      - name: Upload unsigned release binary
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Upload the unsigned program
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: release-binary-${{ github.sha }}
+          name: program-${{ matrix.copy }}-${{ github.sha }}
           if-no-files-found: error
           retention-days: 7
           path: |
@@ -107,21 +93,57 @@ jobs:
             target/release/phantomroom.sha256
             target/release/NOTICES.txt
 
+  try:
+    name: Try the finished program
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: program-first-${{ github.sha }}
+          path: first
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: program-second-${{ github.sha }}
+          path: second
+
+      # The file of `first` is the one that gets published.
+      - name: A conversation with the finished program
+        run: |
+          sudo apt-get update && sudo apt-get install -y python3-pyte
+          chmod +x first/phantomroom
+          # Python of the system: the package above is for that one.
+          /usr/bin/python3 .github/scripts/try-program.py first/phantomroom
+
+      # Only a warning, until it has been seen to hold for some releases.
+      - name: Have the two computers built the same program?
+        run: |
+          sha256sum first/phantomroom second/phantomroom
+          if cmp first/phantomroom second/phantomroom; then
+            echo "The two programs are identical." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::the two programs are not identical"
+          fi
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: validate
+    needs: [checks, build, try]
     permissions:
       contents: write
       id-token: write
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       GH_REPO: ${{ github.repository }}
     steps:
       # This job never checks out or builds untrusted code. It only verifies the
-      # artifact produced by the unprivileged validation job, then signs it.
+      # artifact produced by the unprivileged job `build`, then signs it.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: release-binary-${{ github.sha }}
+          name: program-first-${{ github.sha }}
           path: target/release
 
       - name: Verify release checksum

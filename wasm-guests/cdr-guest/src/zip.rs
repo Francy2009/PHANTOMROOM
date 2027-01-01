@@ -43,19 +43,22 @@ fn find<'a>(archive: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let end = (first..=last)
         .rev()
         .find(|&at| archive[at..].starts_with(END_OF_LIST))?;
-    let count = u16_at(archive, end + 10)?;
-    let mut at = u32_at(archive, end + 16)?;
+    let count = u16_at(archive, end.checked_add(10)?)?;
+    let mut at = u32_at(archive, end.checked_add(16)?)?;
     for _ in 0..count {
         let entry = archive.get(at..)?;
         if !entry.starts_with(LISTED) {
             return None;
         }
         let name_len = u16_at(entry, 28)?;
-        let after_name = 46 + name_len;
+        let after_name = name_len.checked_add(46)?;
         if entry.get(46..after_name)? == name.as_bytes() {
             return Some(entry);
         }
-        at += after_name + u16_at(entry, 30)? + u16_at(entry, 32)?;
+        at = at
+            .checked_add(after_name)?
+            .checked_add(u16_at(entry, 30)?)?
+            .checked_add(u16_at(entry, 32)?)?;
     }
     None
 }
@@ -67,7 +70,9 @@ fn contents(archive: &[u8], entry: &[u8], limit: usize) -> Option<Zeroizing<Vec<
     if flags & ENCRYPTED != 0 || !local.starts_with(MEMBER) {
         return None;
     }
-    let start = 30 + u16_at(local, 26)? + u16_at(local, 28)?;
+    let start = u16_at(local, 26)?
+        .checked_add(u16_at(local, 28)?)?
+        .checked_add(30)?;
     let packed = local.get(start..start.checked_add(size)?)?;
     match method {
         STORED if size <= limit => Some(Zeroizing::new(packed.to_vec())),

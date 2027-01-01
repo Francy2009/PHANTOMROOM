@@ -2,31 +2,39 @@ name: CI
 
 # What each job proves, and how to run it on your own machine: TESTING.md.
 #
-# `[complete]` in the message of the last commit pushed runs the weekly checks
-# too: GitHub starts by hand only what is already on the default branch.
+# A complete run also does what takes too long for every push. It starts twice a
+# week, before every release, by hand, and with `[complete]` in the message of
+# the last commit pushed.
 on:
+  # Every push, also of texts alone: a check that does not start can never
+  # become green, and a pull request that waits for it would stay blocked. The
+  # job `rules` finds out if there is anything to compile.
   push:
     branches: ["**"]
-    # Text and pictures of the README: nothing to compile. The weekly run looks
-    # at everything anyway.
-    paths-ignore: ["**.md", LICENSE, "docs/images/**"]
   # No `pull_request`: `push` has already checked the branches that are here.
-  # For those that are in a fork, forks.yml calls this file.
+  # For those that are in a fork, forks.yml calls this file, and for the tags
+  # reproducible-release.yml does.
   workflow_call:
-  # Dependencies and tools change even when this repository does not. The
-  # weekly run also does what takes too long for every push.
+    inputs:
+      complete:
+        type: boolean
+        default: false
+  # Dependencies and tools change even when this repository does not. Twice a
+  # week and not once: GitHub throws away what the fuzzing has learned if nobody
+  # asks for it in seven days.
   schedule:
-    - cron: "23 4 * * 1"
+    - cron: "23 4 * * 1,4"
   workflow_dispatch:
     inputs:
       complete:
-        description: Run the weekly checks too
+        description: Run the long checks too
         type: boolean
         default: true
 
-# Only the newest run of a branch matters.
+# Only the newest run of a branch matters. On `main` all of them do: a push of
+# texts alone must not stop the checks of the code that came just before.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'newest' }}
   cancel-in-progress: true
 
 permissions:
@@ -40,23 +48,45 @@ env:
   # builds. Both fixed: a new version must not turn a build red by surprise.
   STABLE: "1.99.1"
   NIGHTLY: nightly-2026-12-15
-  WEEKLY: ${{ github.event_name == 'schedule' || inputs.complete || contains(github.event.head_commit.message, '[complete]') }}
+  COMPLETE: ${{ github.event_name == 'schedule' || inputs.complete || contains(github.event.head_commit.message, '[complete]') }}
 
 jobs:
-  checks:
-    name: Advisories, format, lints, source rules
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
+  # Less than a minute, and it always runs.
+  rules:
+    name: Source rules, README, vectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.what.outputs.code }}
+      complete: ${{ env.COMPLETE }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Is there something to compile?
+        id: what
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: .github/scripts/what-changed.sh >> "$GITHUB_OUTPUT"
 
       - name: Rules about the source
         run: .github/scripts/source-audit.sh
 
       - name: Keys, words and shares computed again without our code
         run: python3 crates/phantom-crypto/testdata/reference.py --check
+
+  checks:
+    name: Advisories, format, lints, licences
+    needs: rules
+    if: needs.rules.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         run: rustup toolchain install "$STABLE" --profile minimal -c clippy,rustfmt -t wasm32-unknown-unknown && rustup default "$STABLE"
@@ -97,7 +127,9 @@ jobs:
 
   tests:
     name: Tests
-    runs-on: ubuntu-22.04
+    needs: rules
+    if: needs.rules.outputs.code == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -108,7 +140,7 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: What the program needs from the computer
-        run: .github/scripts/binary-audit.sh target/debug/phantomroom 2.35
+        run: .github/scripts/binary-audit.sh target/debug/phantomroom
       # The interpreter works in another way when it is optimised, and the
       # compiler may leave out a write that nobody reads: the one of a secret
       # that is wiped.
@@ -117,8 +149,10 @@ jobs:
 
   fuzz:
     name: Fuzzing of what arrives from outside
+    needs: rules
+    if: needs.rules.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -137,11 +171,25 @@ jobs:
         run: |
           command -v cargo-fuzz || cargo install cargo-fuzz --version 0.13.2 --locked
           .github/scripts/fuzz.sh build
+      # What the complete runs have discovered. Each one saves it under a new
+      # name, and the next takes the latest.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: fuzz/grown
+          key: fuzz-grown-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-grown-
       - name: Saved inputs, then new ones
-        run: .github/scripts/fuzz.sh "$([ "$WEEKLY" = true ] && echo 600 || echo 30)"
+        run: .github/scripts/fuzz.sh "$([ "$COMPLETE" = true ] && echo 1800 || echo 30)"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        if: env.COMPLETE == 'true'
+        with:
+          path: fuzz/grown
+          key: fuzz-grown-${{ github.run_id }}-${{ github.run_attempt }}
 
   memory:
     name: Memory errors in the unsafe code
+    needs: rules
+    if: needs.rules.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -158,11 +206,12 @@ jobs:
       - name: Valgrind
         run: .github/scripts/memory.sh valgrind
 
-  # ---- once a week, by hand or with `[complete]` --------------------------
+  # ---- only in a complete run ----------------------------------------------
 
   tor:
     name: Conversations over a private Tor network
-    if: github.event_name == 'schedule' || inputs.complete || contains(github.event.head_commit.message, '[complete]')
+    needs: rules
+    if: needs.rules.outputs.complete == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     # Not the binary of the releases, but the same speed in a third of the time.
@@ -203,8 +252,9 @@ jobs:
   # without checking it.
   coverage:
     name: Coverage report and complete vectors
-    if: github.event_name == 'schedule' || inputs.complete || contains(github.event.head_commit.message, '[complete]')
-    runs-on: ubuntu-22.04
+    needs: rules
+    if: needs.rules.outputs.complete == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -226,7 +276,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [checks, tests, fuzz, memory, tor, coverage]
+    needs: [rules, checks, tests, fuzz, memory, tor, coverage]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -236,14 +286,19 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json, os, sys
-          weekly = {"tor", "coverage"}
-          wanted = os.environ["WEEKLY"] == "true"
+          jobs = json.loads(os.environ["RESULTS"])
+          asked = jobs["rules"].get("outputs", {})
+          # What may be skipped, and only when `rules` said so in clear words.
+          skippable = set()
+          if asked.get("complete") == "false":
+              skippable |= {"tor", "coverage"}
+              if asked.get("code") == "false":
+                  skippable |= {"checks", "tests", "fuzz", "memory"}
           bad = []
-          for job, state in json.loads(os.environ["RESULTS"]).items():
+          for job, state in jobs.items():
               result = state["result"]
               print(f"{job:10} {result}")
-              skippable = job in weekly and not wanted
-              if result != "success" and not (skippable and result == "skipped"):
+              if result != "success" and not (result == "skipped" and job in skippable):
                   bad.append(job)
           sys.exit(f"not passed: {', '.join(bad)}" if bad else 0)
           PYTHON

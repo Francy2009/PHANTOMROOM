@@ -38,3 +38,9 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 overflow-checks = true
+
+# The sizes and the places written in a file are chosen by whoever made it. An
+# addition on them must say what happens when it does not fit: in the sandbox
+# it would stop everything, and not only refuse the file.
+[lints.clippy]
+arithmetic_side_effects = "warn"

@@ -8,7 +8,6 @@ name: Pull requests from forks
 # here, and must find neither secrets nor permission to write.
 on:
   pull_request:
-    paths-ignore: ["**.md", LICENSE, "docs/images/**"]
 
 permissions:
   contents: read
