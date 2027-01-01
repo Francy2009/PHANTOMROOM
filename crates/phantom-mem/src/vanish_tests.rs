@@ -143,31 +143,28 @@ fn copies(thread: libc::pid_t) -> Vec<(&'static str, usize)> {
     found.to_vec()
 }
 
+/// Also when the signal was blocked: without [`super::let_threads_be_stopped`]
+/// the threads go on, and one of them crashes the program before its memory is
+/// wiped.
 #[test]
 fn nothing_stays_in_ram_after_the_end() {
-    look_after_the_end("nothing_stays_in_ram_after_the_end", |_| {});
-}
-
-/// Without [`super::let_threads_be_stopped`] the threads go on, and one of them
-/// crashes the program before its memory is wiped.
-#[test]
-fn nothing_stays_in_ram_when_the_signal_was_blocked() {
-    look_after_the_end(
-        "nothing_stays_in_ram_when_the_signal_was_blocked",
-        block_stop_in,
-    );
-}
-
-/// Runs `test` again in a new process, started as `prepare` says, and looks for
-/// its secrets when it has ended.
-fn look_after_the_end(test: &str, prepare: fn(&mut Command)) {
     if std::env::var_os(CHILD).is_some() {
         leave_secrets_and_vanish();
     }
+    look_after_the_end(|_| {});
+    look_after_the_end(block_stop_in);
+}
+
+/// Runs the test again in a new process, started as `prepare` says, and looks
+/// for its secrets when it has ended.
+fn look_after_the_end(prepare: fn(&mut Command)) {
     let module = module_path!().trim_start_matches("phantom_mem::");
     let mut command = Command::new(std::env::current_exe().expect("test program"));
     command
-        .args(["--exact", &format!("{module}::{test}")])
+        .args([
+            "--exact",
+            &format!("{module}::nothing_stays_in_ram_after_the_end"),
+        ])
         .arg("--nocapture")
         .env(CHILD, "1")
         .stdin(Stdio::piped())
