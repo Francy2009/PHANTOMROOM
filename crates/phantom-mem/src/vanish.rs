@@ -21,6 +21,14 @@ pub fn vanish(status: i32) -> ! {
     std::process::exit(status)
 }
 
+/// Lets [`vanish`] stop the threads that this one will start: whoever started
+/// the program may have left its signal blocked, and that is inherited. Then
+/// they would go on while their memory is wiped, and crash the program halfway.
+#[cfg(target_os = "linux")]
+pub(crate) fn let_threads_be_stopped() -> crate::KernelResult<()> {
+    linux::unblock_stop()
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::CStr;
@@ -50,6 +58,24 @@ mod linux {
 
     /// Threads that have stopped.
     static STOPPED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn unblock_stop() -> crate::KernelResult<()> {
+        // SAFETY: zeros are a valid value of the type, which only holds numbers,
+        // and every pointer is to this variable.
+        let errno = unsafe {
+            let mut signal: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut signal);
+            libc::sigaddset(&raw mut signal, STOP);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const signal, std::ptr::null_mut())
+        };
+        if errno != 0 {
+            return Err(crate::KernelError::Syscall {
+                call: "pthread_sigmask",
+                errno,
+            });
+        }
+        Ok(())
+    }
 
     pub(super) fn vanish(status: i32) -> ! {
         // SAFETY: no arguments, always succeeds.
@@ -251,4 +277,4 @@ mod linux {
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "vanish_tests.rs"]
-mod tests;
+pub(crate) mod tests;

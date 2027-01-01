@@ -11,7 +11,7 @@
 //!   session bus, the SSH agent or Docker would act in its place, no UDP and
 //!   nothing that waits for connections (Seccomp);
 //! * cannot type into the terminal it leaves to the shell, signal other
-//!   programs, turn data into code, or reach the parts of the kernel that the
+//!   programs, let them read its memory again, turn data into code, or reach the parts of the kernel that the
 //!   application never uses (Seccomp).
 //!
 //! Both layers are **fail-closed**: a partial Landlock enforcement or a
@@ -504,6 +504,11 @@ fn argument_rules(children: &[u32]) -> KernelResult<Vec<(i64, Vec<seccompiler::S
     let mut socketpair = not_a_stream()?;
     socketpair.push(none_of(0, &[libc::AF_UNIX as u64])?);
 
+    let open_to_others = all(vec![
+        is(0, SeccompCmpOp::Eq, libc::PR_SET_DUMPABLE as u64)?,
+        is(1, SeccompCmpOp::Ne, 0)?,
+    ])?;
+
     Ok(vec![
         // A thread, never a process.
         (libc::SYS_clone, vec![lacks(0, libc::CLONE_THREAD)?]),
@@ -520,6 +525,8 @@ fn argument_rules(children: &[u32]) -> KernelResult<Vec<(i64, Vec<seccompiler::S
         (libc::SYS_mprotect, vec![has(2, libc::PROT_EXEC)?]),
         (libc::SYS_pkey_mprotect, vec![has(2, libc::PROT_EXEC)?]),
         (libc::SYS_utimensat, vec![all(vec![of_a_named_file])?]),
+        // Closed to the other programs of the user at the start, for good.
+        (libc::SYS_prctl, vec![open_to_others]),
         (libc::SYS_kill, vec![none_of(0, &stoppable)?]),
         (libc::SYS_tgkill, vec![none_of(0, &[myself])?]),
         (libc::SYS_prlimit64, vec![none_of(0, &[0, myself])?]),

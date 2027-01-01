@@ -4,6 +4,7 @@ use std::fs::File;
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -34,7 +35,27 @@ fn returned_call() {
     black_box(&mut [secret(5); 1_000]);
 }
 
+/// Starts `command` as a program that had the signal of [`crate::vanish`]
+/// blocked would.
+pub(crate) fn block_stop_in(command: &mut Command) {
+    // SAFETY: between `fork` and `exec` it only calls functions that a signal
+    // handler may call, on a variable of its own.
+    unsafe {
+        command.pre_exec(|| {
+            let mut signal: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut signal);
+            libc::sigaddset(&raw mut signal, libc::SIGUSR2);
+            match libc::pthread_sigmask(libc::SIG_BLOCK, &raw const signal, std::ptr::null_mut()) {
+                0 => Ok(()),
+                errno => Err(std::io::Error::from_raw_os_error(errno)),
+            }
+        });
+    }
+}
+
 fn leave_secrets_and_vanish() -> ! {
+    // As the application does when it starts.
+    super::let_threads_be_stopped().expect("signal");
     let mut large = vec![0; 4 << 20];
     large[3 << 20..][..32].copy_from_slice(&secret(1));
     std::mem::forget(black_box((secret(0).to_vec(), large)));
@@ -124,21 +145,35 @@ fn copies(thread: libc::pid_t) -> Vec<(&'static str, usize)> {
 
 #[test]
 fn nothing_stays_in_ram_after_the_end() {
+    look_after_the_end("nothing_stays_in_ram_after_the_end", |_| {});
+}
+
+/// Without [`super::let_threads_be_stopped`] the threads go on, and one of them
+/// crashes the program before its memory is wiped.
+#[test]
+fn nothing_stays_in_ram_when_the_signal_was_blocked() {
+    look_after_the_end(
+        "nothing_stays_in_ram_when_the_signal_was_blocked",
+        block_stop_in,
+    );
+}
+
+/// Runs `test` again in a new process, started as `prepare` says, and looks for
+/// its secrets when it has ended.
+fn look_after_the_end(test: &str, prepare: fn(&mut Command)) {
     if std::env::var_os(CHILD).is_some() {
         leave_secrets_and_vanish();
     }
     let module = module_path!().trim_start_matches("phantom_mem::");
-    let mut child = Command::new(std::env::current_exe().expect("test program"))
-        .args([
-            "--exact",
-            &format!("{module}::nothing_stays_in_ram_after_the_end"),
-        ])
+    let mut command = Command::new(std::env::current_exe().expect("test program"));
+    command
+        .args(["--exact", &format!("{module}::{test}")])
         .arg("--nocapture")
         .env(CHILD, "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("child");
+        .stdout(Stdio::piped());
+    prepare(&mut command);
+    let mut child = command.spawn().expect("child");
     let lines = BufReader::new(child.stdout.take().expect("output")).lines();
     let thread: libc::pid_t = lines
         .map_while(Result::ok)

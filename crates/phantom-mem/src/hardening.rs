@@ -32,6 +32,9 @@ pub type KernelResult<T> = Result<T, KernelError>;
 /// called before the program opens any that it wants to keep. Terminals and
 /// launchers sometimes leave theirs open, and the kernel cage does not cover
 /// what is already open: a file or a socket would be a way out of it.
+///
+/// It must also come before any other thread: those started later can then be
+/// stopped by [`crate::vanish()`], whatever signals the launcher had blocked.
 pub fn apply_early_hardening() -> KernelResult<()> {
     platform::apply_early_hardening()
 }
@@ -87,6 +90,7 @@ mod platform {
         if rc != 0 {
             return Err(last_errno("prctl(PR_SET_DUMPABLE)"));
         }
+        crate::vanish::let_threads_be_stopped()?;
         set_core_limit_zero()
     }
 }
@@ -162,6 +166,42 @@ mod tests {
             .status()
             .expect("spawn hardening child");
         assert!(status.success(), "hardening child failed: {status}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blocked_signal_does_not_outlive_the_start() {
+        const BLOCKED: &str = "PHANTOM_BLOCKED_SIGNAL";
+        let is_blocked = || {
+            // SAFETY: zeros are a valid value; without a new mask the call only
+            // writes the current one.
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask);
+                libc::sigismember(&raw const mask, libc::SIGUSR2) == 1
+            }
+        };
+        if std::env::var_os(BLOCKED).is_some() {
+            assert!(is_blocked(), "inherited");
+            apply_early_hardening().expect("early hardening");
+            assert!(!is_blocked(), "still blocked");
+            let thread = std::thread::spawn(is_blocked);
+            assert!(!thread.join().expect("thread"), "blocked in a new thread");
+            return;
+        }
+
+        let module = module_path!();
+        let module = module.strip_prefix("phantom_mem::").unwrap_or(module);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("binary"));
+        command
+            .arg("--exact")
+            .arg(format!(
+                "{module}::a_blocked_signal_does_not_outlive_the_start"
+            ))
+            .env(BLOCKED, "1");
+        crate::vanish::tests::block_stop_in(&mut command);
+        let status = command.status().expect("child");
+        assert!(status.success(), "{status}");
     }
 
     /// A terminal may leave open a file, or its connection to the desktop.

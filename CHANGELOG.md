@@ -4,6 +4,13 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+### Corrected
+- The wipe of the memory at the end could stop halfway, if the program that started PHANTOMROOM had
+  left a certain signal blocked (`SIGUSR2`). Terminals normally do not. Now it is unblocked at the
+  start.
+- Whoever took control of the program could open its memory again to the other programs of the same
+  user. Now the kernel refuses.
+
 ## [4.4.1] — 2026-12-28
 
 Four small defects, found by the automatic analysis of GitHub and then reproduced by hand. None
