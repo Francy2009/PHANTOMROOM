@@ -34,11 +34,23 @@ fn known_to_panic(kind: CdrKind, data: &[u8]) -> bool {
     let has = |name: &[u8; 4]| data.windows(4).any(|bytes| bytes == name);
     match kind {
         CdrKind::WebP => has(b"ANMF") && has(b"ALPH"),
-        CdrKind::Png => data.windows(8).any(|bytes| {
-            let length = u32::from_be_bytes(bytes[..4].try_into().expect("length"));
-            &bytes[4..] == b"PLTE" && !length.is_multiple_of(3)
-        }),
+        CdrKind::Png => palette_length(data).is_some_and(|length| !length.is_multiple_of(3)),
         _ => false,
+    }
+}
+
+/// Of the palette of a PNG, which comes before its pixels. The chunks are read
+/// one by one: the same letters inside the pixels are not a palette.
+fn palette_length(png: &[u8]) -> Option<usize> {
+    let mut chunks = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    loop {
+        let length = u32::from_be_bytes(*chunks.first_chunk()?) as usize;
+        match chunks.get(4..8)? {
+            b"PLTE" => return Some(length),
+            b"IDAT" => return None,
+            // Length, name, contents, checksum.
+            _ => chunks = chunks.get(length.checked_add(12)?..)?,
+        }
     }
 }
 
