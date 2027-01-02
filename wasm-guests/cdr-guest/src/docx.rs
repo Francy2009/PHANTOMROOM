@@ -173,7 +173,7 @@ fn append(part: &[u8], root: &str, notes: &mut Vec<String>, out: &mut String) ->
 
 fn open(tag: &BytesStart<'_>, place: &mut Place, notes: &mut Vec<String>, out: &mut String) {
     if place.skipped > 0 {
-        place.skipped += 1;
+        place.skipped = place.skipped.saturating_add(1);
         return;
     }
     match tag.local_name().as_ref() {
@@ -237,7 +237,7 @@ fn open(tag: &BytesStart<'_>, place: &mut Place, notes: &mut Vec<String>, out: &
         "noBreakHyphen" => out.push('-'),
         // A drawing of a font of symbols: it could be a box with a cross.
         "sym" => out.push(char::REPLACEMENT_CHARACTER),
-        "tc" => place.cells += 1,
+        "tc" => place.cells = place.cells.saturating_add(1),
         _ => {}
     }
 }
@@ -250,7 +250,7 @@ fn key_of(kind: &str, tag: &BytesStart<'_>) -> String {
 /// The number of a note that was called.
 fn number_of(kind: &str, tag: &BytesStart<'_>, notes: &[String]) -> Option<usize> {
     let key = key_of(kind, tag);
-    Some(notes.iter().position(|note| *note == key)? + 1)
+    notes.iter().position(|note| *note == key)?.checked_add(1)
 }
 
 /// The number of a note, where it is called and where it is written.
@@ -260,7 +260,7 @@ fn mark(number: usize, out: &mut String) {
 
 fn close(name: &str, place: &mut Place, notes: &mut Vec<String>, out: &mut String) {
     if place.skipped > 0 {
-        place.skipped -= 1;
+        place.skipped = place.skipped.saturating_sub(1);
         return;
     }
     match name {
@@ -287,8 +287,8 @@ fn close(name: &str, place: &mut Place, notes: &mut Vec<String>, out: &mut Strin
         }
         "tr" => {
             // The last cell has nothing after it.
-            if out.ends_with("| ") {
-                out.truncate(out.len() - 2);
+            if let Some(end) = out.strip_suffix("| ").map(str::len) {
+                out.truncate(end);
             }
             out.push(if place.cells > 0 { ' ' } else { '\n' });
         }

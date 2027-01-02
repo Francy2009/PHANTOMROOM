@@ -366,7 +366,7 @@ other ways to connect. Version 4 is only for the terminal, and only for Tor. Wha
 | Between two real computers | not confirmed yet |
 | With a real USB bus, with `snowflake` or `webtunnel` bridges, with hibernation | not yet |
 | With a mathematical proof | the model in [`formal/`](formal) is begun, and proves nothing yet |
-| That two computers build exactly the same program | not verified |
+| That anybody can build exactly the same program | not verified. Two computers of GitHub did, with the same compiler, libraries and system, and each release compares them again |
 
 [`TESTING.md`](TESTING.md) says which attack each test stands for and how to run everything on your own
 computer.
@@ -395,9 +395,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 <details>
 <summary><b>How the releases are made, and how to check their signature</b></summary>
 
-A tag `v*` starts a [workflow](.github/workflows/reproducible-release.yml) that repeats the checks on that
-commit, in a job that cannot write to the repository. Another job, which runs none of the code,
-publishes the result. The program needs glibc 2.35 or newer and libgcc, which every distribution based
+A tag `v*` starts a [workflow](.github/workflows/reproducible-release.yml) that runs every check on
+that commit, builds the program twice and tries the finished one, in jobs that cannot write to the
+repository. Another job, which runs none of the code, publishes the result. The program needs glibc 2.35 or newer and libgcc, which every distribution based
 on glibc has.
 
 A release made while the repository is public is also signed with Cosign, and has a file that ends in

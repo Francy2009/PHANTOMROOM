@@ -12,27 +12,36 @@ Author: Francy2009 ([ORCID 0009-0009-9561-725X](https://orcid.org/0009-0009-9561
 ## What runs, and when
 
 `.github/workflows/ci.yml` runs on every push to any branch, every Monday and
-by hand. The jobs run in parallel; the last one, **CI**, is green only if all
-the others are.
+Thursday, before every release and by hand. First come the rules about the
+source, in less than a minute, then the other jobs in parallel; the last one,
+**CI**, is green only if all the others are. Where a branch changes only texts
+and pictures of the README, the jobs that compile are skipped.
 
-The weekly checks can also be asked for: from the Actions page, once the
-workflow is on the default branch, or with `[complete]` in the message of the
-last commit pushed. The pull requests from a branch of this repository are not
+A complete run can also be asked for: from the Actions page, or with
+`[complete]` in the message of the last commit pushed. The pull requests from a branch of this repository are not
 checked a second time, because the push already was. Those from a fork go through
 `forks.yml`, which runs the same jobs without secrets and without permission to
 write.
 
-| Job | On every push | Once a week | What it proves |
+| Job | On every push | In a complete run | What it proves |
 | --- | --- | --- | --- |
-| Advisories, format, lints, source rules | yes | yes | No known vulnerability in the three lockfiles; `unsafe` only in `phantom-mem`; no disk writes; every action pinned to a commit; the badges of the README, and the tag of a release, equal to the version in `Cargo.toml`; keys, words and shares equal to those of the Python reference; every library under a licence that goes together with the AGPL, and listed in `NOTICES.txt` |
+| Source rules, README, vectors | yes, always | yes | `unsafe` only in `phantom-mem`; no disk writes; every action pinned to a commit; the badges of the README, and the tag of a release, equal to the version in `Cargo.toml`; keys, words and shares equal to those of the Python reference |
+| Advisories, format, lints, licences | yes | yes | No known vulnerability in the three lockfiles; no unchecked addition on the numbers written in a picture or document; every library under a licence that goes together with the AGPL, and listed in `NOTICES.txt` |
 | Tests | yes | yes | The whole workspace; the sandbox, the cryptography and the wiping of the memory also with the optimisations of the releases |
-| Fuzzing | saved inputs + 30 s per target | saved inputs + 10 min per target | Nothing that arrives from outside crashes the application or breaks a rule |
+| Fuzzing | saved inputs + 30 s per target | saved inputs + 30 min per target | Nothing that arrives from outside crashes the application or breaks a rule |
 | Memory errors | yes | yes | The `unsafe` code under AddressSanitizer and Valgrind |
 | Private Tor network | no | yes | Real conversations over Tor circuits, with relays killed and frozen, and through an obfs4 bridge; keys and messages that do not stay in memory, with optimisations too |
 | Coverage and complete vectors | no | yes | A report of the lines run by the tests; also the 64 MiB Argon2id computed in Python |
 
-Tags go through `reproducible-release.yml`, which repeats the checks on the
-commit that gets released.
+Tags go through `reproducible-release.yml`. Nothing is published before a
+complete run on the commit that gets released, and before the finished program
+has been tried: `try-program.py` opens it in a terminal, has a practice
+conversation, reads a file that arrives, makes two pictures, a PDF and a DOCX
+ready to leave, and presses `F12`. Nobody accepts files in a practice
+conversation: that they arrive is checked over the private Tor network.
+The program is also built by a second computer, in another folder, and the two
+files are compared. If they differ there is a warning, which does not stop the
+release.
 
 ## Attack → test
 
@@ -96,6 +105,7 @@ cargo test --locked --release -p phantom-wasm-cdr -p phantom-mem -p phantom-cryp
 cargo clippy --locked --workspace --all-targets -- -D warnings
 .github/scripts/source-audit.sh
 .github/scripts/binary-audit.sh target/debug/phantomroom   # libraries it needs
+.github/scripts/try-program.py target/release/phantomroom  # uses it; needs python3-pyte
 python3 scripts/notices.py --check                     # their licences
 ```
 
@@ -152,6 +162,11 @@ RUSTUP_TOOLCHAIN=nightly-2026-12-15 .github/scripts/fuzz.sh 60
 | `files` | An authenticated but malicious person who sends a file |
 | `images` | The PNG, JPEG, WebP and text decoders; one in 32 of the quick inputs goes through the sandbox too, which must agree |
 | `documents` | The readers of PDF and DOCX, with what a person might be given to send. A panic inside a library is not reported: in the sandbox it only refuses the document |
+
+What a run discovers is kept in `fuzz/grown`, which is not in the repository, and
+the next one starts from there. In the CI the complete runs hand it on to each
+other; GitHub deletes it after seven days without use, and then it starts again
+from `fuzz/corpus`.
 
 When an input breaks something, CI prints it as base64. To try it again:
 

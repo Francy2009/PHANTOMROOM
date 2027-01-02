@@ -6,6 +6,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # If somebody takes over an action and publishes a bad version, it is usually
+    # found in a few days. The corrections of an action wait too: GitHub gives no
+    # alert about those that are pinned to a commit. If one is urgent, change the
+    # commit by hand.
+    cooldown:
+      default-days: 7
     # One pull request for all of them: each one runs every check again.
     groups:
       actions:

@@ -13,7 +13,7 @@ screen or a byte on the wire breaks one of the two.
 Argon2id (64 MiB, 3 passes), used for the room code and for the words read
 aloud, takes this program more than a minute each time. Without `--full` its
 results are read from `vectors.txt`, so those three values are checked only by
-the Rust tests and by the weekly run.
+the Rust tests and by the complete runs.
 
 The secrets in here are test values, used nowhere else.
 """

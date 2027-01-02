@@ -150,10 +150,10 @@ impl Extractor {
         if is_blank(text) {
             self.space(' ');
         } else if text.is_empty() || text.contains(char::is_control) {
-            self.unknown += 1;
+            self.unknown = self.unknown.saturating_add(1);
             self.text.push(char::REPLACEMENT_CHARACTER);
         } else {
-            self.known += 1;
+            self.known = self.known.saturating_add(1);
             self.text.push_str(text);
         }
     }
@@ -242,7 +242,7 @@ impl<'a> Device<'a> for Extractor {
 
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {
-        self.clips += 1;
+        self.clips = self.clips.saturating_add(1);
         if self.clips == MAX_CLIPS {
             too_long();
         }

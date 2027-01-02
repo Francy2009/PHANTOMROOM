@@ -119,7 +119,7 @@ pub fn process(input: &[u8], kind: u32) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 fn text_output(text: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + text.len()));
+    let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(text.len())));
     out.extend_from_slice(MAGIC);
     out.push(0);
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -129,7 +129,7 @@ fn text_output(text: &[u8]) -> Zeroizing<Vec<u8>> {
 }
 
 fn image_output(width: u32, height: u32, rgba: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN + rgba.len()));
+    let mut out = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(rgba.len())));
     out.extend_from_slice(MAGIC);
     out.push(1);
     out.extend_from_slice(&width.to_le_bytes());
@@ -164,17 +164,17 @@ fn document_output(text: &str) -> Option<Zeroizing<Vec<u8>>> {
         }
     }
     // The last line may not have had its end.
-    let mut out = Zeroizing::new(String::with_capacity(clean.len() + 1));
-    let mut blank = 0;
+    let mut out = Zeroizing::new(String::with_capacity(clean.len().saturating_add(1)));
+    let mut blank = false;
     for line in clean.lines().map(str::trim_end) {
         if line.trim_start().is_empty() {
-            blank += 1;
+            blank = true;
             continue;
         }
-        if !out.is_empty() && blank > 0 {
+        if !out.is_empty() && blank {
             out.push('\n');
         }
-        blank = 0;
+        blank = false;
         out.push_str(line);
         out.push('\n');
     }

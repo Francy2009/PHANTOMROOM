@@ -1,0 +1,6 @@
+# Points and sizes of a page, in floating point: they cannot overflow.
+arithmetic-side-effects-allowed = [
+    "kurbo::Affine",
+    "kurbo::Point",
+    "kurbo::Vec2",
+]
