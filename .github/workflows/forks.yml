@@ -17,3 +17,20 @@ jobs:
     name: Checks
     if: github.event.pull_request.head.repo.fork
     uses: ./.github/workflows/ci.yml
+
+  # The name that `main` asks for: the one above is shown as "Checks / CI". For
+  # the other pull requests it must have another name: this job is skipped, and
+  # a skipped job counts as a passed one.
+  ci:
+    name: ${{ github.event.pull_request.head.repo.fork && 'CI' || 'Not from a fork' }}
+    needs: fork
+    if: always() && github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Everything that had to run has passed
+        env:
+          RESULT: ${{ needs.fork.result }}
+        run: |
+          echo "$RESULT"
+          [ "$RESULT" = success ]

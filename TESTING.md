@@ -36,7 +36,9 @@ write.
 Tags go through `reproducible-release.yml`. Nothing is published before a
 complete run on the commit that gets released, and before the finished program
 has been tried: `try-program.py` opens it in a terminal, has a practice
-conversation with a message, two pictures, a PDF and a DOCX, and presses `F12`.
+conversation, reads a file that arrives, makes two pictures, a PDF and a DOCX
+ready to leave, and presses `F12`. Nobody accepts files in a practice
+conversation: that they arrive is checked over the private Tor network.
 The program is also built by a second computer, in another folder, and the two
 files are compared. If they differ there is a warning, which does not stop the
 release.

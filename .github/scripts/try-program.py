@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Uses a finished program as a person would: a practice conversation in a
-terminal, a message, a picture, a PDF, a DOCX, a hidden file, the emergency key.
+terminal, a message, files that arrive and files to send, a hidden one, the
+emergency key.
 
     .github/scripts/try-program.py PROGRAM
 
 The other tests run what cargo builds for them. This one is for the file that
 people download: with all the optimisations, without symbols, where a panic ends
-the program. Needs `pyte` (package `python3-pyte`), which is the screen.
+the program.
+
+Files are received for real, through the sandbox. Those to send are only made
+ready: the other person of `--demo` never accepts them. That they arrive is
+checked over the private Tor network, by the tests of phantom-app.
+
+Needs `pyte` (package `python3-pyte`), which is the screen.
 """
 
 import fcntl
@@ -108,9 +115,15 @@ def conversation(terminal, home, before):
     terminal.say("una prova")
     terminal.wait_for("a message arrives", "✓✓ │ una prova")
 
+    terminal.wait_for("a file arrives", "NUOVO FILE")
+    terminal.say("/apri 1")
+    terminal.wait_for("its text can be read", "all systems nominal")
+    terminal.press("\x1b")
+
+    # One tick: it has left the sandbox and waits for the other person.
     for name in ["picture.png", "photo.jpg"]:
         terminal.say(f"/file {documents}/{name}")
-        terminal.wait_for(f"{name} is made again and sent", f"✓  {name}")
+        terminal.wait_for(f"{name} is made again, ready to leave", f"✓  {name}")
     terminal.say(f"/file {documents}/.secret.txt")
     terminal.wait_for("a hidden file is refused", "File rifiutato: è nascosto")
     for name in ["page.pdf", "letter.docx"]:
@@ -120,7 +133,7 @@ def conversation(terminal, home, before):
         # An answer too quick to have been thought about does not count.
         time.sleep(2)
         terminal.press("S")
-        terminal.wait_for(f"the text of {name} is sent", f"✓  {name}.txt")
+        terminal.wait_for(f"the text of {name} is ready to leave", f"✓  {name}.txt")
 
     # Otherwise finding nothing at the end would prove nothing.
     assert set(os.listdir(RAM)) - before, "the program keeps nothing in /dev/shm: look elsewhere"
