@@ -3026,7 +3026,7 @@ version = "0.1.0"
 
 [[package]]
 name = "phantom-app"
-version = "4.4.1"
+version = "4.4.2"
 dependencies = [
  "crossterm",
  "futures",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-crypto"
-version = "4.4.1"
+version = "4.4.2"
 dependencies = [
  "argon2",
  "blake3",
@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-mem"
-version = "4.4.1"
+version = "4.4.2"
 dependencies = [
  "chacha20poly1305",
  "landlock",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-net"
-version = "4.4.1"
+version = "4.4.2"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -3130,7 +3130,7 @@ version = "0.1.0"
 
 [[package]]
 name = "phantom-tripwire"
-version = "4.4.1"
+version = "4.4.2"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-wasm-cdr"
-version = "4.4.1"
+version = "4.4.2"
 dependencies = [
  "phantom-mem",
  "png",

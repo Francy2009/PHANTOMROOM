@@ -132,6 +132,17 @@ fn a_picture_that_stops_the_decoder_is_refused() {
     assert!(CdrEngine::sanitize(good, CdrKind::WebP).is_ok());
 }
 
+/// The palette has seven bytes, and a colour takes three: `png` 0.18.1 looks
+/// for the rest of the last one and panics. Found by fuzzing.
+#[test]
+fn a_png_that_stops_the_decoder_is_refused() {
+    let hostile = include_bytes!("pictures/broken-palette.png");
+    assert!(CdrEngine::sanitize(hostile, CdrKind::Png).is_err());
+    // The next file is not affected.
+    let good = include_bytes!("pictures/palette.png");
+    assert!(CdrEngine::sanitize(good, CdrKind::Png).is_ok());
+}
+
 /// The interpreter runs each instruction as a call that must not leave
 /// anything on the stack. Optimised builds do it in another way than the
 /// others: run this with `--release` too. If the stack grows, the whole
