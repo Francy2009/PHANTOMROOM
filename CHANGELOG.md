@@ -4,12 +4,26 @@ All notable changes to PHANTOMROOM are documented here.
 
 ## [Unreleased]
 
+## [4.4.2] — 2027-01-02
+
+Two small corrections to the protections of the memory. Neither defect let a stranger read a
+conversation. It talks to all the versions from 4.0.0 on: nothing has changed in what travels
+between the two people, nor in how the keys are made.
+
+As for 4.0.0, no professional has audited this version.
+
 ### Corrected
 - The wipe of the memory at the end could stop halfway, if the program that started PHANTOMROOM had
   left a certain signal blocked (`SIGUSR2`). Terminals normally do not. Now it is unblocked at the
   start.
 - Whoever took control of the program could open its memory again to the other programs of the same
   user. Now the kernel refuses.
+
+### Changed
+- The readers of pictures and documents say what happens when a size written in a file does not fit
+  in a number. No file is known that is read in another way because of this.
+- A release comes out only after every check, those over a private Tor network too, and after the
+  finished program has been tried. It is built by two computers, and the two files are compared.
 
 ## [4.4.1] — 2026-12-28
 
