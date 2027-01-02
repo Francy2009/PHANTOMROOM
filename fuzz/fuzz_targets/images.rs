@@ -21,14 +21,25 @@ const HEADER: usize = 13;
 /// draw sixteen million pixels would take minutes.
 const QUICK: Duration = Duration::from_millis(100);
 
-/// An animation with transparency. `image-webp` 0.2.4 and 0.2.5 panic when a
-/// frame has not the size that it declares, and here a panic ends everything.
-/// In the application it ends the sandbox and the file is refused, as the test
-/// `a_picture_that_stops_the_decoder_is_refused` checks. To be removed when the
-/// library is corrected.
+/// Two defects of the libraries, which panic: here a panic ends everything. In
+/// the application it ends the sandbox and the file is refused, as the tests
+/// `a_picture_that_stops_the_decoder_is_refused` and
+/// `a_png_that_stops_the_decoder_is_refused` check. Each is to be removed when
+/// its library is corrected.
+///
+/// * `image-webp` 0.2.4 and 0.2.5: an animation with transparency, when a frame
+///   has not the size that it declares.
+/// * `png` 0.18.1: a palette whose length is not a multiple of three.
 fn known_to_panic(kind: CdrKind, data: &[u8]) -> bool {
     let has = |name: &[u8; 4]| data.windows(4).any(|bytes| bytes == name);
-    matches!(kind, CdrKind::WebP) && has(b"ANMF") && has(b"ALPH")
+    match kind {
+        CdrKind::WebP => has(b"ANMF") && has(b"ALPH"),
+        CdrKind::Png => data.windows(8).any(|bytes| {
+            let length = u32::from_be_bytes(bytes[..4].try_into().expect("length"));
+            &bytes[4..] == b"PLTE" && !length.is_multiple_of(3)
+        }),
+        _ => false,
+    }
 }
 
 fn check(kind: CdrKind, output: &[u8]) {
